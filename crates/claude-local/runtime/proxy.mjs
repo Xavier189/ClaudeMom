@@ -28,13 +28,42 @@ import { fileURLToPath } from "node:url";
 import { createConversationService } from "./conversation-service.mjs";
 import { isPatchedStartupAsset, startupAssets } from "./scripts/patch-dictation-start.mjs";
 import { createGatewayStreamParser, createStateStore, gatewayBody, gatewayHttpError, gatewayModel, gatewayTarget, isPrivateFile, mergePoolModels, modelList, modelSelectors, modelWindow, normalizeCurrentUserAccess, planProfile, runtimeConfig, sanitizeJsonValue } from "./runtime.mjs";
-import { createOfficialAssets } from "./official-assets.mjs";
+import { createOfficialAssets, readCoworkBasePrompt } from "./official-assets.mjs";
+
+const FALLBACK_COWORK_SYSTEM_PROMPT = `<application_details>
+Claude is operating as an agent inside the Claude desktop app. Claude is implemented on top of Claude Code and the Claude Agent SDK, with access to workspace tools and a sandboxed environment.
+</application_details>
+
+<env>
+Today's date: {{currentDate}}
+Current time: {{currentTime}}
+Timezone: {{currentTimezone}}
+Model: {{modelName}}
+User name: {{accountName}}
+User selected a folder: {{folderSelected}}
+</env>
+{{modelIdentity}}`;
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const runtime = runtimeConfig();
 const officialAssets = runtime.managed
   ? createOfficialAssets(process.env.CLAUDE_LOCAL_DESKTOP_RESOURCES)
   : null;
+const coworkBasePrompt =
+  readCoworkBasePrompt(process.env.CLAUDE_LOCAL_DESKTOP_RESOURCES) ||
+  FALLBACK_COWORK_SYSTEM_PROMPT;
+
+function coworkSystemPromptsPayload() {
+  return {
+    cowork_system_prompt: {
+      value: { prompt: coworkBasePrompt },
+      on: true,
+      off: false,
+      source: "defaultValue",
+      ruleId: null,
+    },
+  };
+}
 const LOCALIZATION_SHIM_PATH = "/__codex_plus/claude-localization.js";
 const localizationShim = runtime.managed && !runtime.recordedDir && runtime.localization
   ? fs.readFileSync(path.join(here, "page-shim.js"))
@@ -410,6 +439,43 @@ function firstUserText(value, depth = 0) {
   return "";
 }
 
+const TRUSTED_CORS_ORIGIN_RE = /^https:\/\/(?:(?:www\.)?claude\.(?:ai|com)|(?:[a-z0-9-]+\.)?anthropic\.com)$/i;
+const DEFAULT_CORS_ALLOW_HEADERS = "authorization, content-type, anthropic-version, anthropic-beta, x-api-key, x-organization-uuid, connect-protocol-version";
+const ASCII_HEADER_LIST_RE = /^[A-Za-z0-9!#$%&'*+.^_`|~,\s-]+$/;
+
+function trustedCorsOrigin(req) {
+  const origin = typeof req?.headers?.origin === "string" ? req.headers.origin : "";
+  return TRUSTED_CORS_ORIGIN_RE.test(origin) ? origin : null;
+}
+
+function corsHeadersForRequest(req, { includePreflight = false } = {}) {
+  const origin = trustedCorsOrigin(req);
+  if (!origin) return {};
+  const headers = {
+    "access-control-allow-origin": origin,
+    "access-control-allow-credentials": "true",
+    vary: "Origin",
+  };
+  if (includePreflight) {
+    const requested = typeof req.headers["access-control-request-headers"] === "string" &&
+      ASCII_HEADER_LIST_RE.test(req.headers["access-control-request-headers"])
+      ? req.headers["access-control-request-headers"]
+      : DEFAULT_CORS_ALLOW_HEADERS;
+    headers["access-control-allow-methods"] = "GET, POST, PUT, PATCH, DELETE, OPTIONS";
+    headers["access-control-allow-headers"] = requested;
+    headers["access-control-max-age"] = "600";
+  }
+  return headers;
+}
+
+function applyTrustedCorsHeaders(req, res) {
+  const headers = corsHeadersForRequest(req);
+  for (const [key, value] of Object.entries(headers)) {
+    res.setHeader(key, value);
+  }
+  return headers;
+}
+
 function json(res, obj, code = 200, extraHeaders = {}) {
   const body = JSON.stringify(obj);
   res.writeHead(code, {
@@ -479,12 +545,233 @@ const LOCAL_SETTINGS = {
   coworkSettings: {},
   userSettings: {},
   memoryData: {},
+  marketplaces: {},
 };
 let DEVICE_ROW = null; // Code 模式注册的设备行 {id, k, ...}
 const stateStore = createStateStore(STATE_FILE, CONV_STATE, NOTIFICATION_SETTINGS, (warning) => {
   persistenceWarning = warning;
   console.error(warning);
 }, LOCAL_SETTINGS);
+
+const DEFAULT_ANTHROPIC_MARKETPLACE = Object.freeze({
+  id: "00000000-0000-4000-8000-000000000001",
+  name: "anthropic-plugin-directory",
+  display_name: "Anthropic Plugin Directory",
+  description: "Official plugins and connectors curated by Anthropic.",
+  is_default: true,
+  is_visible_for_org: true,
+  source: "github",
+  source_url: "https://github.com/anthropics/claude-plugins-official",
+  source_owner_kind: "anthropic",
+  sync_status: "success",
+  sync_errors: null,
+  sync_started_at: "2026-01-01T00:00:00.000Z",
+  sync_ended_at: "2026-01-01T00:00:00.000Z",
+  last_synced_sha: null,
+  auto_sync_on_push: false,
+  default_plugin_installation_preference: "available",
+  created_at: "2026-01-01T00:00:00.000Z",
+  updated_at: "2026-01-01T00:00:00.000Z",
+});
+
+function ensureMarketplaceState() {
+  const current = LOCAL_SETTINGS.marketplaces;
+  if (!current || typeof current !== "object" || Array.isArray(current)) {
+    LOCAL_SETTINGS.marketplaces = { defaultVisible: true, defaultPref: "available", items: [] };
+  }
+  if (typeof LOCAL_SETTINGS.marketplaces.defaultVisible !== "boolean") {
+    LOCAL_SETTINGS.marketplaces.defaultVisible = true;
+  }
+  if (typeof LOCAL_SETTINGS.marketplaces.defaultPref !== "string") {
+    LOCAL_SETTINGS.marketplaces.defaultPref = "available";
+  }
+  if (!Array.isArray(LOCAL_SETTINGS.marketplaces.items)) {
+    LOCAL_SETTINGS.marketplaces.items = [];
+  }
+  return LOCAL_SETTINGS.marketplaces;
+}
+
+function defaultAnthropicMarketplace() {
+  const state = ensureMarketplaceState();
+  return {
+    ...DEFAULT_ANTHROPIC_MARKETPLACE,
+    is_visible_for_org: state.defaultVisible,
+    default_plugin_installation_preference: state.defaultPref,
+  };
+}
+
+function listSubscribedMarketplaces() {
+  const state = ensureMarketplaceState();
+  const def = defaultAnthropicMarketplace();
+  return [
+    ...(def.is_visible_for_org ? [def] : []),
+    ...state.items.map((item) => ({ ...item })),
+  ];
+}
+
+function findLocalMarketplace(id) {
+  const def = defaultAnthropicMarketplace();
+  if (id === def.id || id === def.name) return { kind: "default", item: def };
+  const state = ensureMarketplaceState();
+  const idx = state.items.findIndex((item) => item.id === id || item.name === id);
+  if (idx === -1) return null;
+  return { kind: "account", index: idx, item: state.items[idx] };
+}
+
+function readJsonRequest(req, onBody) {
+  return readBody(req, (raw) => {
+    try {
+      const parsed = raw.length ? JSON.parse(raw.toString("utf8")) : {};
+      return onBody(parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {});
+    } catch {
+      return onBody({});
+    }
+  });
+}
+
+function handleMarketplaceRoute(req, res, pathname, pageShape) {
+  const method = req.method;
+  const sub = pathname.match(/^\/api\/organizations\/[^/]+\/marketplaces\/(.+)$/)?.[1];
+  if (!sub) return false;
+  const state = ensureMarketplaceState();
+
+  if (method === "GET" && sub === "list-default-marketplaces") {
+    return json(res, { ...pageShape, marketplaces: [defaultAnthropicMarketplace()] }), true;
+  }
+  if (method === "GET" && sub === "list-account-marketplaces") {
+    return json(res, { ...pageShape, marketplaces: state.items.map((item) => ({ ...item })) }), true;
+  }
+  if (method === "GET" && sub === "list-org-marketplaces") {
+    return json(res, { ...pageShape, marketplaces: [] }), true;
+  }
+  if (method === "GET" && (sub === "ghe-hostnames" || sub === "gitlab-hostnames")) {
+    return json(res, { hostnames: [] }), true;
+  }
+  if (method === "POST" && sub === "create-account-marketplace") {
+    readJsonRequest(req, (body) => {
+      const name = typeof body.name === "string" && body.name.trim() ? body.name.trim().slice(0, 128) : "Custom Marketplace";
+      const source = typeof body.source === "string" && body.source.trim() ? body.source.trim().slice(0, 64) : "github";
+      const sourceUrl = typeof body.source_url === "string" ? body.source_url.slice(0, 512) : "";
+      const ts = now();
+      const existing = state.items.find((item) => item.name === name && item.source === source);
+      if (existing) {
+        existing.source_url = sourceUrl || existing.source_url;
+        existing.sync_status = "success";
+        existing.sync_ended_at = ts;
+        existing.updated_at = ts;
+        stateStore.changed();
+        return json(res, existing);
+      }
+      const created = {
+        id: crypto.randomUUID(),
+        name,
+        display_name: name,
+        description: "",
+        is_default: false,
+        is_visible_for_org: true,
+        source,
+        source_url: sourceUrl,
+        source_owner_kind: "user",
+        sync_status: "success",
+        sync_errors: null,
+        sync_started_at: ts,
+        sync_ended_at: ts,
+        last_synced_sha: null,
+        auto_sync_on_push: Boolean(body.auto_sync_on_push),
+        default_plugin_installation_preference: "available",
+        created_at: ts,
+        updated_at: ts,
+      };
+      state.items.push(created);
+      stateStore.changed();
+      return json(res, created);
+    });
+    return true;
+  }
+  const itemMatch = sub.match(/^([^/]+)\/(.+)$/);
+  if (!itemMatch) return false;
+  const [, id, action] = itemMatch;
+
+  if (action === "plugins/list-plugins" || action === "plugins/account-list-plugins" || action === "plugins/admin-list") {
+    return json(res, { ...pageShape, plugins: [], installed_plugin_ids: [] }), true;
+  }
+  if ((method === "PUT" || method === "POST") && (action === "account-subscription" || action === "org-subscription")) {
+    readJsonRequest(req, (body) => {
+      const visible = typeof body.is_visible_for_org === "boolean"
+        ? body.is_visible_for_org
+        : body.state === "removed" || body.action === "removed" || body.action === "remove" || body.subscribed === false
+          ? false
+          : true;
+      const pref = typeof body.default_plugin_installation_preference === "string"
+        ? body.default_plugin_installation_preference
+        : undefined;
+      const found = findLocalMarketplace(id);
+      if (found?.kind === "default") {
+        state.defaultVisible = visible;
+        if (pref) state.defaultPref = pref;
+        stateStore.changed();
+      } else if (found?.kind === "account") {
+        found.item.is_visible_for_org = visible;
+        if (pref) found.item.default_plugin_installation_preference = pref;
+        found.item.updated_at = now();
+        stateStore.changed();
+      }
+      return json(res, {
+        marketplace_id: found ? found.item.id : id,
+        is_visible_for_org: visible,
+        default_plugin_installation_preference: pref || state.defaultPref,
+      });
+    });
+    return true;
+  }
+  if (method === "GET" && action === "account-get") {
+    const found = findLocalMarketplace(id);
+    if (!found) return json(res, { error: { type: "not_found_error", details: { error_code: "marketplace_not_found" } } }, 404), true;
+    return json(res, found.item), true;
+  }
+  if ((method === "PUT" || method === "PATCH") && action === "account-update") {
+    readJsonRequest(req, (body) => {
+      const found = findLocalMarketplace(id);
+      if (!found) return json(res, { error: { type: "not_found_error" } }, 404);
+      if (found.kind === "default") {
+        if (typeof body.is_visible_for_org === "boolean") state.defaultVisible = body.is_visible_for_org;
+        stateStore.changed();
+        return json(res, defaultAnthropicMarketplace());
+      }
+      const next = found.item;
+      if (typeof body.auto_sync_on_push === "boolean") next.auto_sync_on_push = body.auto_sync_on_push;
+      if (typeof body.display_name === "string") next.display_name = body.display_name.slice(0, 128);
+      if (typeof body.is_visible_for_org === "boolean") next.is_visible_for_org = body.is_visible_for_org;
+      next.updated_at = now();
+      stateStore.changed();
+      return json(res, next);
+    });
+    return true;
+  }
+  if (method === "POST" && action === "account-sync") {
+    const found = findLocalMarketplace(id);
+    if (!found) return json(res, { error: { type: "not_found_error" } }, 404), true;
+    const ts = now();
+    if (found.kind === "account") {
+      found.item.sync_started_at = ts;
+      found.item.sync_ended_at = ts;
+      found.item.sync_status = "success";
+      found.item.sync_errors = null;
+      found.item.updated_at = ts;
+      stateStore.changed();
+    }
+    return json(res, found.item), true;
+  }
+  if (method === "DELETE") {
+    const found = findLocalMarketplace(id);
+    if (found?.kind === "account") {
+      state.items.splice(found.index, 1);
+      stateStore.changed();
+    }
+    return json(res, { deleted: true, id }), true;
+  }
+  return false;
+}
 
 function ensureConv(uuid) {
   if (!CONV_STATE.has(uuid)) {
@@ -885,6 +1172,13 @@ function resolvedBootstrap() {
   if (runtime.cowork) forceCowork(result, template);
   enableLocalThemeRenderer(result);
   result.current_user_access = normalizeCurrentUserAccess(result.current_user_access, runtime);
+  result.system_prompts = {
+    ...(result.system_prompts && typeof result.system_prompts === "object" ? result.system_prompts : {}),
+    ...coworkSystemPromptsPayload(),
+  };
+  if (!result.cowork_sysprompt_map || typeof result.cowork_sysprompt_map !== "object") {
+    result.cowork_sysprompt_map = {};
+  }
   if (!runtime.hubHome) useClassicHome(result, template);
   if (useOfficialShell) {
     // 模板里的 gated_imports 是录制时线上版本的分块清单，与本机外壳对不上：换成本机版本。
@@ -1510,26 +1804,31 @@ function forcedDesktopFeature(value) {
   if (method === "POST" && /^\/api\/organizations\/[^/]+\/library\/plugins\/installed_check$/.test(p)) {
     return json(res, { checked: [] });
   }
+  // 插件与市场接口必须先于 `/plugins/:id` 404 兜底，避免 `account-list-plugins` 等子路径误判为未找到。
+  const pageShape = {
+    items: [], data: [], next_cursor: null, has_more: false, facets: null,
+    pagination: { has_more: false, next_cursor: null, cursor: null },
+  };
+  if (handleMarketplaceRoute(req, res, p, pageShape)) return;
+  if (/\/plugins\/(?:list-plugins|account-list-plugins)$/.test(p)) {
+    return json(res, { ...pageShape, plugins: [], installed_plugin_ids: [] });
+  }
+  if (/\/managed_marketplaces\/mine$/.test(p)) {
+    return json(res, { ...pageShape, marketplaces: [] });
+  }
   // 本地 mock 没有官方插件元数据或下载包；返回 API 能识别的 not-found，而不是 200 + {}，
   // 这样详情页能处理明确的缺失状态，不会把空对象当成功插件数据渲染。
   if (method === "GET" && /^\/api\/organizations\/[^/]+\/plugins\/(?:by-name\/[^/]+|[^/]+)$/.test(p) &&
-      !/\/plugins\/(?:list-plugins|registry)$/.test(p)) {
+      !/\/plugins\/(?:list-plugins|account-list-plugins|registry)$/.test(p)) {
     return json(res, { error: { details: { error_code: "plugin_not_found" } } }, 404);
   }
 
   // 分页/列表类接口：客户端会 flatMap 取 .items/.data，回 {} 会出 [undefined] 元素
   // → render 时 TypeError 进 fatal boundary（0NV6PUA 崩溃页的来源）
   // 列表页校验（shared-l-p-m-w-0 rG）：{data:[...], pagination:{has_more:boolean}} 必须成立
-  const pageShape = {
-    items: [], data: [], next_cursor: null, has_more: false, facets: null,
-    pagination: { has_more: false, next_cursor: null, cursor: null },
-  };
   if (/\/library(\/|$)/.test(p)) return json(res, pageShape);
   if (/\/projects\/count$/.test(p)) return json(res, { count: 0 });
   if (/\/projects(_v2)?$/.test(p)) return json(res, pageShape);
-  if (/\/plugins\/list-plugins$/.test(p)) {
-    return json(res, { plugins: [], installed_plugin_ids: [] });
-  }
   // Code 模式 OAuth：刷新 token（被通用 /v1/ 兜底吃掉会导致 stale_relogin 常驻）
   if (p === "/v1/oauth/token" && req.method === "POST") {
     return json(res, {
@@ -1565,7 +1864,7 @@ function forcedDesktopFeature(value) {
     });
   }
   if (/\/marketplaces\//.test(p)) {
-    return json(res, { ...pageShape, marketplaces: [] });
+    return json(res, { ...pageShape, marketplaces: [defaultAnthropicMarketplace()] });
   }
   if (method === "GET" && p === "/api/frame/types") return json(res, { ...pageShape, types: [] });
   if (p.startsWith("/api/frame/")) return json(res, pageShape);
@@ -1671,6 +1970,12 @@ function forcedDesktopFeature(value) {
   }
   if (/^\/api\/bootstrap\/[^/]+\/app_start$/.test(p)) {
     return jsonWithActiveOrg(res, resolvedBootstrap());
+  }
+  if (/^\/api\/bootstrap\/[^/]+\/system_prompts$/.test(p)) {
+    return json(res, coworkSystemPromptsPayload());
+  }
+  if (/^\/api\/bootstrap\/[^/]+\/cowork_sysprompt_map$/.test(p)) {
+    return json(res, {});
   }
   if (p === "/api/organizations") {
     const org = effectiveOrg();
@@ -2411,6 +2716,21 @@ function handle(req, res, hostHeader) {
   noteClient();
   log(`${req.method} ${url.pathname}`);
 
+  if (MODE !== "passthrough") {
+    const corsOrigin = trustedCorsOrigin(req);
+    if (corsOrigin) {
+      applyTrustedCorsHeaders(req, res);
+      if (req.method === "OPTIONS") {
+        res.writeHead(204, {
+          ...corsHeadersForRequest(req, { includePreflight: true }),
+          "content-length": 0,
+          "cache-control": "no-store",
+        });
+        return res.end();
+      }
+    }
+  }
+
   const hostName = url.hostname.toLowerCase();
   const isMainClaudeHost = /^(claude\.ai|www\.claude\.ai|claude\.com|www\.claude\.com)$/.test(hostName);
   if (MODE === "mock" && req.method === "GET" &&
@@ -2625,6 +2945,18 @@ function handle(req, res, hostHeader) {
       if (url.pathname === "/api/directory/plugins" || /^\/api\/organizations\/[^/]+\/directory\/plugins$/.test(url.pathname)) {
         return json(res, { data: [], next_page: null, facets: {}, omitted: [] });
       }
+      if (url.pathname === "/api/frame/types") {
+        return json(res, {
+          items: [], data: [], next_cursor: null, has_more: false, facets: null,
+          pagination: { has_more: false, next_cursor: null, cursor: null }, types: [],
+        });
+      }
+      if (handleMarketplaceRoute(req, res, url.pathname, {
+        items: [], data: [], next_cursor: null, has_more: false, facets: null,
+        pagination: { has_more: false, next_cursor: null, cursor: null },
+      })) {
+        return;
+      }
       if (/\/dxt\/(?:extensions|installable_extensions)$/.test(url.pathname)) {
         return json(res, { entries: [], total: 0 });
       }
@@ -2646,6 +2978,9 @@ function handle(req, res, hostHeader) {
       }
       if (/^\/api\/claude_code\/organizations\/[^/]+\/user_settings$/.test(url.pathname)) {
         return handleClaudeCodeUserSettings(req, res);
+      }
+      if (/^\/api\/claude_code\/organizations\/[^/]+\/plugins\/marketplaces$/.test(url.pathname)) {
+        return json(res, { marketplaces: listSubscribedMarketplaces() });
       }
       // token 计数：网关不一定实现，本地估算
       if (req.method === "POST" && url.pathname === "/v1/messages/count_tokens") {
@@ -2703,6 +3038,9 @@ function handle(req, res, hostHeader) {
   }
   if (MODE !== "passthrough" && /^\/api\/claude_code\/organizations\/[^/]+\/user_settings$/.test(url.pathname)) {
     return handleClaudeCodeUserSettings(req, res);
+  }
+  if (MODE !== "passthrough" && /^\/api\/claude_code\/organizations\/[^/]+\/plugins\/marketplaces$/.test(url.pathname)) {
+    return json(res, { marketplaces: listSubscribedMarketplaces() });
   }
   if (MODE !== "passthrough" && /^\/api\/claude_code\//.test(url.pathname)) {
     const body = JSON.stringify({ uuid: ORG.uuid, settings: {}, content: { entries: {} }, checksum: "local-1" });
@@ -3064,6 +3402,9 @@ const outer = http.createServer((req, res) => {
   }
   if (/^\/api\/claude_code\/organizations\/[^/]+\/user_settings$/.test(u.pathname)) {
     return handleClaudeCodeUserSettings(req, res);
+  }
+  if (/^\/api\/claude_code\/organizations\/[^/]+\/plugins\/marketplaces$/.test(u.pathname)) {
+    return json(res, { marketplaces: listSubscribedMarketplaces() });
   }
   if (/^\/api\/claude_code\//.test(u.pathname)) {
     const body = JSON.stringify({ uuid: ORG.uuid, settings: {}, content: { entries: {} }, checksum: "local-1" });

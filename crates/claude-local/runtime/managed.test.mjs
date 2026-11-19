@@ -14,7 +14,7 @@ import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { after, before, test } from "node:test";
 import { all, asBool, asInt, asMsg, asStr, decode, frame, get, ld, vi } from "./rpc.mjs";
-import { createOfficialAssets } from "./official-assets.mjs";
+import { createOfficialAssets, extractCoworkBasePromptFromChunk, readCoworkBasePrompt } from "./official-assets.mjs";
 import { createGatewayStreamParser, createStateStore, dropUnroutedModels, gatewayHttpError, isPrivateFile, gatewayModel, gatewayTarget, mergePoolModels, modelLabel, modelSelectors, modelWindow, normalizeCurrentUserAccess, planProfile, runtimeConfig } from "./runtime.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -30,18 +30,22 @@ let gatewayPort;
 let service;
 const received = [];
 
-function writeAsar(resourcesDir, members) {
+function writeAsar(resourcesDir, members, archiveName = "ion-dist.asar") {
   const tree = { files: {} };
   const bodies = [];
   let offset = 0;
   for (const [member, source] of Object.entries(members)) {
-    const body = Buffer.from(source);
     const parts = member.split("/");
     let directory = tree.files;
     for (const part of parts.slice(0, -1)) {
       directory[part] ??= { files: {} };
       directory = directory[part].files;
     }
+    if (source && typeof source === "object" && !Buffer.isBuffer(source) && source.unpacked) {
+      directory[parts.at(-1)] = { size: source.size ?? 0, unpacked: true };
+      continue;
+    }
+    const body = Buffer.from(source);
     directory[parts.at(-1)] = { size: body.length, offset: String(offset) };
     bodies.push(body);
     offset += body.length;
@@ -57,7 +61,7 @@ function writeAsar(resourcesDir, members) {
   prefix.writeUInt32LE(json.length, 12);
   json.copy(prefix, 16);
   fs.mkdirSync(resourcesDir, { recursive: true });
-  fs.writeFileSync(path.join(resourcesDir, "ion-dist.asar"), Buffer.concat([prefix, ...bodies]));
+  fs.writeFileSync(path.join(resourcesDir, archiveName), Buffer.concat([prefix, ...bodies]));
 }
 
 async function request(instance, pathname, { host, body, type = "application/json", method = body === undefined ? "GET" : "POST", extraHeaders = {}, auth = true, signal } = {}) {
@@ -1983,6 +1987,139 @@ test("account, profile, avatar, memory, and settings persist across proxy restar
     assert.equal(clearedAvatar.status, 200);
     assert.equal(clearedAvatar.json.avatar_image_url, null);
     assert.equal(clearedAvatar.json.display_avatar, null);
+  } finally {
+    await stop(instance);
+  }
+});
+
+test("readCoworkBasePrompt extracts DESKTOP_3P_BASE_PROMPT from app.asar and ignores unpacked entries", async () => {
+  const promptResources = path.join(root, "cowork-prompt-resources");
+  const expectedPrompt = "<application_details>\nUse `bash` safely\n</application_details>";
+  const chunkSource = `var e=require("./index.chunk-BXQEW2Yt.js").r({DESKTOP_3P_BASE_PROMPT:()=>t}),t=\`<application_details>\\nUse \\\`bash\\\` safely\\n</application_details>\`;Object.defineProperty(exports,"t",{enumerable:!0,get:function(){return t}});`;
+  writeAsar(promptResources, {
+    "index.html": '<!doctype html><html data-build-id="prompt-build"><head></head><body></body></html>',
+    "assets/v1/main.js": "export const ok = true;",
+    "i18n/en-US.json": "{}",
+    "i18n/dynamic/en-US.json": "{}",
+  });
+  writeAsar(promptResources, {
+    "native/addon.node": { unpacked: true, size: 128 },
+    ".vite/build/index.chunk-DpkIPnr5.js": chunkSource,
+  }, "app.asar");
+
+  assert.equal(readCoworkBasePrompt(promptResources), expectedPrompt);
+  assert.equal(readCoworkBasePrompt(path.join(root, "desktop-resources")), null);
+  assert.equal(extractCoworkBasePromptFromChunk('({DESKTOP_3P_BASE_PROMPT:()=>t}),t=`bad ${expr}`'), null);
+
+  const isoEnv = {
+    CLAUDE_LOCAL_STATE_FILE: path.join(root, "cowork-prompt-state.json"),
+    CLAUDE_LOCAL_DESKTOP_RESOURCES: promptResources,
+  };
+  let instance = await start(isoEnv);
+  try {
+    const boot = await request(instance, "/api/bootstrap", { host: "claude.ai" });
+    assert.equal(boot.status, 200);
+    assert.equal(boot.json.system_prompts?.cowork_system_prompt?.value?.prompt, expectedPrompt);
+    assert.deepEqual(boot.json.cowork_sysprompt_map, {});
+
+    const sysPrompts = await request(instance, "/api/bootstrap/local/system_prompts", { host: "claude.ai" });
+    assert.equal(sysPrompts.status, 200);
+    assert.equal(sysPrompts.json.cowork_system_prompt.value.prompt, expectedPrompt);
+
+    const sysMap = await request(instance, "/api/bootstrap/local/cowork_sysprompt_map", { host: "claude.ai" });
+    assert.equal(sysMap.status, 200);
+    assert.deepEqual(sysMap.json, {});
+
+    const preflight = await request(instance, "/api/directory/plugins?limit=10", {
+      host: "api.anthropic.com",
+      method: "OPTIONS",
+      extraHeaders: {
+        origin: "https://claude.ai",
+        "access-control-request-method": "GET",
+        "access-control-request-headers": "anthropic-beta, x-organization-uuid",
+      },
+    });
+    assert.equal(preflight.status, 204);
+    assert.equal(preflight.headers["access-control-allow-origin"], "https://claude.ai");
+    assert.equal(preflight.headers["access-control-allow-credentials"], "true");
+    assert.equal(preflight.headers["access-control-allow-headers"], "anthropic-beta, x-organization-uuid");
+
+    const pluginsRes = await request(instance, "/api/directory/plugins?limit=10", {
+      host: "api.anthropic.com",
+      extraHeaders: { origin: "https://claude.ai" },
+    });
+    assert.equal(pluginsRes.status, 200);
+    assert.equal(pluginsRes.headers["access-control-allow-origin"], "https://claude.ai");
+    assert.equal(pluginsRes.headers["access-control-allow-credentials"], "true");
+    assert.deepEqual(pluginsRes.json.data, []);
+
+    const blockedCors = await request(instance, "/api/directory/plugins?limit=10", {
+      host: "api.anthropic.com",
+      extraHeaders: { origin: "https://untrusted.example" },
+    });
+    assert.equal(blockedCors.status, 200);
+    assert.equal(blockedCors.headers["access-control-allow-origin"], undefined);
+
+    const defaultMkt = await request(instance, "/api/organizations/local/marketplaces/list-default-marketplaces", {
+      host: "claude.ai",
+    });
+    assert.equal(defaultMkt.status, 200);
+    assert.equal(defaultMkt.json.marketplaces[0].name, "anthropic-plugin-directory");
+    assert.equal(defaultMkt.json.marketplaces[0].is_visible_for_org, true);
+
+    const unsub = await request(
+      instance,
+      `/api/organizations/local/marketplaces/${defaultMkt.json.marketplaces[0].id}/account-subscription`,
+      { host: "claude.ai", method: "PUT", body: { state: "removed" } },
+    );
+    assert.equal(unsub.status, 200);
+    assert.equal(unsub.json.is_visible_for_org, false);
+
+    const createdMkt = await request(instance, "/api/organizations/local/marketplaces/create-account-marketplace", {
+      host: "claude.ai",
+      method: "POST",
+      body: { name: "local-custom", source: "github", source_url: "https://github.com/example/custom-plugins" },
+    });
+    assert.equal(createdMkt.status, 200);
+    assert.equal(createdMkt.json.name, "local-custom");
+    assert.equal(createdMkt.json.sync_status, "success");
+
+    const updatedMkt = await request(
+      instance,
+      `/api/organizations/local/marketplaces/${createdMkt.json.id}/account-update`,
+      { host: "claude.ai", method: "PUT", body: { auto_sync_on_push: true } },
+    );
+    assert.equal(updatedMkt.status, 200);
+    assert.equal(updatedMkt.json.auto_sync_on_push, true);
+
+    const accountListPlugins = await request(
+      instance,
+      `/api/organizations/local/marketplaces/${createdMkt.json.id}/plugins/account-list-plugins`,
+      { host: "claude.ai" },
+    );
+    assert.equal(accountListPlugins.status, 200);
+    assert.deepEqual(accountListPlugins.json.plugins, []);
+
+    const ccMarketplaces = await request(instance, "/api/claude_code/organizations/local/plugins/marketplaces", {
+      host: "claude.ai",
+    });
+    assert.equal(ccMarketplaces.status, 200);
+    assert.deepEqual(ccMarketplaces.json.marketplaces.map((m) => m.name), ["local-custom"]);
+
+    await stop(instance);
+    instance = await start(isoEnv);
+
+    const defaultAfter = await request(instance, "/api/organizations/local/marketplaces/list-default-marketplaces", {
+      host: "claude.ai",
+    });
+    assert.equal(defaultAfter.json.marketplaces[0].is_visible_for_org, false);
+
+    const accountAfter = await request(instance, "/api/organizations/local/marketplaces/list-account-marketplaces", {
+      host: "claude.ai",
+    });
+    assert.equal(accountAfter.json.marketplaces.length, 1);
+    assert.equal(accountAfter.json.marketplaces[0].name, "local-custom");
+    assert.equal(accountAfter.json.marketplaces[0].auto_sync_on_push, true);
   } finally {
     await stop(instance);
   }

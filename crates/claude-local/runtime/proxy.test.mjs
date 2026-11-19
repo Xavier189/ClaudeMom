@@ -63,11 +63,14 @@ async function response(req, body) {
   return result;
 }
 
-async function request(pathname, { host, body, method = body === undefined ? "GET" : "POST", beforeBody } = {}) {
+async function request(pathname, { host, body, method = body === undefined ? "GET" : "POST", extraHeaders = {}, beforeBody } = {}) {
   const raw = body === undefined ? undefined : JSON.stringify(body);
-  const headers = raw === undefined ? {} : {
-    "content-type": "application/json",
-    "content-length": Buffer.byteLength(raw),
+  const headers = {
+    ...(raw === undefined ? {} : {
+      "content-type": "application/json",
+      "content-length": Buffer.byteLength(raw),
+    }),
+    ...extraHeaders,
   };
   const send = async (req) => {
     if (beforeBody) {
@@ -1033,4 +1036,50 @@ test("mock routes expose memory contract, account top-level uuid, and persisted 
     host: "claude.ai",
   });
   assert.deepEqual(getUserSettings.body.content.entries.font_size, { value: 14 });
+});
+
+test("cowork system_prompts, trusted CORS preflight, and marketplace routes satisfy desktop validators", async () => {
+  const prompts = await request("/api/bootstrap/local/system_prompts", { host: "claude.ai" });
+  assert.equal(prompts.status, 200);
+  assert.equal(typeof prompts.body.cowork_system_prompt?.value?.prompt, "string");
+  assert.ok(prompts.body.cowork_system_prompt.value.prompt.trim().length > 0);
+
+  const syspromptMap = await request("/api/bootstrap/local/cowork_sysprompt_map", { host: "claude.ai" });
+  assert.equal(syspromptMap.status, 200);
+  assert.deepEqual(syspromptMap.body, {});
+
+  const preflight = await requestText("api.anthropic.com", "/api/directory/plugins?limit=1", {
+    origin: "https://claude.ai",
+    "access-control-request-method": "GET",
+    "access-control-request-headers": "anthropic-beta, x-test-header",
+  });
+  assert.equal(preflight.status, 200);
+  assert.equal(preflight.headers["access-control-allow-origin"], "https://claude.ai");
+  assert.equal(preflight.headers["access-control-allow-credentials"], "true");
+
+  const untrusted = await requestText("api.anthropic.com", "/api/directory/plugins?limit=1", {
+    origin: "https://untrusted.example",
+  });
+  assert.equal(untrusted.status, 200);
+  assert.equal(untrusted.headers["access-control-allow-origin"], undefined);
+
+  const defaultMkt = await request("/api/organizations/local/marketplaces/list-default-marketplaces", { host: "claude.ai" });
+  assert.equal(defaultMkt.status, 200);
+  assert.ok(Array.isArray(defaultMkt.body.marketplaces) && defaultMkt.body.marketplaces.length > 0);
+  assert.equal(defaultMkt.body.marketplaces[0].name, "anthropic-plugin-directory");
+
+  const accountListPlugins = await request(
+    `/api/organizations/local/marketplaces/${defaultMkt.body.marketplaces[0].id}/plugins/account-list-plugins`,
+    { host: "claude.ai" },
+  );
+  assert.equal(accountListPlugins.status, 200);
+  assert.deepEqual(accountListPlugins.body.plugins, []);
+
+  const topAccountListPlugins = await request("/api/organizations/local/plugins/account-list-plugins", { host: "claude.ai" });
+  assert.equal(topAccountListPlugins.status, 200);
+  assert.deepEqual(topAccountListPlugins.body.plugins, []);
+
+  const ccMarketplaces = await request("/api/claude_code/organizations/local/plugins/marketplaces", { host: "claude.ai" });
+  assert.equal(ccMarketplaces.status, 200);
+  assert.ok(Array.isArray(ccMarketplaces.body.marketplaces));
 });
