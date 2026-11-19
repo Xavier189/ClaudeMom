@@ -153,8 +153,25 @@ export function endFrame(trailers = {}) {
 export const ts = (d = new Date()) =>
   Buffer.concat([i64(1, BigInt(Math.floor(d.getTime() / 1000))), vi(2, d.getMilliseconds() * 1e6)]);
 
-/** Conversation{id,title,status,current_leaf_message_id,created_at,updated_at} */
-export function conversation({ id, title, status = 1, leaf, created, updated, model }) {
+/**
+ * Conversation{
+ *   id=1, title=2, status=3, created_at=4, updated_at=5, model=6,
+ *   current_leaf_message_id=7, status_user_message_id=23,
+ *   status_assistant_message_id=24, interrupt_allowed=52
+ * }
+ */
+export function conversation({
+  id,
+  title,
+  status = 1,
+  leaf,
+  created,
+  updated,
+  model,
+  statusUserMessageId,
+  statusAssistantMessageId,
+  interruptAllowed,
+}) {
   return Buffer.concat([
     ld(1, id),
     title ? ld(2, title) : Buffer.alloc(0),
@@ -163,6 +180,9 @@ export function conversation({ id, title, status = 1, leaf, created, updated, mo
     updated ? ld(5, ts(updated)) : Buffer.alloc(0),
     model ? ld(6, ld(2, model)) : Buffer.alloc(0),
     leaf ? ld(7, leaf) : Buffer.alloc(0),
+    statusUserMessageId ? ld(23, statusUserMessageId) : Buffer.alloc(0),
+    statusAssistantMessageId ? ld(24, statusAssistantMessageId) : Buffer.alloc(0),
+    interruptAllowed !== undefined ? vi(52, interruptAllowed ? 1 : 0) : Buffer.alloc(0),
   ]);
 }
 
@@ -198,17 +218,46 @@ export function displayGroup({ id, messageId, index = 0, style = "inline", compl
 
 const BLOCK_STATE = { running: 1, complete: 2, error: 3, pendingApproval: 4, cancelled: 5 };
 
-/** ContentBlock{id=1,display_group_id=2,index=3,is_complete=4,state=8,text=9,text_format=10} */
-export function contentBlock({ id, groupId, index = 0, complete = true, state, text = "", markdown = true }) {
-  return Buffer.concat([
+/** ThinkingDisplay{started_at=1,completed_at=2,estimated_tokens=3} */
+export const thinkingDisplay = ({ startedAt, completedAt, estimatedTokens } = {}) =>
+  Buffer.concat([
+    startedAt ? ld(1, ts(startedAt)) : Buffer.alloc(0),
+    completedAt ? ld(2, ts(completedAt)) : Buffer.alloc(0),
+    estimatedTokens ? vi(3, estimatedTokens) : Buffer.alloc(0),
+  ]);
+
+/**
+ * ContentBlock{
+ *   id=1, display_group_id=2, index=3, is_complete=4, state=8, text=9,
+ *   text_format=10, summaries=12, thinking_display=21
+ * }
+ */
+export function contentBlock({
+  id,
+  groupId,
+  index = 0,
+  complete = true,
+  state,
+  text = "",
+  markdown = true,
+  plain = false,
+  summaries = [],
+  thinking,
+}) {
+  const parts = [
     ld(1, id),
     ld(2, groupId),
     vi(3, index),
     complete ? vi(4, 1) : Buffer.alloc(0),
     state ? vi(8, BLOCK_STATE[state] ?? state) : Buffer.alloc(0),
     text ? ld(9, text) : Buffer.alloc(0),
-    markdown ? ld(10, vi(1, 2)) : Buffer.alloc(0),
-  ]);
+    plain ? ld(10, vi(1, 1)) : markdown ? ld(10, vi(1, 2)) : Buffer.alloc(0),
+  ];
+  for (const summary of summaries) {
+    if (summary) parts.push(ld(12, ld(1, summary)));
+  }
+  if (thinking) parts.push(ld(21, thinkingDisplay(thinking)));
+  return Buffer.concat(parts);
 }
 
 /** TurnDisposition{trigger_message_id,state} state: RUNNING=1 FINISHED=2 */
@@ -216,23 +265,36 @@ export const turnDisposition = (triggerId, state) =>
   Buffer.concat([ld(1, triggerId), vi(2, state)]);
 
 /**
- * ConversationUpdate{conversation=2, messages=3, display_groups=4,
- * content_blocks=5, turn_disposition=31}
+ * ConversationUpdate{replace_all_state=1, conversation=2, messages=3,
+ * display_groups=4, content_blocks=5, mutation_acks=20, turn_disposition=31}
  */
-export function conversationUpdate({ conv, messages = [], groups = [], blocks = [], turn, replaceAll = false }) {
+export function conversationUpdate({
+  conv,
+  messages = [],
+  groups = [],
+  blocks = [],
+  mutationAcks = [],
+  turn,
+  replaceAll = false,
+}) {
   const parts = [];
   if (replaceAll) parts.push(vi(1, 1));
   if (conv) parts.push(ld(2, conv));
   for (const m of messages) parts.push(ld(3, m));
   for (const g of groups) parts.push(ld(4, g));
   for (const b of blocks) parts.push(ld(5, b));
+  for (const ack of mutationAcks) parts.push(ld(20, ack));
   if (turn) parts.push(ld(31, turnDisposition(turn.trigger, turn.state)));
   return Buffer.concat(parts);
 }
 
-/** ContentBlockAppend{content_block_id=1, text_delta=2} */
-export const contentBlockAppend = (blockId, delta) =>
-  Buffer.concat([ld(1, blockId), ld(2, delta)]);
+/** ContentBlockAppend{content_block_id=1, text_delta=2, thinking_summary=6} */
+export const contentBlockAppend = (blockId, delta = "", { thinkingSummary } = {}) =>
+  Buffer.concat([
+    ld(1, blockId),
+    delta ? ld(2, delta) : Buffer.alloc(0),
+    thinkingSummary ? ld(6, ld(1, thinkingSummary)) : Buffer.alloc(0),
+  ]);
 
 const STREAM_EVENT = { update: 1, append: 2, error: 3, messageLimit: 4, mutationAck: 5, heartbeat: 6 };
 
@@ -241,13 +303,14 @@ export const streamError = (type, message, retryable = true) =>
   Buffer.concat([ld(1, type), ld(2, message), vi(4, retryable ? 1 : 0)]);
 
 /**
- * StreamEvent —— oneof "event"：update=1 / append=2 / error=3 / heartbeat=6。
+ * StreamEvent —— oneof "event"：update=1 / append=2 / error=3 / mutationAck=5 / heartbeat=6。
  * version=10（Version{value=1}）可选，这里不带。
  */
-export function streamEvent({ update, append, error, heartbeat }) {
+export function streamEvent({ update, append, error, mutationAck: ack, heartbeat }) {
   if (update) return ld(STREAM_EVENT.update, update);
   if (append) return ld(STREAM_EVENT.append, append);
   if (error) return ld(STREAM_EVENT.error, error);
+  if (ack) return ld(STREAM_EVENT.mutationAck, ack);
   if (heartbeat !== undefined) return ld(STREAM_EVENT.heartbeat, vi(1, heartbeat));
   return Buffer.alloc(0);
 }
@@ -259,11 +322,12 @@ export const streamTimelineResponse = (event) => ld(1, event);
 export const mutationId = (sessionId, version) =>
   Buffer.concat([sessionId ? ld(1, sessionId) : Buffer.alloc(0), version !== undefined ? i64(2, version) : Buffer.alloc(0)]);
 
-/** MutationAck{high_water_mark=1, applied=2(oneof), error=3} */
-export function mutationAck({ sessionId, version, applied = true }) {
+/** MutationAck{high_water_mark=1, applied=2(oneof), error=3, stop_generation_effect=4} */
+export function mutationAck({ sessionId, version, applied = true, stopGenerationEffect }) {
   return Buffer.concat([
     ld(1, mutationId(sessionId, version)),
     applied ? vi(2, 1) : Buffer.alloc(0),
+    stopGenerationEffect !== undefined ? vi(4, stopGenerationEffect) : Buffer.alloc(0),
   ]);
 }
 

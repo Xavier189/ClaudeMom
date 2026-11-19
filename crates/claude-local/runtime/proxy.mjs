@@ -27,7 +27,7 @@ import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { createConversationService } from "./conversation-service.mjs";
 import { isPatchedStartupAsset, startupAssets } from "./scripts/patch-dictation-start.mjs";
-import { createGatewayStreamParser, createStateStore, gatewayBody, gatewayHttpError, gatewayModel, gatewayTarget, isPrivateFile, mergePoolModels, modelList, modelSelectors, modelWindow, normalizeCurrentUserAccess, planProfile, runtimeConfig } from "./runtime.mjs";
+import { createGatewayStreamParser, createStateStore, gatewayBody, gatewayHttpError, gatewayModel, gatewayTarget, isPrivateFile, mergePoolModels, modelList, modelSelectors, modelWindow, normalizeCurrentUserAccess, planProfile, runtimeConfig, sanitizeJsonValue } from "./runtime.mjs";
 import { createOfficialAssets } from "./official-assets.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -469,11 +469,22 @@ function noteClient() {
 
 const CONV_STATE = new Map();
 const NOTIFICATION_SETTINGS = new Map();
+const LOCAL_SETTINGS = {
+  account: {},
+  accountSettings: {},
+  accountProfile: {},
+  orgSettings: {},
+  memorySettings: {},
+  reflectionsSettings: {},
+  coworkSettings: {},
+  userSettings: {},
+  memoryData: {},
+};
 let DEVICE_ROW = null; // Code 模式注册的设备行 {id, k, ...}
 const stateStore = createStateStore(STATE_FILE, CONV_STATE, NOTIFICATION_SETTINGS, (warning) => {
   persistenceWarning = warning;
   console.error(warning);
-});
+}, LOCAL_SETTINGS);
 
 function ensureConv(uuid) {
   if (!CONV_STATE.has(uuid)) {
@@ -550,11 +561,85 @@ const FAKE_ACCOUNT = {
 
 const LOCAL_MEMBERSHIP_ID = "11111111-2222-4333-8444-555555555556";
 
+function effectiveOrg() {
+  const saved = LOCAL_SETTINGS.orgSettings || {};
+  return {
+    ...ORG,
+    ...saved,
+    settings: {
+      ...ORG.settings,
+      ...(saved.settings && typeof saved.settings === "object" ? saved.settings : {}),
+    },
+  };
+}
+
+function effectiveAccountSettings(base = {}) {
+  const saved = LOCAL_SETTINGS.accountSettings || {};
+  const baseObj = base && typeof base === "object" && !Array.isArray(base) ? base : {};
+  const merged = {
+    ...baseObj,
+    ...ACCOUNT.settings,
+    ...saved,
+  };
+  const baseMcp = baseObj.enabled_mcp_tools && typeof baseObj.enabled_mcp_tools === "object" ? baseObj.enabled_mcp_tools : {};
+  const acctMcp = ACCOUNT.settings?.enabled_mcp_tools && typeof ACCOUNT.settings.enabled_mcp_tools === "object" ? ACCOUNT.settings.enabled_mcp_tools : {};
+  const savedMcp = saved.enabled_mcp_tools && typeof saved.enabled_mcp_tools === "object" ? saved.enabled_mcp_tools : {};
+  if (Object.keys(baseMcp).length || Object.keys(acctMcp).length || Object.keys(savedMcp).length) {
+    const nextMcp = { ...baseMcp, ...acctMcp, ...savedMcp };
+    for (const [k, v] of Object.entries(nextMcp)) {
+      if (v === null) delete nextMcp[k];
+    }
+    merged.enabled_mcp_tools = nextMcp;
+  }
+  return merged;
+}
+
+function savedAccountFields() {
+  const saved = LOCAL_SETTINGS.account || {};
+  return {
+    fullName: typeof saved.full_name === "string" ? saved.full_name : ACCOUNT.name,
+    preferredName: typeof saved.display_name === "string" ? saved.display_name : ACCOUNT.name,
+    ageVerified: typeof saved.age_is_verified === "boolean" ? saved.age_is_verified : true,
+  };
+}
+
+function mergeSettingsPatch(target, patch) {
+  const clean = sanitizeJsonValue(patch);
+  if (!clean || typeof clean !== "object" || Array.isArray(clean)) return target;
+  const next = { ...target };
+  for (const [key, value] of Object.entries(clean)) {
+    if (value && typeof value === "object" && !Array.isArray(value) &&
+        ["enabled_mcp_tools", "features_viewed", "entries", "settings"].includes(key)) {
+      const prev = next[key] && typeof next[key] === "object" && !Array.isArray(next[key]) ? next[key] : {};
+      const merged = { ...prev, ...value };
+      if (key === "enabled_mcp_tools") {
+        for (const [k, v] of Object.entries(merged)) {
+          if (v === null) delete merged[k];
+        }
+      }
+      next[key] = merged;
+    } else {
+      next[key] = value;
+    }
+  }
+  return next;
+}
+
+function readMockTemplate(slug, synthetic) {
+  const f = path.join(POC_MOCK, "api", `${slug}.json`);
+  if (!dataManaged && fs.existsSync(f)) {
+    try {
+      return JSON.parse(fs.readFileSync(f, "utf8"));
+    } catch {}
+  }
+  return synthetic;
+}
+
 function localMembership() {
   return {
     uuid: LOCAL_MEMBERSHIP_ID,
     organization_uuid: ORG.uuid,
-    organization: ORG,
+    organization: effectiveOrg(),
     role: "admin",
     status: "active",
     seat_tier: "full_member",
@@ -566,24 +651,30 @@ function localMembership() {
 }
 
 function fakeAccount() {
+  const org = effectiveOrg();
   const membership = localMembership();
+  const { fullName, preferredName, ageVerified } = savedAccountFields();
   return {
     ...FAKE_ACCOUNT,
     tagged_id: `acct_${ACCOUNT.uuid}`,
     email_address: ACCOUNT.email,
-    display_name: ACCOUNT.name,
+    name: fullName,
+    full_name: fullName,
+    display_name: preferredName,
     created_at: "2026-01-01T00:00:00Z",
     updated_at: "2026-01-01T00:00:00Z",
     is_verified: true,
-    age_is_verified: true,
+    age_is_verified: ageVerified,
     is_anonymous: false,
     onboarding_complete: true,
+    organization: org,
     workspace_memberships: [membership],
     invites: [],
     never_accepted_legal_document_types: [],
     accepted_clickwrap_versions: {},
-    display_avatar: null,
-    settings: { ...ACCOUNT.settings },
+    avatar_image_url: LOCAL_SETTINGS.accountProfile?.avatar_image_url ?? null,
+    display_avatar: LOCAL_SETTINGS.accountProfile?.display_avatar ?? null,
+    settings: effectiveAccountSettings(),
     memberships: [membership],
     memberships_incomplete: false,
   };
@@ -591,14 +682,15 @@ function fakeAccount() {
 
 function localAccount(source = {}) {
   const account = source && typeof source === "object" && !Array.isArray(source) ? source : {};
+  const org = effectiveOrg();
   const normalized = {
     ...account,
     ...fakeAccount(),
-    settings: { ...(account.settings || {}), ...ACCOUNT.settings },
+    settings: effectiveAccountSettings(account.settings),
   };
   const membership = localMembership();
   normalized.organization_uuid = ORG.uuid;
-  normalized.organization = ORG;
+  normalized.organization = org;
   normalized.plan_type = plan.plan;
   normalized.plan = plan.plan;
   normalized.tier = plan.plan;
@@ -618,6 +710,7 @@ function localAccount(source = {}) {
 
 function normalizeLocalIdentity(source = {}) {
   const payload = source && typeof source === "object" && !Array.isArray(source) ? source : {};
+  const org = effectiveOrg();
   const membership = localMembership();
   const account = localAccount(payload.account);
   const user = localAccount(payload.user || payload.account);
@@ -625,34 +718,38 @@ function normalizeLocalIdentity(source = {}) {
     ...payload,
     account,
     user,
-    organization: ORG,
-    activeOrganization: ORG,
-    organizations: [ORG],
+    organization: org,
+    activeOrganization: org,
+    organizations: [org],
     memberships: [membership],
     resolved_org_uuid: ORG.uuid,
     org_uuid: ORG.uuid,
     active_org_uuid: ORG.uuid,
     organization_uuid: ORG.uuid,
-    locale: runtime.localization ? "zh-Hans" : (payload.locale || "en-US"),
+    locale: LOCAL_SETTINGS.accountProfile?.locale || (runtime.localization ? "zh-Hans" : (payload.locale || "en-US")),
   };
 }
 
 function normalizeAccountProfile(source = {}) {
   const profile = source && typeof source === "object" && !Array.isArray(source) ? source : {};
+  const org = effectiveOrg();
+  const membership = localMembership();
+  const { fullName, preferredName } = savedAccountFields();
   return {
     ...profile,
+    ...(LOCAL_SETTINGS.accountProfile || {}),
     account: localAccount(profile.account),
-    organization: ORG,
+    organization: org,
     organization_uuid: ORG.uuid,
-    activeOrganization: ORG,
+    activeOrganization: org,
     resolved_org_uuid: ORG.uuid,
-    display_name: ACCOUNT.name,
-    full_name: ACCOUNT.name,
+    display_name: preferredName,
+    full_name: fullName,
     email_address: ACCOUNT.email,
-    locale: runtime.localization ? "zh-Hans" : (profile.locale || "en-US"),
-    membership: localMembership(),
-    memberships: [localMembership()],
-    workspace_memberships: [localMembership()],
+    locale: LOCAL_SETTINGS.accountProfile?.locale || (runtime.localization ? "zh-Hans" : (profile.locale || "en-US")),
+    membership,
+    memberships: [membership],
+    workspace_memberships: [membership],
   };
 }
 
@@ -756,13 +853,15 @@ function useClassicHome(result, template) {
 }
 
 let resolvedBootstrapCache;
-// 主页问候语里带着称呼：模板里是「Local User」（脱敏时换的），按设置里的用户名换掉。
+// 主页问候语里带着称呼：模板里是「Local User」（脱敏时换的），按设置或个人资料里的称呼换掉。
 const TEMPLATE_DISPLAY_NAME = "Local User";
-function withDisplayName(value) {
-  if (displayName === TEMPLATE_DISPLAY_NAME) return value;
-  if (typeof value === "string") return value.split(TEMPLATE_DISPLAY_NAME).join(displayName);
-  if (Array.isArray(value)) return value.map(withDisplayName);
-  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, withDisplayName(item)]));
+function withDisplayName(value, activeName = savedAccountFields().preferredName || displayName) {
+  if (activeName === TEMPLATE_DISPLAY_NAME) return value;
+  if (typeof value === "string") return value.split(TEMPLATE_DISPLAY_NAME).join(activeName);
+  if (Array.isArray(value)) return value.map((item) => withDisplayName(item, activeName));
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, withDisplayName(item, activeName)]));
+  }
   return value;
 }
 
@@ -782,7 +881,7 @@ function resolvedBootstrap() {
   };
   // 录制账号自己的状态，不属于本地模式：身份验证待办（hold_notice）会让 Claude 弹「完成验证以继续」、拦掉回复。
   result.hold_notice = null;
-  result.personalized_greeting = withDisplayName(result.personalized_greeting);
+  result.personalized_greeting = withDisplayName(result.personalized_greeting, savedAccountFields().preferredName || displayName);
   if (runtime.cowork) forceCowork(result, template);
   enableLocalThemeRenderer(result);
   result.current_user_access = normalizeCurrentUserAccess(result.current_user_access, runtime);
@@ -962,6 +1061,112 @@ function generateSessionTitle(rawText, requestedModel, emptyFallback, callback) 
   greq.end(payload);
 }
 
+function extractMultipartFile(contentType, raw) {
+  const match = String(contentType || "").match(/boundary=(?:"([^"]+)"|([^;\s]+))/i);
+  const boundary = match?.[1] || match?.[2];
+  if (!boundary || !raw?.length) return null;
+  const delim = Buffer.from(`--${boundary}`);
+  let pos = raw.indexOf(delim);
+  while (pos >= 0) {
+    const start = pos + delim.length;
+    if (raw.subarray(start, start + 2).equals(Buffer.from("--"))) break;
+    const headerStart = raw.subarray(start, start + 2).equals(Buffer.from("\r\n")) ? start + 2 : start;
+    const headerEnd = raw.indexOf(Buffer.from("\r\n\r\n"), headerStart);
+    if (headerEnd < 0) break;
+    const headers = raw.subarray(headerStart, headerEnd).toString("utf8");
+    const nextPos = raw.indexOf(delim, headerEnd + 4);
+    if (nextPos < 0) break;
+    const bodyEnd = raw.subarray(nextPos - 2, nextPos).equals(Buffer.from("\r\n")) ? nextPos - 2 : nextPos;
+    if (/\bname="file"/i.test(headers)) {
+      const mimeMatch = headers.match(/^content-type:\s*([^\r\n;]+)/im);
+      return { mime: (mimeMatch?.[1] || "image/png").trim().toLowerCase(), data: raw.subarray(headerEnd + 4, bodyEnd) };
+    }
+    pos = nextPos;
+  }
+  return null;
+}
+
+function currentUserSettingsResponse() {
+  const base = readMockTemplate("claude_code_user_settings", {
+    userId: ACCOUNT.uuid,
+    version: 1,
+    lastModified: "2026-01-01T00:00:00Z",
+    checksum: "local-1",
+    content: { entries: {} },
+  });
+  const saved = LOCAL_SETTINGS.userSettings || {};
+  const entries = {
+    ...(base.content?.entries || {}),
+    ...(saved.entries || {}),
+  };
+  return {
+    uuid: ORG.uuid,
+    userId: ACCOUNT.uuid,
+    version: saved.version ?? base.version ?? 1,
+    lastModified: saved.lastModified ?? base.lastModified ?? "2026-01-01T00:00:00Z",
+    checksum: saved.checksum ?? base.checksum ?? "local-1",
+    settings: saved.settings || {},
+    content: { entries },
+  };
+}
+
+function handleClaudeCodeUserSettings(req, res) {
+  if (req.method === "GET") {
+    const payload = currentUserSettingsResponse();
+    const etag = JSON.stringify(payload.checksum);
+    const ifNoneMatch = String(req.headers["if-none-match"] || "").trim();
+    if (ifNoneMatch && (ifNoneMatch === etag || ifNoneMatch === payload.checksum)) {
+      res.writeHead(304, { etag, "cache-control": "no-store" });
+      return res.end();
+    }
+    return json(res, payload, 200, { etag });
+  }
+  return readBody(req, (raw) => {
+    const patch = sanitizeJsonValue(decodeJsonBody(req, raw)) || {};
+    const current = currentUserSettingsResponse();
+    const incomingEntries = patch.content?.entries && typeof patch.content.entries === "object" && !Array.isArray(patch.content.entries)
+      ? patch.content.entries
+      : (patch.entries && typeof patch.entries === "object" && !Array.isArray(patch.entries) ? patch.entries : null);
+    const nextEntries = incomingEntries
+      ? { ...current.content.entries, ...incomingEntries }
+      : { ...current.content.entries };
+    for (const [k, v] of Object.entries(nextEntries)) {
+      if (v === null) delete nextEntries[k];
+    }
+    const nextVersion = (LOCAL_SETTINGS.userSettings.version ?? current.version ?? 1) + 1;
+    LOCAL_SETTINGS.userSettings = {
+      version: nextVersion,
+      lastModified: now(),
+      checksum: `local-${nextVersion}`,
+      entries: nextEntries,
+      settings: patch.settings && typeof patch.settings === "object" && !Array.isArray(patch.settings)
+        ? mergeSettingsPatch(LOCAL_SETTINGS.userSettings.settings || {}, patch.settings)
+        : (LOCAL_SETTINGS.userSettings.settings || {}),
+    };
+    stateStore.flush();
+    const payload = currentUserSettingsResponse();
+    return json(res, payload, 200, { etag: JSON.stringify(payload.checksum) });
+  });
+}
+
+function handlePersistedSettings(req, res, { storeKey, templateSlug, synthetic, unwrapKey, invalidateBootstrap = false }) {
+  const current = () => ({
+    ...(templateSlug ? readMockTemplate(templateSlug, synthetic) : synthetic),
+    ...(LOCAL_SETTINGS[storeKey] || {}),
+  });
+  if (req.method === "GET") return json(res, current());
+  return readBody(req, (raw) => {
+    const rawPatch = sanitizeJsonValue(decodeJsonBody(req, raw)) || {};
+    const patch = unwrapKey && rawPatch[unwrapKey] && typeof rawPatch[unwrapKey] === "object" && !Array.isArray(rawPatch[unwrapKey])
+      ? rawPatch[unwrapKey]
+      : rawPatch;
+    LOCAL_SETTINGS[storeKey] = mergeSettingsPatch(LOCAL_SETTINGS[storeKey] || {}, patch);
+    if (invalidateBootstrap) resolvedBootstrapCache = undefined;
+    stateStore.flush();
+    return json(res, current());
+  });
+}
+
 function mockApi(req, res, url) {
   const p = url.pathname.replace(/\/+$/, "");
   const method = req.method;
@@ -998,13 +1203,169 @@ function mockApi(req, res, url) {
     return json(res, { ...base, data: merged });
   }
 
+  if (p === "/api/account" && (method === "GET" || method === "PUT" || method === "PATCH")) {
+    if (method === "GET") return jsonWithActiveOrg(res, localAccount(resolvedBootstrap().account));
+    return readBody(req, (raw) => {
+      const patch = sanitizeJsonValue(decodeJsonBody(req, raw)) || {};
+      if (typeof patch.full_name === "string") LOCAL_SETTINGS.account.full_name = patch.full_name;
+      else if (typeof patch.name === "string") LOCAL_SETTINGS.account.full_name = patch.name;
+      if (typeof patch.display_name === "string") LOCAL_SETTINGS.account.display_name = patch.display_name;
+      if (typeof patch.age_is_verified === "boolean") LOCAL_SETTINGS.account.age_is_verified = patch.age_is_verified;
+      if (patch.settings && typeof patch.settings === "object" && !Array.isArray(patch.settings)) {
+        LOCAL_SETTINGS.accountSettings = mergeSettingsPatch(LOCAL_SETTINGS.accountSettings || {}, patch.settings);
+      }
+      resolvedBootstrapCache = undefined;
+      stateStore.flush();
+      return jsonWithActiveOrg(res, localAccount(resolvedBootstrap().account));
+    });
+  }
+
+  if (p === "/api/account/settings" && (method === "GET" || method === "PATCH" || method === "PUT" || method === "POST")) {
+    if (method === "GET") return json(res, effectiveAccountSettings());
+    return readBody(req, (raw) => {
+      const rawPatch = sanitizeJsonValue(decodeJsonBody(req, raw)) || {};
+      const patch = rawPatch.settings && typeof rawPatch.settings === "object" && !Array.isArray(rawPatch.settings) &&
+        Object.keys(rawPatch).length === 1 ? rawPatch.settings : rawPatch;
+      LOCAL_SETTINGS.accountSettings = mergeSettingsPatch(LOCAL_SETTINGS.accountSettings || {}, patch);
+      resolvedBootstrapCache = undefined;
+      stateStore.flush();
+      return json(res, localAccount(resolvedBootstrap().account));
+    });
+  }
+
+  if (p === "/api/account_profile" && (method === "GET" || method === "PUT" || method === "PATCH" || method === "POST")) {
+    const profileTemplate = () => readMockTemplate("account_profile", {
+      work_function: "", conversation_preferences: null, cowork_global_instructions: null,
+      cowork_instructions_union: false, conversation_preferences_cloud_max_chars: 10000,
+      conversation_preferences_over_cloud_max_chars: false,
+      locale: runtime.localization ? "zh-Hans" : "en-US", onboarding_topics: [], science_fields: [],
+      avatar: null, pixel_avatar: null, avatar_image_url: null, display_avatar: null,
+    });
+    if (method === "GET") return jsonWithActiveOrg(res, normalizeAccountProfile(profileTemplate()));
+    return readBody(req, (raw) => {
+      const patch = sanitizeJsonValue(decodeJsonBody(req, raw)) || {};
+      if (typeof patch.full_name === "string") LOCAL_SETTINGS.account.full_name = patch.full_name;
+      if (typeof patch.display_name === "string") LOCAL_SETTINGS.account.display_name = patch.display_name;
+      const ignored = new Set([
+        "account", "organization", "activeOrganization", "organization_uuid", "resolved_org_uuid",
+        "membership", "memberships", "workspace_memberships", "email_address", "full_name", "display_name",
+      ]);
+      const next = { ...(LOCAL_SETTINGS.accountProfile || {}) };
+      for (const [k, v] of Object.entries(patch)) {
+        if (!ignored.has(k)) next[k] = v;
+      }
+      LOCAL_SETTINGS.accountProfile = next;
+      resolvedBootstrapCache = undefined;
+      stateStore.flush();
+      return jsonWithActiveOrg(res, normalizeAccountProfile(profileTemplate()));
+    });
+  }
+
+  if (p === "/api/account_avatar_image" && (method === "POST" || method === "DELETE")) {
+    if (method === "DELETE") {
+      LOCAL_SETTINGS.accountProfile = {
+        ...(LOCAL_SETTINGS.accountProfile || {}),
+        avatar_image_url: null,
+        display_avatar: null,
+      };
+      resolvedBootstrapCache = undefined;
+      stateStore.flush();
+      return json(res, { avatar_image_url: null, display_avatar: null });
+    }
+    return readBody(req, (raw) => {
+      const file = extractMultipartFile(req.headers["content-type"], raw);
+      const allowed = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp"]);
+      if (!file || !allowed.has(file.mime) || !file.data.length) {
+        return json(res, { error: { message: "Invalid avatar image upload" } }, 400);
+      }
+      if (file.data.length > 512 * 1024) {
+        return json(res, { error: { message: "Avatar image exceeds local storage limit" } }, 413);
+      }
+      const mime = file.mime === "image/jpg" ? "image/jpeg" : file.mime;
+      const urlData = `data:${mime};base64,${file.data.toString("base64")}`;
+      const displayAvatar = { type: "uploaded_image", url: urlData };
+      LOCAL_SETTINGS.accountProfile = {
+        ...(LOCAL_SETTINGS.accountProfile || {}),
+        avatar_image_url: urlData,
+        display_avatar: displayAvatar,
+      };
+      resolvedBootstrapCache = undefined;
+      stateStore.flush();
+      return json(res, { avatar_image_url: urlData, display_avatar: displayAvatar });
+    });
+  }
+
+  if (/\/reflections\/settings$/.test(p)) {
+    return handlePersistedSettings(req, res, {
+      storeKey: "reflectionsSettings",
+      templateSlug: "reflections_settings",
+      synthetic: { time_alert_daily_minutes: null, quiet_hours: null },
+    });
+  }
+  if (/\/user_settings$/.test(p)) {
+    return handleClaudeCodeUserSettings(req, res);
+  }
+  if (/\/memory\/settings$/.test(p)) {
+    return handlePersistedSettings(req, res, {
+      storeKey: "memorySettings",
+      templateSlug: "memory_settings",
+      synthetic: {
+        enabled_saffron: null, enabled_saffron_search: false, enabled_melange: null,
+        memory_mode: "melange", classic_mode_available: false,
+        melange_available: false, melange_imported_at: null,
+      },
+    });
+  }
+  if (/^\/api\/organizations\/[^/]+\/cowork_settings$/.test(p)) {
+    return handlePersistedSettings(req, res, {
+      storeKey: "coworkSettings",
+      templateSlug: null,
+      synthetic: { cowork_enabled: runtime.cowork },
+      unwrapKey: "cowork_settings",
+      invalidateBootstrap: true,
+    });
+  }
+  if (/^\/api\/organizations\/[^/]+\/memory(?:\/controls)?$/.test(p)) {
+    const currentMemory = () => ({
+      memory: "",
+      controls: [],
+      updated_at: "2026-01-01T00:00:00Z",
+      controls_version: "1",
+      project_import: null,
+      project_memory_mode: null,
+      ...(LOCAL_SETTINGS.memoryData || {}),
+    });
+    if (method === "GET") return json(res, currentMemory());
+    if (method === "DELETE") {
+      LOCAL_SETTINGS.memoryData = {
+        ...currentMemory(),
+        memory: "",
+        controls: [],
+        updated_at: now(),
+        controls_version: String(Date.now()),
+      };
+      stateStore.flush();
+      return json(res, currentMemory());
+    }
+    return readBody(req, (raw) => {
+      const patch = sanitizeJsonValue(decodeJsonBody(req, raw)) || {};
+      const next = currentMemory();
+      if (typeof patch.memory === "string") next.memory = patch.memory;
+      if (Array.isArray(patch.controls)) {
+        next.controls = patch.controls.filter((item) => typeof item === "string");
+      }
+      if ("project_memory_mode" in patch) next.project_memory_mode = patch.project_memory_mode;
+      next.updated_at = now();
+      next.controls_version = String(Date.now());
+      LOCAL_SETTINGS.memoryData = next;
+      stateStore.flush();
+      return json(res, currentMemory());
+    });
+  }
+
   // 录制下来的真实接口形状（mock/api/*.json）
   const apiMap = [
-    [/\/reflections\/settings$/, "reflections_settings"],
-    [/\/user_settings$/, "claude_code_user_settings"],
     [/\/mcp\/remote_servers_with_connection$/, "mcp_servers"],
-    [/\/memory\/settings$/, "memory_settings"],
-    [/^\/api\/account_profile$/, "account_profile"],
     [/\/trial_status$/, "trial_status"],
     [/\/skills\/list-skills$/, "skills"],
     [/\/experiences\/claude_web$/, "experiences"],
@@ -1016,39 +1377,17 @@ function mockApi(req, res, url) {
       const f = path.join(POC_MOCK, "api", `${slug}.json`);
       if (!dataManaged && fs.existsSync(f)) {
         try {
-          const data = JSON.parse(fs.readFileSync(f, "utf8"));
-          return slug === "account_profile"
-            ? jsonWithActiveOrg(res, normalizeAccountProfile(data))
-            : json(res, data);
+          return json(res, JSON.parse(fs.readFileSync(f, "utf8")));
         } catch {}
       }
       if (dataManaged) {
         const synthetic = {
-          reflections_settings: { time_alert_daily_minutes: null, quiet_hours: null },
-          claude_code_user_settings: {
-            userId: ACCOUNT.uuid, version: 1, lastModified: "2026-01-01T00:00:00Z",
-            checksum: "local-1", content: { entries: {} },
-          },
           mcp_servers: [],
-          memory_settings: {
-            enabled_saffron: null, enabled_saffron_search: false, enabled_melange: null,
-            memory_mode: "melange", classic_mode_available: false,
-            melange_available: false, melange_imported_at: null,
-          },
-          account_profile: {
-            work_function: "", conversation_preferences: null, cowork_global_instructions: null,
-            cowork_instructions_union: false, conversation_preferences_cloud_max_chars: 10000,
-            conversation_preferences_over_cloud_max_chars: false,
-            locale: runtime.localization ? "zh-Hans" : "en-US", onboarding_topics: [], science_fields: [],
-            avatar: null, pixel_avatar: null, avatar_image_url: null, display_avatar: null,
-          },
           trial_status: { eligible: false, in_trial: false, trial_status: null },
           skills: { skills: [] },
           experiences: { experiences: [], rules: { global: { rate_limit: null, cooldown: null }, placements: {}, tiers: {} } },
         };
-        return slug === "account_profile"
-          ? jsonWithActiveOrg(res, normalizeAccountProfile(synthetic[slug]))
-          : json(res, synthetic[slug]);
+        return json(res, synthetic[slug]);
       }
     }
   }
@@ -1327,18 +1666,15 @@ function forcedDesktopFeature(value) {
     return json(res, { consents: {}, data: [], prefix: "cookies." });
   }
 
-  if (p === "/api/bootstrap" || p === "/api/account" || p === "/api/account_profile") {
+  if (p === "/api/bootstrap") {
     return jsonWithActiveOrg(res, resolvedBootstrap());
   }
   if (/^\/api\/bootstrap\/[^/]+\/app_start$/.test(p)) {
     return jsonWithActiveOrg(res, resolvedBootstrap());
   }
   if (p === "/api/organizations") {
-    return jsonWithActiveOrg(res, { organizations: [ORG], data: [ORG], items: [ORG] });
-  }
-  // org 级别的设置/记忆/skills 端点：未覆盖的通用 mock 形状会触发前端 parse 失败 notice
-  if (/\/memory\/settings/.test(p)) {
-    return json(res, { settings: {}, entries: [], items: [] });
+    const org = effectiveOrg();
+    return jsonWithActiveOrg(res, { organizations: [org], data: [org], items: [org] });
   }
   if (/\/skills\/download-dot-skill-file/.test(p)) {
     if (runtime.managed && !runtime.recordedDir) {
@@ -1357,9 +1693,10 @@ function forcedDesktopFeature(value) {
   }
   // Join 组织确认
   if (/^\/api\/organizations\/[^/]+\/(join|memberships?)$/.test(p) && method !== "GET") {
+    const org = effectiveOrg();
     return jsonWithActiveOrg(res, {
       ok: true,
-      organization: ORG,
+      organization: org,
       organization_uuid: ORG.uuid,
       membership: localMembership(),
       memberships: [localMembership()],
@@ -1371,7 +1708,24 @@ function forcedDesktopFeature(value) {
   // 而白名单检查正是请求这个接口——每次响应都重写 cookie 会形成死循环，主进程卡死、窗口点不动。
   // 活动组织的 cookie 由 bootstrap / account 等入口设置一次就够了。
   if (/^\/api\/organizations\/[^/]+$/.test(p)) {
-    return json(res, ORG);
+    if (method === "GET") return json(res, effectiveOrg());
+    if (method === "PUT" || method === "PATCH") {
+      return readBody(req, (raw) => {
+        const patch = sanitizeJsonValue(decodeJsonBody(req, raw)) || {};
+        if (patch.cowork_settings && typeof patch.cowork_settings === "object" && !Array.isArray(patch.cowork_settings)) {
+          LOCAL_SETTINGS.coworkSettings = mergeSettingsPatch(LOCAL_SETTINGS.coworkSettings || {}, patch.cowork_settings);
+        }
+        const orgPatch = { ...patch };
+        delete orgPatch.uuid;
+        delete orgPatch.id;
+        delete orgPatch.cowork_settings;
+        LOCAL_SETTINGS.orgSettings = mergeSettingsPatch(LOCAL_SETTINGS.orgSettings || {}, orgPatch);
+        resolvedBootstrapCache = undefined;
+        stateStore.flush();
+        return json(res, effectiveOrg());
+      });
+    }
+    return json(res, effectiveOrg());
   }
   if (/\/dust\/generate_session_title$/.test(p) && method === "POST") {
     return readBody(req, (raw) => {
@@ -1475,7 +1829,6 @@ function forcedDesktopFeature(value) {
         type: "message_start",
         message: { uuid: asst, parent_uuid: human, model: body.model || model, role: "assistant", content: [] },
       });
-      sendEv("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
       const convUuid = (p.match(/\/chat_conversations\/([0-9a-f-]{36})\/completion/) || [])[1];
       const conv = convUuid ? ensureConv(convUuid) : null;
       if (conv) conv.model = model;
@@ -1489,14 +1842,34 @@ function forcedDesktopFeature(value) {
       }
       let acc = "";
       let settled = false;
+      let blockIndex = -1;
+      let currentBlockType = null;
+      const closeBlock = () => {
+        if (currentBlockType !== null) {
+          sendEv("content_block_stop", { type: "content_block_stop", index: blockIndex });
+          currentBlockType = null;
+        }
+      };
+      const ensureBlock = (kind) => {
+        if (currentBlockType === kind) return;
+        closeBlock();
+        blockIndex += 1;
+        currentBlockType = kind;
+        sendEv("content_block_start", {
+          type: "content_block_start",
+          index: blockIndex,
+          content_block: kind === "thinking" ? { type: "thinking", thinking: "" } : { type: "text", text: "" },
+        });
+      };
       // 上游出错时把原因写进回复里：只发 error 事件的话，Claude 只会显示「连接已中断」。
       const fail = (message) => {
         if (settled) return;
         settled = true;
         log(`completion failed${runtime.managed ? "" : `: ${message}`}`);
         const text = `${acc ? "\n\n" : ""}[网关错误：${message}]`;
-        sendEv("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } });
-        sendEv("content_block_stop", { type: "content_block_stop", index: 0 });
+        ensureBlock("text");
+        sendEv("content_block_delta", { type: "content_block_delta", index: blockIndex, delta: { type: "text_delta", text } });
+        closeBlock();
         sendEv("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn" } });
         sendEv("message_stop", { type: "message_stop" });
         res.end();
@@ -1535,10 +1908,28 @@ function forcedDesktopFeature(value) {
             return;
           }
           const parser = createGatewayStreamParser({
+            thinking: (thinking) => {
+              if (settled) return;
+              ensureBlock("thinking");
+              sendEv("content_block_delta", {
+                type: "content_block_delta",
+                index: blockIndex,
+                delta: { type: "thinking_delta", thinking },
+              });
+            },
+            thinkingStop: () => {
+              if (settled) return;
+              if (currentBlockType === "thinking") closeBlock();
+            },
             text: (text) => {
               if (settled) return;
+              ensureBlock("text");
               acc += text;
-              sendEv("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } });
+              sendEv("content_block_delta", {
+                type: "content_block_delta",
+                index: blockIndex,
+                delta: { type: "text_delta", text },
+              });
             },
             stop: () => {
               if (settled) return;
@@ -1547,7 +1938,7 @@ function forcedDesktopFeature(value) {
                 pushMessage(conv, { uuid: asst, sender: "assistant", parent: human, text: acc, stop_reason: "end_turn" });
                 stateStore.flush();
               }
-              sendEv("content_block_stop", { type: "content_block_stop", index: 0 });
+              closeBlock();
               sendEv("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn" } });
               sendEv("message_stop", { type: "message_stop" });
               res.end();
@@ -2224,9 +2615,11 @@ function handle(req, res, hostHeader) {
       }
       // oauth profile：authorize 后的身份确认
       if (req.method === "GET" && url.pathname === "/api/oauth/profile") {
+        const { fullName } = savedAccountFields();
+        const org = effectiveOrg();
         return json(res, {
-          account: { uuid: ACCOUNT.uuid, email_address: ACCOUNT.email, full_name: ACCOUNT.name },
-          organization: { uuid: ORG.uuid, name: ORG.name },
+          account: { uuid: ACCOUNT.uuid, email_address: ACCOUNT.email, full_name: fullName },
+          organization: { uuid: org.uuid, name: org.name },
         });
       }
       if (url.pathname === "/api/directory/plugins" || /^\/api\/organizations\/[^/]+\/directory\/plugins$/.test(url.pathname)) {
@@ -2250,6 +2643,9 @@ function handle(req, res, hostHeader) {
       }
       if (/^\/api\/claude_code\/policy_limits/.test(url.pathname)) {
         return json(res, POLICY_LIMITS);
+      }
+      if (/^\/api\/claude_code\/organizations\/[^/]+\/user_settings$/.test(url.pathname)) {
+        return handleClaudeCodeUserSettings(req, res);
       }
       // token 计数：网关不一定实现，本地估算
       if (req.method === "POST" && url.pathname === "/v1/messages/count_tokens") {
@@ -2304,6 +2700,9 @@ function handle(req, res, hostHeader) {
   }
   if (MODE !== "passthrough" && /^\/api\/claude_cli\/bootstrap/.test(url.pathname)) {
     return json(res, { client_data: {}, settings: {}, config: {}, enabled: true, environments: [], sessions: [], plugins: [], items: [], data: [] });
+  }
+  if (MODE !== "passthrough" && /^\/api\/claude_code\/organizations\/[^/]+\/user_settings$/.test(url.pathname)) {
+    return handleClaudeCodeUserSettings(req, res);
   }
   if (MODE !== "passthrough" && /^\/api\/claude_code\//.test(url.pathname)) {
     const body = JSON.stringify({ uuid: ORG.uuid, settings: {}, content: { entries: {} }, checksum: "local-1" });
@@ -2662,6 +3061,9 @@ const outer = http.createServer((req, res) => {
   }
   if (/^\/api\/claude_code\/policy_limits/.test(u.pathname)) {
     return json(res, POLICY_LIMITS);
+  }
+  if (/^\/api\/claude_code\/organizations\/[^/]+\/user_settings$/.test(u.pathname)) {
+    return handleClaudeCodeUserSettings(req, res);
   }
   if (/^\/api\/claude_code\//.test(u.pathname)) {
     const body = JSON.stringify({ uuid: ORG.uuid, settings: {}, content: { entries: {} }, checksum: "local-1" });

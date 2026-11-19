@@ -25,8 +25,8 @@ import {
 const runtime = runtimeConfig();
 
 /**
- * 调网关拿一轮回复的文本增量。
- * 返回 {next} 迭代器：{done:false,value:string} / {done:true}，出错 throw。
+ * 调网关拿一轮回复的增量事件（thinking / thinkingStop / text）。
+ * 返回 {next} 迭代器：{done:false,value:{type,value?}} / {done:true}，出错 throw。
  */
 function anthropicStream(messages, model, signal) {
   const queue = [];
@@ -62,7 +62,9 @@ function anthropicStream(messages, model, signal) {
         return;
       }
       const parser = createGatewayStreamParser({
-        text: push,
+        text: (value) => push({ type: "text", value }),
+        thinking: (value) => push({ type: "thinking", value }),
+        thinkingStop: () => push({ type: "thinkingStop" }),
         stop: () => push({ end: true }),
         error: (message) => fail(new Error(message)),
       });
@@ -123,10 +125,55 @@ export function createConversationService({ ensureConv, listConvs, log, onChange
     if (streams.get(stream.convId) === stream) streams.delete(stream.convId);
   };
 
+  const thinkingTimes = new WeakMap();
+  const getThinkingTime = (turn) => {
+    let meta = thinkingTimes.get(turn);
+    if (!meta) {
+      meta = {};
+      thinkingTimes.set(turn, meta);
+    }
+    return meta;
+  };
+
+  function turnAssistantBlocks(turn) {
+    const done = turn.complete;
+    const blocks = [];
+    if (turn.thinkingBlockId) {
+      const thinkingDone = Boolean(turn.thinkingComplete || done);
+      const timing = thinkingTimes.get(turn);
+      blocks.push(contentBlock({
+        id: turn.thinkingBlockId,
+        groupId: turn.groupId,
+        index: 0,
+        complete: thinkingDone,
+        state: thinkingDone ? "complete" : "running",
+        text: turn.thinkingText || "",
+        markdown: false,
+        plain: true,
+        thinking: timing?.startedAt
+          ? { startedAt: timing.startedAt, completedAt: thinkingDone ? (timing.completedAt || new Date()) : undefined }
+          : undefined,
+      }));
+    }
+    blocks.push(contentBlock({
+      id: turn.blockId,
+      groupId: turn.groupId,
+      index: turn.thinkingBlockId ? 1 : 0,
+      complete: done,
+      state: done ? (turn.stopReason === "error" ? "error" : turn.stopReason === "userCanceled" ? "cancelled" : "complete") : "running",
+      text: turn.text,
+      markdown: true,
+    }));
+    return blocks;
+  }
+
   // ── 把 conv 的全部已知实体打成一个 ConversationUpdate ──
   // turn: {humanId,humanIndex,humanParent,prompt,asstId,asstIndex,
-  //        groupId,blockId,text,complete,stopReason,created,replied,replyStarted}
-  function buildStateUpdate(conv, { includeConversation = true } = {}) {
+  //        groupId,blockId,thinkingBlockId,thinkingText,thinkingComplete,text,complete,stopReason,created}
+  function buildStateUpdate(
+    conv,
+    { includeConversation = true, replaceAll = false, mutationAcks = [], finishedTrigger } = {},
+  ) {
     const messages = [], groups = [], blocks = [];
     let leaf;
     for (const t of conv.turns) {
@@ -148,39 +195,47 @@ export function createConversationService({ ensureConv, listConvs, log, onChange
         parent: t.humanId, created: t.created,
       }));
       groups.push(displayGroup({ id: t.groupId, messageId: t.asstId, index: 0, style: "inline", complete: done }));
-      blocks.push(contentBlock({
-        id: t.blockId, groupId: t.groupId, index: 0, complete: done,
-        state: done ? "complete" : "running", text: t.text, markdown: true,
-      }));
+      blocks.push(...turnAssistantBlocks(t));
       leaf = t.asstId;
     }
+    const live = conv.turns.find((t) => !t.complete);
     const convMsg = includeConversation
       ? conversation({
           id: conv.uuid,
           model: conv.model,
           title: conv.name && conv.name !== "New conversation" ? conv.name : undefined,
-          status: conv.turns.some((t) => !t.complete) ? 2 : 1, // RUNNING / IDLE
+          status: live ? 2 : 1, // RUNNING / IDLE
           leaf,
           created: conv.created_at ? new Date(conv.created_at) : undefined,
           updated: conv.updated_at ? new Date(conv.updated_at) : undefined,
+          statusUserMessageId: live?.humanId,
+          statusAssistantMessageId: live?.asstId,
+          interruptAllowed: Boolean(live),
         })
       : undefined;
-    const live = conv.turns.find((t) => !t.complete);
+    const turn = live
+      ? { trigger: live.humanId, state: 1 }
+      : finishedTrigger
+        ? { trigger: finishedTrigger, state: 2 }
+        : undefined;
     return conversationUpdate({
-      conv: convMsg, messages, groups, blocks,
-      turn: live ? { trigger: live.humanId, state: 1 } : undefined,
+      conv: convMsg, messages, groups, blocks, mutationAcks, turn, replaceAll,
     });
   }
 
   function convProto(c) {
+    const live = c.turns?.find((t) => !t.complete);
     return conversation({
       id: c.uuid,
       model: c.model,
       title: c.name && c.name !== "New conversation" ? c.name : undefined,
-      status: c.turns?.some((t) => !t.complete) ? 2 : 1,
+      status: live ? 2 : 1,
       leaf: c.leafMessageId || undefined,
       created: c.created_at ? new Date(c.created_at) : undefined,
       updated: c.updated_at ? new Date(c.updated_at) : undefined,
+      statusUserMessageId: live?.humanId,
+      statusAssistantMessageId: live?.asstId,
+      interruptAllowed: Boolean(live),
     });
   }
 
@@ -200,6 +255,14 @@ export function createConversationService({ ensureConv, listConvs, log, onChange
       const s0 = stream();
       if (s0) writeEvent(s0, streamEvent({ update: buildStateUpdate(conv) }));
       let failed = null;
+      const finishThinkingBlock = () => {
+        if (!turn.thinkingBlockId || turn.thinkingComplete) return;
+        turn.thinkingComplete = true;
+        getThinkingTime(turn).completedAt ??= new Date();
+        onChange();
+        const s = stream();
+        if (s) writeEvent(s, streamEvent({ update: conversationUpdate({ blocks: turnAssistantBlocks(turn) }) }));
+      };
       try {
         const messages = [];
         for (const previous of conv.turns) {
@@ -209,38 +272,65 @@ export function createConversationService({ ensureConv, listConvs, log, onChange
         }
         for await (const delta of gatewayDeltas(messages, turn.model, controller.signal)) {
           if (turn.complete) break;
-          turn.text += delta;
-          onChange();
-          const s = stream();
-          if (s) writeEvent(s, streamEvent({ append: contentBlockAppend(turn.blockId, delta) }));
+          if (delta.type === "thinking") {
+            if (!turn.thinkingBlockId) {
+              turn.thinkingBlockId = `tblk_${turn.asstId}`;
+              turn.thinkingText = delta.value;
+              turn.thinkingComplete = false;
+              getThinkingTime(turn).startedAt ??= new Date();
+              onChange();
+              const s = stream();
+              if (s) writeEvent(s, streamEvent({ update: buildStateUpdate(conv) }));
+            } else {
+              turn.thinkingText = (turn.thinkingText || "") + delta.value;
+              onChange();
+              const s = stream();
+              if (s) writeEvent(s, streamEvent({ append: contentBlockAppend(turn.thinkingBlockId, delta.value) }));
+            }
+          } else if (delta.type === "thinkingStop") {
+            finishThinkingBlock();
+          } else if (delta.type === "text") {
+            finishThinkingBlock();
+            turn.text += delta.value;
+            onChange();
+            const s = stream();
+            if (s) writeEvent(s, streamEvent({ append: contentBlockAppend(turn.blockId, delta.value) }));
+          }
         }
       } catch (e) {
         failed = controller.signal.aborted && turn.stopReason === "userCanceled" ? null : e;
       }
       turn.complete = true;
+      if (turn.thinkingBlockId && !turn.thinkingComplete) {
+        turn.thinkingComplete = true;
+        getThinkingTime(turn).completedAt ??= new Date();
+      }
       turn.stopReason = turn.stopReason === "userCanceled" ? turn.stopReason : failed ? "error" : "endTurn";
       if (failed && turn.stopReason !== "userCanceled") turn.text += `\n\n[网关错误：${failed.message}]`;
       conv.updated_at = new Date().toISOString();
       onChange(true);
-      // 完成快照：本轮的 message/block 置 complete + stop_reason，conversation 回 IDLE
+      // 完成快照：本轮的 message/block 置 complete + stop_reason，若有排队 turn 则保持 RUNNING
+      const next = conv.turns.find((t) => !t.complete && !t.replyStarted);
+      const nextLive = conv.turns.find((t) => !t.complete);
       const upd = conversationUpdate({
         conv: conversation({
           id: conv.uuid,
           model: conv.model,
           title: conv.name && conv.name !== "New conversation" ? conv.name : undefined,
-          status: 1, leaf: turn.asstId,
+          status: nextLive ? 2 : 1,
+          leaf: turn.asstId,
           created: conv.created_at ? new Date(conv.created_at) : undefined,
           updated: new Date(conv.updated_at),
+          statusUserMessageId: nextLive?.humanId,
+          statusAssistantMessageId: nextLive?.asstId,
+          interruptAllowed: Boolean(nextLive),
         }),
         messages: [message({
           id: turn.asstId, convId: conv.uuid, role: "assistant", index: turn.asstIndex,
           complete: true, stopReason: turn.stopReason, parent: turn.humanId, created: turn.created,
         })],
         groups: [displayGroup({ id: turn.groupId, messageId: turn.asstId, index: 0, style: "inline", complete: true })],
-        blocks: [contentBlock({
-          id: turn.blockId, groupId: turn.groupId, index: 0, complete: true,
-          state: failed ? "error" : "complete", text: turn.text, markdown: true,
-        })],
+        blocks: turnAssistantBlocks(turn),
         turn: { trigger: turn.humanId, state: 2 }, // FINISHED
       });
       const s1 = stream();
@@ -250,7 +340,6 @@ export function createConversationService({ ensureConv, listConvs, log, onChange
         if (s2) writeEvent(s2, streamEvent({ error: streamError("api_error", failed.message, true) }));
       }
       // 还有排队的 turn 就接着跑
-      const next = conv.turns.find((t) => !t.complete && !t.replyStarted);
       if (next) ensureReply(conv).catch((e) => log?.(`reply error: ${e.message}`));
     } finally {
       replying.delete(turn.asstId);
@@ -360,7 +449,7 @@ export function createConversationService({ ensureConv, listConvs, log, onChange
           if (streams.get(convId) === stream) streams.delete(convId);
         });
         if (conv) {
-          writeEvent(stream, streamEvent({ update: buildStateUpdate(conv) }));
+          writeEvent(stream, streamEvent({ update: buildStateUpdate(conv, { replaceAll: true }) }));
           ensureReply(conv).catch((e) => log?.(`reply error: ${e.message}`));
         }
         return;
@@ -381,6 +470,7 @@ export function createConversationService({ ensureConv, listConvs, log, onChange
         const send = parseSendMessage(reqMsg);
         const stopField = get(reqMsg, 3); // stop_generation
         const selectedModel = get(reqMsg, 27); // SetConversationModel.model.identifier
+        let stopGenerationEffect;
         if (conv && send) {
           recordSend(conv, send);
           ensureReply(conv).catch((e) => log?.(`reply error: ${e.message}`));
@@ -389,19 +479,41 @@ export function createConversationService({ ensureConv, listConvs, log, onChange
           onChange(true);
           const stream = streams.get(convId);
           if (stream) writeEvent(stream, streamEvent({ update: buildStateUpdate(conv) }));
-        } else if (conv && stopField) {
-          const turn = conv.turns.find((t) => !t.complete);
+        } else if (stopField) {
+          const turn = conv?.turns.find((t) => !t.complete);
           if (turn) {
             turn.complete = true;
+            if (turn.thinkingBlockId && !turn.thinkingComplete) {
+              turn.thinkingComplete = true;
+              getThinkingTime(turn).completedAt ??= new Date();
+            }
             turn.stopReason = "userCanceled";
             controllers.get(turn.asstId)?.abort();
             onChange(true);
+            stopGenerationEffect = 1;
+            const stoppedAck = mutationAck({
+              sessionId: header.sessionId,
+              version: header.version,
+              applied: true,
+              stopGenerationEffect,
+            });
             const s = streams.get(convId);
-            if (s) writeEvent(s, streamEvent({ update: buildStateUpdate(conv) }));
+            if (s) {
+              writeEvent(s, streamEvent({
+                update: buildStateUpdate(conv, { finishedTrigger: turn.humanId, mutationAcks: [stoppedAck] }),
+              }));
+            }
             log?.(`stop conv=${convId}`);
+          } else {
+            stopGenerationEffect = 2;
           }
         }
-        const ack = mutationAck({ sessionId: header.sessionId, version: header.version, applied: true });
+        const ack = mutationAck({
+          sessionId: header.sessionId,
+          version: header.version,
+          applied: true,
+          stopGenerationEffect,
+        });
         return unary(res, performActionResponse(ack));
       }
 
@@ -421,7 +533,11 @@ export function createConversationService({ ensureConv, listConvs, log, onChange
           });
           await ensureReply(conv);
           const ack = mutationAck({ sessionId: header.sessionId, version: header.version, applied: true });
-          return unary(res, sendAndSettleResponse({ update: buildStateUpdate(conv), settled: true, ack }));
+          return unary(res, sendAndSettleResponse({
+            update: buildStateUpdate(conv, { replaceAll: true, mutationAcks: [ack] }),
+            settled: true,
+            ack,
+          }));
         }
         const ack = mutationAck({ sessionId: header.sessionId, version: header.version, applied: true });
         return unary(res, sendAndSettleResponse({ settled: true, ack }));
@@ -433,13 +549,17 @@ export function createConversationService({ ensureConv, listConvs, log, onChange
       case "ReadConversation": {
         const convId = asStr(get(reqMsg, 1)) || "";
         const conv = convId ? ensureConv(convId) : null;
-        return unary(res, readConversationResponse(conv ? buildStateUpdate(conv) : conversationUpdate({})));
+        return unary(res, readConversationResponse(
+          conv ? buildStateUpdate(conv, { replaceAll: true }) : conversationUpdate({ replaceAll: true }),
+        ));
       }
 
       case "ReadConversationHistory": {
         const convId = asStr(get(reqMsg, 1)) || "";
         const conv = convId ? ensureConv(convId) : null;
-        return unary(res, readHistoryResponse(conv ? buildStateUpdate(conv) : conversationUpdate({})));
+        return unary(res, readHistoryResponse(
+          conv ? buildStateUpdate(conv, { replaceAll: true }) : conversationUpdate({ replaceAll: true }),
+        ));
       }
 
       case "ListConversations":

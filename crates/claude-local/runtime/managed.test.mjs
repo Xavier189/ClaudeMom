@@ -13,7 +13,7 @@ import tls from "node:tls";
 import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { after, before, test } from "node:test";
-import { decode, get, asMsg, asStr, ld, vi } from "./rpc.mjs";
+import { all, asBool, asInt, asMsg, asStr, decode, frame, get, ld, vi } from "./rpc.mjs";
 import { createOfficialAssets } from "./official-assets.mjs";
 import { createGatewayStreamParser, createStateStore, dropUnroutedModels, gatewayHttpError, isPrivateFile, gatewayModel, gatewayTarget, mergePoolModels, modelLabel, modelSelectors, modelWindow, normalizeCurrentUserAccess, planProfile, runtimeConfig } from "./runtime.mjs";
 
@@ -244,6 +244,28 @@ before(async () => {
     if (last === "case:json") {
       res.writeHead(200, { "content-type": "application/json" });
       return res.end(JSON.stringify({ type: "message", content: [{ type: "text", text: "whole json reply" }] }));
+    }
+    if (last === "case:thinking") {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write('event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}\n\n');
+      res.write('event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"先分析约束"}}\n\n');
+      res.write('event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n');
+      res.write('event: content_block_start\ndata: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}\n\n');
+      res.write('event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"最终回答"}}\n\n');
+      res.write('event: content_block_stop\ndata: {"type":"content_block_stop","index":1}\n\n');
+      return res.end('data: {"type":"message_stop"}\n\n');
+    }
+    if (last === "case:slow-stream") {
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write('event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}\n\n');
+      res.write('event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"执行中..."}}\n\n');
+      const timer = setTimeout(() => {
+        if (!res.writableEnded) {
+          res.end('event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"done"}}\n\ndata: {"type":"message_stop"}\n\n');
+        }
+      }, 15000);
+      req.on("close", () => clearTimeout(timer));
+      return;
     }
     res.writeHead(200, { "content-type": "text/event-stream" });
     res.end('data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"gateway reply"}}\n\ndata: {"type":"message_stop"}\n\n');
@@ -1642,4 +1664,326 @@ test("free-tier recorded templates unlock local user access features and v6 desk
 
   // 无模板的合成空表不会被凭空注入条目
   assert.deepEqual(normalizeCurrentUserAccess({ features: [] }, runtimeConfig({})).features, []);
+});
+
+test("gateway stream parser separates thinking deltas from answer text in SSE and JSON", () => {
+  const events = { thinking: "", thinkingStops: 0, text: "", stop: 0, error: null };
+  const parser = createGatewayStreamParser({
+    thinking: (chunk) => { events.thinking += chunk; },
+    thinkingStop: () => { events.thinkingStops += 1; },
+    text: (chunk) => { events.text += chunk; },
+    stop: () => { events.stop += 1; },
+    error: (message) => { events.error = message; },
+  });
+  parser.write('event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}\n\n');
+  parser.write('event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"step 1; "}}\n\n');
+  parser.write('event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"step 2"}}\n\n');
+  parser.write('event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n');
+  parser.write('event: content_block_delta\ndata: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"final"}}\n\n');
+  parser.write('data: {"type":"message_stop"}\n\n');
+  parser.end();
+  assert.deepEqual(events, { thinking: "step 1; step 2", thinkingStops: 1, text: "final", stop: 1, error: null });
+
+  const jsonEvents = { thinking: "", thinkingStops: 0, text: "", stop: 0, error: null };
+  const jsonParser = createGatewayStreamParser({
+    thinking: (chunk) => { jsonEvents.thinking += chunk; },
+    thinkingStop: () => { jsonEvents.thinkingStops += 1; },
+    text: (chunk) => { jsonEvents.text += chunk; },
+    stop: () => { jsonEvents.stop += 1; },
+    error: (message) => { jsonEvents.error = message; },
+  });
+  jsonParser.write(JSON.stringify({
+    type: "message",
+    content: [{ type: "thinking", thinking: "reason" }, { type: "text", text: "answer" }],
+  }));
+  jsonParser.end();
+  assert.deepEqual(jsonEvents, { thinking: "reason", thinkingStops: 1, text: "answer", stop: 1, error: null });
+});
+
+test("REST completions emit thinking blocks before text deltas when upstream thinks", async () => {
+  const conv = crypto.randomUUID();
+  const result = await request(service, `/api/organizations/local/chat_conversations/${conv}/completion`, {
+    host: "claude.ai",
+    body: { prompt: "case:thinking", turn_message_uuids: { human_message_uuid: crypto.randomUUID(), assistant_message_uuid: crypto.randomUUID() } },
+  });
+  assert.equal(result.status, 200);
+  const events = sseEvents(result.bytes);
+  assert.equal(events.at(-1).event, "message_stop");
+  const deltas = events.filter((e) => e.event === "content_block_delta").map((e) => e.data.delta);
+  assert.deepEqual(deltas, [
+    { type: "thinking_delta", thinking: "先分析约束" },
+    { type: "text_delta", text: "最终回答" },
+  ]);
+});
+
+async function openRpcTimeline(instance, convId) {
+  const connect = http.request({ host: "127.0.0.1", port: instance.port, method: "CONNECT", path: "claude.ai:443" });
+  connect.end();
+  const [connRes, socket] = await once(connect, "connect");
+  assert.equal(connRes.statusCode, 200);
+  const secure = tls.connect({ socket, servername: "claude.ai", ca: fs.readFileSync(path.join(testCaDir, "ca.pem")) });
+  await once(secure, "secureConnect");
+  const agent = new https.Agent({ keepAlive: false });
+  agent.createConnection = () => secure;
+
+  const body = frame(ld(1, convId));
+  const req = https.request({
+    hostname: "claude.ai",
+    port: 443,
+    path: "/claudeai-rpc/anthropic.bard.api.v1alpha.ConversationService/StreamTimeline",
+    method: "POST",
+    agent,
+    headers: {
+      "content-type": "application/connect+proto",
+      "connect-protocol-version": "1",
+      "content-length": body.length,
+    },
+  });
+  req.end(body);
+  const [res] = await once(req, "response");
+  assert.equal(res.statusCode, 200);
+
+  let buf = Buffer.alloc(0);
+  const frames = [];
+  let waiter = null;
+  res.on("data", (chunk) => {
+    buf = Buffer.concat([buf, chunk]);
+    while (buf.length >= 5) {
+      const len = buf.readUInt32BE(1);
+      if (buf.length < 5 + len) break;
+      const flag = buf[0];
+      const payload = buf.subarray(5, 5 + len);
+      buf = buf.subarray(5 + len);
+      if (!(flag & 0x02)) {
+        frames.push(decode(payload));
+        const resolve = waiter;
+        waiter = null;
+        resolve?.();
+      }
+    }
+  });
+  const nextFrame = async (timeoutMs = 5000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (!frames.length) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error("Timed out waiting for StreamTimeline frame");
+      await Promise.race([
+        new Promise((resolve) => { waiter = resolve; }),
+        delay(remaining),
+      ]);
+    }
+    return frames.shift();
+  };
+  return {
+    nextFrame,
+    close: () => {
+      try { req.destroy(); } catch {}
+      try { agent.destroy(); } catch {}
+    },
+  };
+}
+
+test("RPC timelines settle authoritative state with replaceAllState, stream thinking blocks, and expose interrupt_allowed until stopped", async () => {
+  const convId = crypto.randomUUID();
+  const rpc = (name, body) => request(service, `/claudeai-rpc/anthropic.bard.api.v1alpha.ConversationService/${name}`, {
+    host: "claude.ai", body, type: "application/proto",
+  });
+
+  const timeline = await openRpcTimeline(service, convId);
+  try {
+    const firstResp = await timeline.nextFrame();
+    const firstStreamEvent = asMsg(get(firstResp, 1));
+    const firstUpdate = asMsg(get(firstStreamEvent, 1));
+    assert.equal(asBool(get(firstUpdate, 1)), true, "StreamTimeline 首次更新必须设置 replace_all_state 以解锁会话面板与输入框状态");
+
+    // 触发慢流，确认执行期间 conversation.interrupt_allowed === true 且能中止
+    await rpc("PerformAction", send(convId, "case:slow-stream"));
+    let runningConv = null;
+    for (let i = 0; i < 8; i++) {
+      const resp = await timeline.nextFrame();
+      const ev = asMsg(get(resp, 1));
+      const upd = get(ev, 1) ? asMsg(get(ev, 1)) : null;
+      const convMsg = upd ? get(upd, 2) : null;
+      if (convMsg) {
+        const parsed = asMsg(convMsg);
+        if (asInt(get(parsed, 3)) === 2) {
+          runningConv = parsed;
+          break;
+        }
+      }
+    }
+    assert.ok(runningConv, "执行中必须推送 status=RUNNING 的会话快照");
+    assert.equal(asBool(get(runningConv, 52)), true, "执行中必须开启 interrupt_allowed");
+    assert.ok(asStr(get(runningConv, 23)), "status_user_message_id 必须下发");
+    assert.ok(asStr(get(runningConv, 24)), "status_assistant_message_id 必须下发");
+
+    const stopResp = await rpc("PerformAction", Buffer.concat([header(convId), ld(3, Buffer.alloc(0))]));
+    const stopAck = asMsg(get(decode(stopResp.bytes), 1));
+    assert.equal(asInt(get(stopAck, 4)), 1, "stop_generation 应返回 TURN_CANCELED effect");
+
+    let stoppedConv = null;
+    for (let i = 0; i < 8; i++) {
+      const resp = await timeline.nextFrame();
+      const ev = asMsg(get(resp, 1));
+      const upd = get(ev, 1) ? asMsg(get(ev, 1)) : null;
+      const convMsg = upd ? get(upd, 2) : null;
+      if (convMsg) {
+        const parsed = asMsg(convMsg);
+        if (asInt(get(parsed, 3)) === 1) {
+          stoppedConv = parsed;
+          break;
+        }
+      }
+    }
+    assert.ok(stoppedConv, "停止后必须回落到 IDLE 快照");
+    assert.equal(asBool(get(stoppedConv, 52)), false, "停止后 interrupt_allowed 必须复位为 false");
+  } finally {
+    timeline.close();
+  }
+
+  // 验证 SendAndSettle + ReadConversation 输出 replace_all_state 以及 thinking 块 + answer 块
+  const thoughtConv = crypto.randomUUID();
+  const settled = await rpc("SendAndSettle", send(thoughtConv, "case:thinking"));
+  const settledUpdate = asMsg(get(decode(settled.bytes), 1));
+  assert.equal(asBool(get(settledUpdate, 1)), true);
+  const readResp = await rpc("ReadConversation", ld(1, thoughtConv));
+  const readUpdate = asMsg(get(decode(readResp.bytes), 2));
+  assert.equal(asBool(get(readUpdate, 1)), true);
+  const blocks = all(readUpdate, 5).map((f) => asMsg(f));
+  const thinkingBlock = blocks.find((b) => asStr(get(b, 1))?.startsWith("tblk_"));
+  assert.ok(thinkingBlock, "思考内容应作为独立 plain ContentBlock 返回");
+  assert.equal(asStr(get(thinkingBlock, 9)), "先分析约束");
+  assert.equal(asInt(get(asMsg(get(thinkingBlock, 10)), 1)), 1, "thinking block 必须使用 STYLE_PLAIN");
+  const answerBlock = blocks.find((b) => asStr(get(b, 1))?.startsWith("cblk_") && asStr(get(b, 9)) === "最终回答");
+  assert.ok(answerBlock, "最终回答 ContentBlock 应紧随其后");
+  assert.equal(asInt(get(answerBlock, 3)), 1);
+});
+
+test("account, profile, avatar, memory, and settings persist across proxy restart", async () => {
+  const isoDir = fs.mkdtempSync(path.join(root, "persist-"));
+  const badState = path.join(isoDir, "bad-state.json");
+  fs.writeFileSync(badState, JSON.stringify({
+    version: 1,
+    conversations: [],
+    notifications: [],
+    localSettings: { unknownKey: {} },
+  }));
+  const warnings = [];
+  createStateStore(badState, new Map(), new Map(), (msg) => warnings.push(msg), { account: {} });
+  assert.equal(warnings.length, 1);
+
+  const isoEnv = {
+    CLAUDE_LOCAL_STATE_FILE: path.join(isoDir, "state.json"),
+  };
+  let instance = await start(isoEnv);
+  try {
+    const initialAccount = await request(instance, "/api/account", { host: "claude.ai" });
+    assert.equal(initialAccount.status, 200);
+    assert.equal(initialAccount.json.uuid, "c46bd1eb-fbbf-4e5a-9bb3-5ebe8521eb54");
+
+    const updatedAccount = await request(instance, "/api/account", {
+      host: "claude.ai",
+      method: "PUT",
+      body: { full_name: "Alice Doe", display_name: "Alice" },
+    });
+    assert.equal(updatedAccount.status, 200);
+    assert.equal(updatedAccount.json.full_name, "Alice Doe");
+    assert.equal(updatedAccount.json.display_name, "Alice");
+
+    const patchedSettings = await request(instance, "/api/account/settings", {
+      host: "claude.ai",
+      method: "PATCH",
+      body: { theme: "dark", enabled_mcp_tools: { tool_a: true, tool_b: false } },
+    });
+    assert.equal(patchedSettings.status, 200);
+    assert.equal(patchedSettings.json.settings.theme, "dark");
+    assert.deepEqual(patchedSettings.json.settings.enabled_mcp_tools, { tool_a: true, tool_b: false });
+
+    const updatedProfile = await request(instance, "/api/account_profile", {
+      host: "claude.ai",
+      method: "PUT",
+      body: { work_function: "engineering", conversation_preferences: "Be concise" },
+    });
+    assert.equal(updatedProfile.status, 200);
+    assert.equal(updatedProfile.json.work_function, "engineering");
+    assert.equal(updatedProfile.json.conversation_preferences, "Be concise");
+
+    const png = Buffer.from("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082", "hex");
+    const boundary = "----ClaudeMomTestBoundary";
+    const multipart = Buffer.concat([
+      Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="avatar.png"\r\nContent-Type: image/png\r\n\r\n`),
+      png,
+      Buffer.from(`\r\n--${boundary}--\r\n`),
+    ]);
+    const avatarRes = await request(instance, "/api/account_avatar_image", {
+      host: "claude.ai",
+      method: "POST",
+      type: `multipart/form-data; boundary=${boundary}`,
+      body: multipart,
+    });
+    assert.equal(avatarRes.status, 200);
+    assert.match(avatarRes.json.avatar_image_url, /^data:image\/png;base64,/);
+    assert.equal(avatarRes.json.display_avatar.url, avatarRes.json.avatar_image_url);
+
+    const memory = await request(instance, "/api/organizations/local/memory", { host: "claude.ai" });
+    assert.equal(memory.status, 200);
+    assert.equal(typeof memory.json.memory, "string");
+    assert.ok(Array.isArray(memory.json.controls));
+    assert.equal(typeof memory.json.updated_at, "string");
+
+    await request(instance, "/api/organizations/local/memory/settings", {
+      host: "claude.ai",
+      body: { enabled_saffron: true, enabled_melange: true },
+    });
+    await request(instance, "/api/organizations/local/reflections/settings", {
+      host: "claude.ai",
+      method: "PUT",
+      body: { time_alert_daily_minutes: 45 },
+    });
+    await request(instance, "/api/organizations/local/cowork_settings", {
+      host: "claude.ai",
+      method: "PATCH",
+      body: { cowork_enabled: true },
+    });
+    const codeSettings = await request(instance, "/api/claude_code/organizations/local/user_settings", {
+      host: "claude.ai",
+      method: "PUT",
+      body: { entries: { compact_mode: { value: true } } },
+    });
+    assert.equal(codeSettings.status, 200);
+    assert.deepEqual(codeSettings.json.content.entries.compact_mode, { value: true });
+
+    await stop(instance);
+    instance = await start(isoEnv);
+
+    const accAfter = await request(instance, "/api/account", { host: "claude.ai" });
+    assert.equal(accAfter.json.full_name, "Alice Doe");
+    assert.equal(accAfter.json.display_name, "Alice");
+    assert.equal(accAfter.json.settings.theme, "dark");
+    assert.deepEqual(accAfter.json.settings.enabled_mcp_tools, { tool_a: true, tool_b: false });
+
+    const bootAfter = await request(instance, "/edge-api/bootstrap", { host: "claude.ai" });
+    assert.equal(bootAfter.json.account.full_name, "Alice Doe");
+    assert.equal(bootAfter.json.account.display_name, "Alice");
+    assert.equal(bootAfter.json.account.settings.theme, "dark");
+
+    const profAfter = await request(instance, "/api/account_profile", { host: "claude.ai" });
+    assert.equal(profAfter.json.full_name, "Alice Doe");
+    assert.equal(profAfter.json.display_name, "Alice");
+    assert.equal(profAfter.json.work_function, "engineering");
+    assert.equal(profAfter.json.conversation_preferences, "Be concise");
+    assert.match(profAfter.json.avatar_image_url, /^data:image\/png;base64,/);
+
+    assert.equal((await request(instance, "/api/organizations/local/memory/settings", { host: "claude.ai" })).json.enabled_saffron, true);
+    assert.equal((await request(instance, "/api/organizations/local/reflections/settings", { host: "claude.ai" })).json.time_alert_daily_minutes, 45);
+    assert.equal((await request(instance, "/api/organizations/local/cowork_settings", { host: "claude.ai" })).json.cowork_enabled, true);
+    assert.deepEqual((await request(instance, "/api/claude_code/organizations/local/user_settings", { host: "claude.ai" })).json.content.entries.compact_mode, { value: true });
+
+    const clearedAvatar = await request(instance, "/api/account_avatar_image", { host: "claude.ai", method: "DELETE" });
+    assert.equal(clearedAvatar.status, 200);
+    assert.equal(clearedAvatar.json.avatar_image_url, null);
+    assert.equal(clearedAvatar.json.display_avatar, null);
+  } finally {
+    await stop(instance);
+  }
 });

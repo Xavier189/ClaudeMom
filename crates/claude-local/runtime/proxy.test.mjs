@@ -1004,3 +1004,33 @@ test("document navigations replay the app shell rather than logged-out landing s
     assert.doesNotMatch(result.body, /^<html>redirect<\/html>$/, navPath);
   }
 });
+
+test("mock routes expose memory contract, account top-level uuid, and persisted user settings over api.anthropic.com", async () => {
+  const account = await request("/api/account", { host: "claude.ai" });
+  assert.equal(account.status, 200);
+  assert.equal(typeof account.body.uuid, "string");
+
+  const memory = await request("/api/organizations/local/memory", { host: "claude.ai" });
+  assert.equal(memory.status, 200);
+  assert.equal(typeof memory.body.memory, "string");
+  assert.ok(Array.isArray(memory.body.controls));
+  assert.equal(typeof memory.body.updated_at, "string");
+
+  const badUpload = await request("/api/account_avatar_image", {
+    host: "claude.ai",
+    body: { notMultipart: true },
+  });
+  assert.equal(badUpload.status, 400);
+
+  const putUserSettings = await request("/api/claude_code/organizations/local/user_settings", {
+    host: "api.anthropic.com",
+    method: "PUT",
+    body: { entries: { font_size: { value: 14 } } },
+  });
+  assert.equal(putUserSettings.status, 200);
+  assert.deepEqual(putUserSettings.body.content.entries.font_size, { value: 14 });
+  const getUserSettings = await request("/api/claude_code/organizations/local/user_settings", {
+    host: "claude.ai",
+  });
+  assert.deepEqual(getUserSettings.body.content.entries.font_size, { value: 14 });
+});
