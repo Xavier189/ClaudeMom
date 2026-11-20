@@ -53,19 +53,19 @@ function readExactly(fd, length, position) {
   return buffer;
 }
 
-function openAsarArchive(resourcesDir, archiveName, { allowUnpacked = false } = {}) {
+function readAsar(resourcesDir) {
   const realResources = fs.realpathSync(resourcesDir);
   if (!fs.statSync(realResources).isDirectory()) throw new Error("Claude Desktop resources path is not a directory");
-  const archivePath = path.join(realResources, archiveName);
+  const archivePath = path.join(realResources, "ion-dist.asar");
   const metadata = fs.lstatSync(archivePath);
   if (!metadata.isFile() || metadata.isSymbolicLink() || metadata.size < 24 || metadata.size > MAX_ARCHIVE_BYTES) {
-    throw new Error(`Claude Desktop ${archiveName} is not a supported regular file`);
+    throw new Error("Claude Desktop ion-dist.asar is not a supported regular file");
   }
 
   const fd = fs.openSync(archivePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
   try {
     const stat = fs.fstatSync(fd);
-    if (!stat.isFile() || stat.size !== metadata.size) throw new Error(`Claude Desktop ${archiveName} changed while opening`);
+    if (!stat.isFile() || stat.size !== metadata.size) throw new Error("Claude Desktop ion-dist.asar changed while opening");
     const prefix = readExactly(fd, 16, 0);
     const headerSize = prefix.readUInt32LE(4);
     const jsonSize = prefix.readUInt32LE(12);
@@ -78,12 +78,12 @@ function openAsarArchive(resourcesDir, archiveName, { allowUnpacked = false } = 
       jsonSize > headerSize - 8 ||
       16 + jsonSize > payloadStart
     ) {
-      throw new Error(`Claude Desktop ${archiveName} has an invalid header`);
+      throw new Error("Claude Desktop ion-dist.asar has an invalid header");
     }
 
     const header = JSON.parse(readExactly(fd, jsonSize, 16).toString("utf8"));
     if (!header || typeof header !== "object" || !header.files || typeof header.files !== "object") {
-      throw new Error(`Claude Desktop ${archiveName} has no file table`);
+      throw new Error("Claude Desktop ion-dist.asar has no file table");
     }
 
     const entries = new Map();
@@ -91,61 +91,41 @@ function openAsarArchive(resourcesDir, archiveName, { allowUnpacked = false } = 
       for (const [name, entry] of Object.entries(directory)) {
         if (!name || name === "." || name === ".." || /[/\\\0]/.test(name) ||
           !entry || typeof entry !== "object" || Array.isArray(entry)) {
-          throw new Error(`Claude Desktop ${archiveName} has an invalid path entry`);
+          throw new Error("Claude Desktop ion-dist.asar has an invalid path entry");
         }
         const member = parent ? `${parent}/${name}` : name;
         if (entry.files !== undefined) {
           if (!entry.files || typeof entry.files !== "object" || Array.isArray(entry.files)) {
-            throw new Error(`Claude Desktop ${archiveName} has an invalid directory entry`);
+            throw new Error("Claude Desktop ion-dist.asar has an invalid directory entry");
           }
           walk(entry.files, member);
           continue;
         }
-        if (entry.link !== undefined || entry.unpacked === true) {
-          if (allowUnpacked) continue;
-          throw new Error(`Claude Desktop ${archiveName} has an unsupported file entry`);
-        }
-        if (
+        if (entry.link !== undefined || entry.unpacked === true ||
           !Number.isSafeInteger(entry.size) || entry.size < 0 ||
-          typeof entry.offset !== "string" || !/^(0|[1-9][0-9]*)$/.test(entry.offset)
-        ) {
-          throw new Error(`Claude Desktop ${archiveName} has an unsupported file entry`);
+          typeof entry.offset !== "string" || !/^(0|[1-9][0-9]*)$/.test(entry.offset)) {
+          throw new Error("Claude Desktop ion-dist.asar has an unsupported file entry");
         }
         const offset = Number(entry.offset);
         if (!Number.isSafeInteger(offset) || offset + entry.size > stat.size - payloadStart) {
-          throw new Error(`Claude Desktop ${archiveName} has an out-of-bounds file entry`);
+          throw new Error("Claude Desktop ion-dist.asar has an out-of-bounds file entry");
         }
         entries.set(member, { offset: payloadStart + offset, size: entry.size });
       }
     };
     walk(header.files);
 
+    const index = entries.get("index.html");
+    if (!index || index.size > MAX_RESOURCE_BYTES) throw new Error("Claude Desktop ion-dist.asar has no usable web entry");
+    const indexHtml = readExactly(fd, index.size, index.offset).toString("utf8");
     return {
+      ...webEntry(entries, indexHtml),
       archivePath,
-      entries,
       readEntry: (entry) => readExactly(fd, entry.size, entry.offset),
       close: () => fs.closeSync(fd),
     };
   } catch (error) {
     fs.closeSync(fd);
-    throw error;
-  }
-}
-
-function readAsar(resourcesDir) {
-  const archive = openAsarArchive(resourcesDir, "ion-dist.asar");
-  try {
-    const index = archive.entries.get("index.html");
-    if (!index || index.size > MAX_RESOURCE_BYTES) throw new Error("Claude Desktop ion-dist.asar has no usable web entry");
-    const indexHtml = archive.readEntry(index).toString("utf8");
-    return {
-      ...webEntry(archive.entries, indexHtml),
-      archivePath: archive.archivePath,
-      readEntry: archive.readEntry,
-      close: archive.close,
-    };
-  } catch (error) {
-    archive.close();
     throw error;
   }
 }
@@ -243,91 +223,66 @@ function normalizeMember(pathname) {
   return member;
 }
 
-function decodeJsTemplateLiteral(source, openTickIndex) {
-  if (source[openTickIndex] !== "`") return null;
-  let out = "";
-  for (let i = openTickIndex + 1; i < source.length; i += 1) {
-    const ch = source[i];
-    if (ch === "`") return out;
-    if (ch === "$" && source[i + 1] === "{") return null;
-    if (ch !== "\\") {
-      out += ch === "\r" ? (source[i + 1] === "\n" ? (i += 1, "\n") : "\n") : ch;
-      continue;
-    }
-    i += 1;
-    if (i >= source.length) return null;
-    const esc = source[i];
-    if (esc === "n") { out += "\n"; continue; }
-    if (esc === "r") { out += "\r"; continue; }
-    if (esc === "t") { out += "\t"; continue; }
-    if (esc === "b") { out += "\b"; continue; }
-    if (esc === "f") { out += "\f"; continue; }
-    if (esc === "v") { out += "\v"; continue; }
-    if (esc === "0" && !/[0-7]/.test(source[i + 1] ?? "")) { out += "\0"; continue; }
-    if (esc === "\r") { if (source[i + 1] === "\n") i += 1; continue; }
-    if (esc === "\n" || esc === "\u2028" || esc === "\u2029") continue;
-    if (esc === "x") {
-      const hex = source.slice(i + 1, i + 3);
-      if (!/^[0-9a-fA-F]{2}$/.test(hex)) return null;
-      out += String.fromCharCode(Number.parseInt(hex, 16));
-      i += 2;
-      continue;
-    }
-    if (esc === "u") {
-      if (source[i + 1] === "{") {
-        const closeBrace = source.indexOf("}", i + 2);
-        const hex = closeBrace === -1 ? "" : source.slice(i + 2, closeBrace);
-        if (!/^[0-9a-fA-F]+$/.test(hex)) return null;
-        out += String.fromCodePoint(Number.parseInt(hex, 16));
-        i = closeBrace;
-        continue;
-      }
-      const hex = source.slice(i + 1, i + 5);
-      if (!/^[0-9a-fA-F]{4}$/.test(hex)) return null;
-      out += String.fromCharCode(Number.parseInt(hex, 16));
-      i += 4;
-      continue;
-    }
-    out += esc;
-  }
-  return null;
-}
+const COWORK_PROMPT_ANCHOR = Buffer.from("`<application_details>\\nClaude is operating as an agent inside the Claude desktop app.");
+const MAX_APP_ARCHIVE_BYTES = 512 * 1024 * 1024;
+const MAX_PROMPT_BYTES = 256 * 1024;
+const TEMPLATE_ESCAPES = { n: "\n", r: "\r", t: "\t", b: "\b", f: "\f", v: "\v", "\\": "\\", "`": "`", "$": "$", "\n": "", "\r": "", "\r\n": "" };
 
-export function extractCoworkBasePromptFromChunk(source) {
-  if (typeof source !== "string" || !source.includes("DESKTOP_3P_BASE_PROMPT")) return null;
-  const exportMatch = source.match(/\bDESKTOP_3P_BASE_PROMPT\s*:\s*\(\s*\)\s*=>\s*([A-Za-z0-9_$]+)/);
-  if (!exportMatch) return null;
-  const varName = exportMatch[1].replace(/\$/g, "\\$");
-  const assignMatch = new RegExp(`[,;\\s]${varName}\\s*=\\s*\``).exec(source.slice(exportMatch.index));
-  if (!assignMatch) return null;
-  const openTickIndex = exportMatch.index + assignMatch.index + assignMatch[0].length - 1;
-  const decoded = decodeJsTemplateLiteral(source, openTickIndex);
-  return decoded && decoded.trim() ? decoded : null;
+function decodePromptLiteral(source) {
+  const parts = [];
+  let position = 0;
+  for (const match of source.matchAll(/`|\$\{|\\(?:u\{([\da-fA-F]{1,6})\}|u([\da-fA-F]{4})|x([\da-fA-F]{2})|\r\n|[\s\S])/g)) {
+    parts.push(source.slice(position, match.index));
+    const [token, braced, fixed, byte] = match;
+    if (token === "`") return parts.join("").trim();
+    if (token === "${") return "";
+    const hex = braced ?? fixed ?? byte;
+    if (hex) {
+      parts.push(String.fromCodePoint(parseInt(hex, 16)));
+    } else {
+      const escaped = token.slice(1);
+      if (!Object.hasOwn(TEMPLATE_ESCAPES, escaped)) return "";
+      parts.push(TEMPLATE_ESCAPES[escaped]);
+    }
+    position = match.index + token.length;
+  }
+  return "";
 }
 
 /**
- * Extracts `DESKTOP_3P_BASE_PROMPT` from `app.asar` when present so Cowork system_prompts stays synced with Claude Desktop.
+ * 官方桌面端在原生 3P bootstrap 里通过 system_prompts.cowork_system_prompt 下发 Cowork
+ * 的系统提示词。这里从本机 app.asar 里读出同一份文本，避免在开源仓库里重新分发官方文本。
+ * 找不到时返回空串，由调用方决定如何兜底。
  */
-export function readCoworkBasePrompt(resourcesDir) {
-  if (!resourcesDir) return null;
-  let archive;
-  try {
-    const realResources = fs.realpathSync(resourcesDir);
-    if (!fs.existsSync(path.join(realResources, "app.asar"))) return null;
-    archive = openAsarArchive(realResources, "app.asar", { allowUnpacked: true });
-    for (const [member, entry] of archive.entries) {
-      if (!member.startsWith(".vite/build/index.chunk-") || !member.endsWith(".js")) continue;
-      if (entry.size === 0 || entry.size > 512 * 1024) continue;
-      const chunk = archive.readEntry(entry).toString("utf8");
-      const prompt = extractCoworkBasePromptFromChunk(chunk);
+export function loadCoworkSystemPrompt(resourcesDir, overrideFile) {
+  if (overrideFile) {
+    try {
+      const prompt = readUnpackedFile(overrideFile, MAX_PROMPT_BYTES).toString("utf8").trim();
       if (prompt) return prompt;
-    }
-  } catch {
-    return null;
-  } finally {
-    archive?.close();
+    } catch {}
   }
-  return null;
+  if (!resourcesDir) return "";
+  try {
+    const archivePath = path.join(fs.realpathSync(resourcesDir), "app.asar");
+    const metadata = fs.lstatSync(archivePath);
+    if (!metadata.isFile() || metadata.size > MAX_APP_ARCHIVE_BYTES) return "";
+    const descriptor = fs.openSync(archivePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    try {
+      const stat = fs.fstatSync(descriptor);
+      if (!stat.isFile() || stat.size !== metadata.size || stat.dev !== metadata.dev || stat.ino !== metadata.ino) return "";
+      const chunkSize = 1024 * 1024;
+      for (let start = 0; start + COWORK_PROMPT_ANCHOR.length <= stat.size; start += chunkSize - COWORK_PROMPT_ANCHOR.length + 1) {
+        const buffer = readExactly(descriptor, Math.min(chunkSize, stat.size - start), start);
+        const anchor = buffer.indexOf(COWORK_PROMPT_ANCHOR);
+        if (anchor < 0) continue;
+        const position = start + anchor + 1;
+        return decodePromptLiteral(readExactly(descriptor, Math.min(MAX_PROMPT_BYTES, stat.size - position), position).toString("utf8"));
+      }
+    } finally {
+      fs.closeSync(descriptor);
+    }
+  } catch {}
+  return "";
 }
 
 export function createOfficialAssets(resourcesDir) {

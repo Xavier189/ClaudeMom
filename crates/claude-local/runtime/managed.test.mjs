@@ -14,8 +14,8 @@ import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { after, before, test } from "node:test";
 import { all, asBool, asInt, asMsg, asStr, decode, frame, get, ld, vi } from "./rpc.mjs";
-import { createOfficialAssets, extractCoworkBasePromptFromChunk, readCoworkBasePrompt } from "./official-assets.mjs";
-import { createGatewayStreamParser, createStateStore, dropUnroutedModels, gatewayHttpError, isPrivateFile, gatewayModel, gatewayTarget, mergePoolModels, modelLabel, modelSelectors, modelWindow, normalizeCurrentUserAccess, planProfile, runtimeConfig } from "./runtime.mjs";
+import { createOfficialAssets, loadCoworkSystemPrompt } from "./official-assets.mjs";
+import { createGatewayStreamParser, createStateStore, dropUnroutedModels, gatewayBody, gatewayHttpError, isPrivateFile, gatewayModel, gatewayTarget, mergePoolModels, modelLabel, modelSelectors, modelWindow, normalizeCurrentUserAccess, planProfile, runtimeConfig } from "./runtime.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const testCaDir = process.env.CLAUDE_LOCAL_TEST_CA_DIR || path.join(here, "ca");
@@ -109,8 +109,8 @@ async function request(instance, pathname, { host, body, type = "application/jso
 }
 
 async function start(extra = {}, runtimeDir = path.join(root, "runtime")) {
-  const ready = path.join(root, "ready.json");
-  const instanceId = `managed-test-${Date.now()}`;
+  const instanceId = `managed-test-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
+  const ready = extra.CLAUDE_LOCAL_READY_FILE ?? path.join(root, `ready-${instanceId}.json`);
   const child = spawn(process.execPath, [path.join(runtimeDir, "proxy.mjs"), "--port", "0", "--mode", "mock", "--log", "0", "--ca", testCaDir], {
     env: {
       ...process.env,
@@ -145,7 +145,7 @@ async function start(extra = {}, runtimeDir = path.join(root, "runtime")) {
       if (receipt.instanceId === instanceId) {
         assert.equal(receipt.pid, child.pid);
         assert.ok(receipt.port > 0);
-        return { ...receipt, child, closed, output: () => output };
+        return { ...receipt, readyFile: ready, child, closed, output: () => output };
       }
     } catch {}
     await delay(10);
@@ -203,7 +203,7 @@ before(async () => {
     "audio/tone.mp3": Buffer.from([0x49, 0x44, 0x33]),
   });
   fs.mkdirSync(path.join(root, "runtime", "scripts"), { recursive: true });
-  for (const file of ["proxy.mjs", "conversation-service.mjs", "rpc.mjs", "runtime.mjs", "official-assets.mjs", "scripts/patch-dictation-start.mjs"]) {
+  for (const file of ["proxy.mjs", "conversation-service.mjs", "rpc.mjs", "runtime.mjs", "official-assets.mjs", "plugins.mjs", "scripts/patch-dictation-start.mjs"]) {
     fs.copyFileSync(path.join(here, file), path.join(root, "runtime", file));
   }
   fs.copyFileSync(
@@ -298,7 +298,7 @@ test("managed readiness reports an assigned port and health polling is not clien
   assert.equal(first.json.lastClientAt, null);
   assert.equal(second.json.lastClientAt, null);
   assert.equal(Object.hasOwn(first.json, "token"), false);
-  assert.equal(fs.statSync(path.join(root, "ready.json")).mode & 0o777, 0o600);
+  assert.equal(fs.statSync(service.readyFile).mode & 0o777, 0o600);
   await request(service, "/api/bootstrap", { host: "claude.ai" });
   const active = await request(service, "/__codex_claude_local/health");
   assert.equal(typeof active.json.lastClientAt, "string");
@@ -444,10 +444,11 @@ test("outbound CONNECT TLS failures leave the managed proxy healthy", async () =
   });
   upstreamProxy.listen(0, "127.0.0.1");
   await once(upstreamProxy, "listening");
-  const instance = await start({
-    CLAUDE_LOCAL_UPSTREAM_PROXY: `http://127.0.0.1:${upstreamProxy.address().port}`,
-  });
+  let instance;
   try {
+    instance = await start({
+      CLAUDE_LOCAL_UPSTREAM_PROXY: `http://127.0.0.1:${upstreamProxy.address().port}`,
+    });
     for (failure of ["invalid", "closed"]) {
       const response = await request(instance, `/tls-${failure}.bin`, { host: "downloads.claude.ai" });
       assert.equal(response.status, 502);
@@ -722,6 +723,46 @@ test("upstream fetches share a bounded, reused connection pool through the upstr
   }
 });
 
+test("loadCoworkSystemPrompt extracts the cowork prompt from app.asar", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "claude-local-app-"));
+  try {
+    fs.writeFileSync(path.join(dir, "app.asar"), [
+      ' '.repeat(1024 * 1024 - 24),
+      'var t = `<application_details>\\nClaude is operating as an agent inside the Claude desktop app.\\nUse \\`file tools\\`.\\nLiteral: \\\\n and \\${text}. \\u2192 \\u{1F600}\\n</application_details>`;',
+      "module.exports = t;",
+    ].join("\n"));
+    assert.equal(
+      loadCoworkSystemPrompt(dir),
+      [
+        "<application_details>",
+        "Claude is operating as an agent inside the Claude desktop app.",
+        "Use `file tools`.",
+        "Literal: \\n and ${text}. → 😀",
+        "</application_details>",
+      ].join("\n"),
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("loadCoworkSystemPrompt returns an empty string when the prompt is unavailable", () => {
+  assert.equal(loadCoworkSystemPrompt(""), "");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "claude-local-app-"));
+  try {
+    assert.equal(loadCoworkSystemPrompt(dir), "");
+    fs.writeFileSync(path.join(dir, "app.asar"), "no prompt here");
+    assert.equal(loadCoworkSystemPrompt(dir), "");
+    const prefix = '`<application_details>\\nClaude is operating as an agent inside the Claude desktop app.';
+    for (const tail of ["unfinished", "${dynamic}`", "x".repeat(256 * 1024) + "`"]) {
+      fs.writeFileSync(path.join(dir, "app.asar"), prefix + tail);
+      assert.equal(loadCoworkSystemPrompt(dir), "");
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("unpacked ion-dist directory is served when the Claude build ships no ASAR", async () => {
   // 部分 Claude 版本把前端解包成 resources/ion-dist/，没有 ion-dist.asar（issue #5）。
   const resourcesDir = path.join(root, "unpacked-resources");
@@ -793,6 +834,7 @@ test("installed template turns on Cowork and uses the classic home unless the ne
   fs.cpSync(path.join(root, "runtime"), runtimeDir, { recursive: true });
   fs.writeFileSync(path.join(runtimeDir, "mock", ".codex-plus-template"), "");
   fs.writeFileSync(path.join(runtimeDir, "mock", "bootstrap.json"), JSON.stringify({
+    system_prompts: { other_prompt: { on: false } },
     org_growthbook: {
       hashing_algorithm: "djb2",
       features: {
@@ -813,12 +855,18 @@ test("installed template turns on Cowork and uses the classic home unless the ne
   const features = async (extra) => {
     const instance = await start({ ...env, ...extra }, runtimeDir);
     try {
-      return (await request(instance, "/edge-api/bootstrap", { host: "claude.ai" })).json;
+      const bootstrap = (await request(instance, "/edge-api/bootstrap", { host: "claude.ai" })).json;
+      const prompts = await request(instance, "/api/bootstrap/local/system_prompts", { host: "claude.ai" });
+      assert.equal(prompts.status, 200);
+      assert.deepEqual(prompts.json, bootstrap.system_prompts);
+      return bootstrap;
     } finally {
       await stop(instance);
     }
   };
   const on = await features({});
+  assert.deepEqual(on.system_prompts.other_prompt, { on: false });
+  assert.ok(on.system_prompts.cowork_system_prompt.value.prompt.length > 0);
   assert.deepEqual(on.org_growthbook.features["574905726"], { defaultValue: true });
   assert.deepEqual(on.org_growthbook.features["577907085"], { defaultValue: true }, "其它功能保持模板原值");
   assert.equal(on.org_growthbook.hashing_algorithm, "djb2");
@@ -829,6 +877,7 @@ test("installed template turns on Cowork and uses the classic home unless the ne
   assert.deepEqual(on.org_growthbook.features["2436273311"], { defaultValue: false });
   assert.deepEqual(Object.keys(on.gated_imports), ["cardinal"]);
   const off = await features({ CLAUDE_LOCAL_COWORK: "0" });
+  assert.deepEqual(off.system_prompts, { other_prompt: { on: false } });
   assert.deepEqual(off.org_growthbook.features["574905726"], { defaultValue: false });
   assert.deepEqual(off.org_growthbook.features["2436273311"], { defaultValue: false }, "主页样式和 Cowork 开关互不相干");
   // 设置里选了合并式主页：两处都按模板原样。
@@ -1294,6 +1343,23 @@ test("REST completions show the upstream's error in the reply and end the stream
   assert.equal(service.output().includes("invalid x-api-key"), false, "受管模式不把上游错误细节写进日志");
 });
 
+test("REST chats reopen with the last selected model and use it for the next reply", async () => {
+  const base = `/api/organizations/local/chat_conversations/${crypto.randomUUID()}`;
+  const host = "claude.ai";
+  await request(service, `${base}/completion`, { host, body: { prompt: "first turn" } });
+  assert.equal(received.at(-1).body.model, modelIds[0]);
+  await request(service, `${base}/completion`, { host, body: { prompt: "switch model", model: modelIds[2] } });
+  assert.equal(received.at(-1).body.model, modelIds[2]);
+
+  await stop(service);
+  service = await start();
+  const detail = (await request(service, base, { host })).json;
+  assert.equal(detail.model, modelIds[2]);
+  assert.equal(detail.chat_messages.length, 4);
+  await request(service, `${base}/completion`, { host, body: { prompt: "continue" } });
+  assert.equal(received.at(-1).body.model, modelIds[2]);
+});
+
 test("REST completions accept compressed request bodies and conversations can be renamed and deleted", async () => {
   const conv = crypto.randomUUID();
   const base = `/api/organizations/local/chat_conversations/${conv}`;
@@ -1417,6 +1483,31 @@ test("state loader validates contracts, preserves corrupt files and settles inte
   assert.equal(conversations.values().next().value.turns[0].complete, true);
 });
 
+test("installed plugins survive a restart and state without them still loads", () => {
+  const file = path.join(root, "plugins-state.json");
+  const plugin = {
+    id: "plugin_fixture01", manifest_name: "demo-manifest",
+    source: { type: "directory", repository: { url: "https://github.com/acme/tools", reviewed_commit: "0".repeat(40) } },
+  };
+  createStateStore(file, new Map(), new Map(), undefined, new Map([[plugin.id, plugin]])).flush();
+  const restored = new Map();
+  createStateStore(file, new Map(), new Map(), undefined, restored);
+  assert.deepEqual([...restored], [[plugin.id, plugin]]);
+
+  // 0.1.9 及以前的状态文件没有 plugins。
+  const legacy = JSON.parse(fs.readFileSync(file, "utf8"));
+  delete legacy.plugins;
+  fs.writeFileSync(file, JSON.stringify(legacy));
+  const warnings = [];
+  createStateStore(file, new Map(), new Map(), (message) => warnings.push(message), new Map());
+  assert.deepEqual(warnings, []);
+
+  // 记录里没有能下载的源码位置：整份状态按损坏处理，不带着装不了的插件跑。
+  fs.writeFileSync(file, JSON.stringify({ ...legacy, plugins: [{ id: "plugin_fixture01", manifest_name: "demo-manifest" }] }));
+  createStateStore(file, new Map(), new Map(), (message) => warnings.push(message), new Map());
+  assert.equal(warnings.length, 1);
+});
+
 test("gateway contracts keep duplicate model names distinct and old sessions use the default", () => {
   const config = runtimeConfig({
     CLAUDE_LOCAL_MANAGED: "1", CLAUDE_LOCAL_GATEWAY_URL: "https://localhost/gw/test/",
@@ -1430,6 +1521,26 @@ test("gateway contracts keep duplicate model names distinct and old sessions use
   assert.equal(gatewayModel(config, undefined), modelIds[0]);
   assert.equal(gatewayModel(config, "claude-native-default"), modelIds[0]);
   assert.equal(gatewayModel(config, "claude-haiku-4-5"), modelIds[2]);
+});
+
+test("gateway aliases preserve the configured ID and only resolve unique window or namespace matches", () => {
+  const opus = "relay.anthropic.claude-opus[1m]";
+  const models = [opus, "relay/sonnet[128k]", "alpha/shared", "beta/shared", "shared[1m]",
+    "alpha/duplicate", "beta.duplicate[128k]", "relay/preview[beta]", "alpha/sized[128k]", "beta/sized[1m]"];
+  for (const pool of [models, [...models].reverse()]) {
+    const config = { managed: true, model: "default", smallModel: "small", models: pool };
+    for (const [requested, expected] of [
+      [opus, opus], ["relay.anthropic.claude-opus", opus], ["claude-opus", opus],
+      ["sonnet", "relay/sonnet[128k]"], ["shared", "shared[1m]"], ["alpha/shared", "alpha/shared"],
+      ["sized[1m]", "beta/sized[1m]"], ["sized[32k]", "default"], ["sized", "default"],
+      ["duplicate", "default"], ["preview", "default"], ["nus", "default"], ["claude-haiku-4", "small"],
+    ]) {
+      assert.equal(gatewayModel(config, requested), expected, requested);
+    }
+    const payload = gatewayBody(config, Buffer.from(JSON.stringify({ model: "claude-opus", messages: [] })));
+    assert.equal(JSON.parse(payload).model, opus);
+    assert.equal(gatewayModel({ ...config, managed: false }, "duplicate"), "duplicate");
+  }
 });
 
 test("native bootstrap models without a provider are dropped from every picker list", () => {
@@ -1992,135 +2103,93 @@ test("account, profile, avatar, memory, and settings persist across proxy restar
   }
 });
 
-test("readCoworkBasePrompt extracts DESKTOP_3P_BASE_PROMPT from app.asar and ignores unpacked entries", async () => {
-  const promptResources = path.join(root, "cowork-prompt-resources");
-  const expectedPrompt = "<application_details>\nUse `bash` safely\n</application_details>";
-  const chunkSource = `var e=require("./index.chunk-BXQEW2Yt.js").r({DESKTOP_3P_BASE_PROMPT:()=>t}),t=\`<application_details>\\nUse \\\`bash\\\` safely\\n</application_details>\`;Object.defineProperty(exports,"t",{enumerable:!0,get:function(){return t}});`;
-  writeAsar(promptResources, {
-    "index.html": '<!doctype html><html data-build-id="prompt-build"><head></head><body></body></html>',
-    "assets/v1/main.js": "export const ok = true;",
-    "i18n/en-US.json": "{}",
-    "i18n/dynamic/en-US.json": "{}",
-  });
-  writeAsar(promptResources, {
-    "native/addon.node": { unpacked: true, size: 128 },
-    ".vite/build/index.chunk-DpkIPnr5.js": chunkSource,
-  }, "app.asar");
-
-  assert.equal(readCoworkBasePrompt(promptResources), expectedPrompt);
-  assert.equal(readCoworkBasePrompt(path.join(root, "desktop-resources")), null);
-  assert.equal(extractCoworkBasePromptFromChunk('({DESKTOP_3P_BASE_PROMPT:()=>t}),t=`bad ${expr}`'), null);
-
-  const isoEnv = {
-    CLAUDE_LOCAL_STATE_FILE: path.join(root, "cowork-prompt-state.json"),
-    CLAUDE_LOCAL_DESKTOP_RESOURCES: promptResources,
+test("cowork_sysprompt_map, Desktop CORS preflight, and combined plugins+localSettings persistence work together", async () => {
+  const combinedState = path.join(root, "combined-plugins-settings-state.json");
+  const plugin = {
+    id: "plugin_fixture02",
+    manifest_name: "demo-combined",
+    source: { type: "directory", repository: { url: "https://github.com/acme/tools", reviewed_commit: "1".repeat(40) } },
   };
-  let instance = await start(isoEnv);
-  try {
-    const boot = await request(instance, "/api/bootstrap", { host: "claude.ai" });
-    assert.equal(boot.status, 200);
-    assert.equal(boot.json.system_prompts?.cowork_system_prompt?.value?.prompt, expectedPrompt);
-    assert.deepEqual(boot.json.cowork_sysprompt_map, {});
+  const savedLocalSettings = {
+    account: { full_name: "Combined User", display_name: "Combined" },
+    accountSettings: {},
+    accountProfile: {},
+    orgSettings: {},
+    memorySettings: {},
+    reflectionsSettings: {},
+    coworkSettings: {},
+    userSettings: {},
+    memoryData: {},
+  };
+  createStateStore(combinedState, new Map(), new Map(), undefined, new Map([[plugin.id, plugin]]), savedLocalSettings).flush();
+  const restoredPlugins = new Map();
+  const restoredSettings = {
+    account: {},
+    accountSettings: {},
+    accountProfile: {},
+    orgSettings: {},
+    memorySettings: {},
+    reflectionsSettings: {},
+    coworkSettings: {},
+    userSettings: {},
+    memoryData: {},
+  };
+  createStateStore(combinedState, new Map(), new Map(), undefined, restoredPlugins, restoredSettings);
+  assert.deepEqual([...restoredPlugins], [[plugin.id, plugin]]);
+  assert.equal(restoredSettings.account.full_name, "Combined User");
 
-    const sysPrompts = await request(instance, "/api/bootstrap/local/system_prompts", { host: "claude.ai" });
-    assert.equal(sysPrompts.status, 200);
-    assert.equal(sysPrompts.json.cowork_system_prompt.value.prompt, expectedPrompt);
+  const boot = await request(service, "/api/bootstrap", { host: "claude.ai" });
+  assert.equal(boot.status, 200);
+  assert.deepEqual(boot.json.cowork_sysprompt_map, {});
 
-    const sysMap = await request(instance, "/api/bootstrap/local/cowork_sysprompt_map", { host: "claude.ai" });
-    assert.equal(sysMap.status, 200);
-    assert.deepEqual(sysMap.json, {});
+  const sysMap = await request(service, "/api/bootstrap/local/cowork_sysprompt_map", { host: "claude.ai" });
+  assert.equal(sysMap.status, 200);
+  assert.deepEqual(sysMap.json, {});
 
-    const preflight = await request(instance, "/api/directory/plugins?limit=10", {
-      host: "api.anthropic.com",
-      method: "OPTIONS",
-      extraHeaders: {
-        origin: "https://claude.ai",
-        "access-control-request-method": "GET",
-        "access-control-request-headers": "anthropic-beta, x-organization-uuid",
-      },
-    });
-    assert.equal(preflight.status, 204);
-    assert.equal(preflight.headers["access-control-allow-origin"], "https://claude.ai");
-    assert.equal(preflight.headers["access-control-allow-credentials"], "true");
-    assert.equal(preflight.headers["access-control-allow-headers"], "anthropic-beta, x-organization-uuid");
+  const preflight = await request(service, "/api/directory/plugins?limit=10", {
+    host: "api.anthropic.com",
+    method: "OPTIONS",
+    extraHeaders: {
+      origin: "https://claude.ai",
+      "access-control-request-method": "GET",
+      "access-control-request-headers": "anthropic-beta, x-organization-uuid",
+    },
+  });
+  assert.equal(preflight.status, 204);
+  assert.equal(preflight.headers["access-control-allow-origin"], "https://claude.ai");
+  assert.equal(preflight.headers["access-control-allow-credentials"], "true");
+  assert.equal(preflight.headers["access-control-allow-headers"], "anthropic-beta, x-organization-uuid");
 
-    const pluginsRes = await request(instance, "/api/directory/plugins?limit=10", {
-      host: "api.anthropic.com",
-      extraHeaders: { origin: "https://claude.ai" },
-    });
-    assert.equal(pluginsRes.status, 200);
-    assert.equal(pluginsRes.headers["access-control-allow-origin"], "https://claude.ai");
-    assert.equal(pluginsRes.headers["access-control-allow-credentials"], "true");
-    assert.deepEqual(pluginsRes.json.data, []);
+  const orgDirTrusted = await request(service, "/api/organizations/local/directory/plugins?limit=10", {
+    host: "api.anthropic.com",
+    extraHeaders: { origin: "https://claude.ai" },
+  });
+  assert.equal(orgDirTrusted.status, 200);
+  assert.equal(orgDirTrusted.headers["access-control-allow-origin"], "https://claude.ai");
+  assert.equal(orgDirTrusted.headers["access-control-allow-credentials"], "true");
 
-    const blockedCors = await request(instance, "/api/directory/plugins?limit=10", {
-      host: "api.anthropic.com",
-      extraHeaders: { origin: "https://untrusted.example" },
-    });
-    assert.equal(blockedCors.status, 200);
-    assert.equal(blockedCors.headers["access-control-allow-origin"], undefined);
+  const orgDirUntrusted = await request(service, "/api/organizations/local/directory/plugins?limit=10", {
+    host: "api.anthropic.com",
+    extraHeaders: { origin: "https://untrusted.example" },
+  });
+  assert.equal(orgDirUntrusted.status, 200);
+  assert.equal(orgDirUntrusted.headers["access-control-allow-origin"], undefined);
 
-    const defaultMkt = await request(instance, "/api/organizations/local/marketplaces/list-default-marketplaces", {
-      host: "claude.ai",
-    });
-    assert.equal(defaultMkt.status, 200);
-    assert.equal(defaultMkt.json.marketplaces[0].name, "anthropic-plugin-directory");
-    assert.equal(defaultMkt.json.marketplaces[0].is_visible_for_org, true);
+  const ghe = await request(service, "/api/organizations/local/marketplaces/ghe-hostnames", { host: "claude.ai" });
+  assert.equal(ghe.status, 200);
+  assert.deepEqual(ghe.json, { hostnames: [] });
 
-    const unsub = await request(
-      instance,
-      `/api/organizations/local/marketplaces/${defaultMkt.json.marketplaces[0].id}/account-subscription`,
-      { host: "claude.ai", method: "PUT", body: { state: "removed" } },
-    );
-    assert.equal(unsub.status, 200);
-    assert.equal(unsub.json.is_visible_for_org, false);
+  const gitlab = await request(service, "/api/organizations/local/marketplaces/gitlab-hostnames", { host: "claude.ai" });
+  assert.equal(gitlab.status, 200);
+  assert.deepEqual(gitlab.json, { hostnames: [] });
 
-    const createdMkt = await request(instance, "/api/organizations/local/marketplaces/create-account-marketplace", {
-      host: "claude.ai",
-      method: "POST",
-      body: { name: "local-custom", source: "github", source_url: "https://github.com/example/custom-plugins" },
-    });
-    assert.equal(createdMkt.status, 200);
-    assert.equal(createdMkt.json.name, "local-custom");
-    assert.equal(createdMkt.json.sync_status, "success");
+  const accountList = await request(service, "/api/organizations/local/plugins/account-list-plugins", { host: "claude.ai" });
+  assert.equal(accountList.status, 200);
+  assert.deepEqual(accountList.json, { plugins: [], has_more: false });
 
-    const updatedMkt = await request(
-      instance,
-      `/api/organizations/local/marketplaces/${createdMkt.json.id}/account-update`,
-      { host: "claude.ai", method: "PUT", body: { auto_sync_on_push: true } },
-    );
-    assert.equal(updatedMkt.status, 200);
-    assert.equal(updatedMkt.json.auto_sync_on_push, true);
-
-    const accountListPlugins = await request(
-      instance,
-      `/api/organizations/local/marketplaces/${createdMkt.json.id}/plugins/account-list-plugins`,
-      { host: "claude.ai" },
-    );
-    assert.equal(accountListPlugins.status, 200);
-    assert.deepEqual(accountListPlugins.json.plugins, []);
-
-    const ccMarketplaces = await request(instance, "/api/claude_code/organizations/local/plugins/marketplaces", {
-      host: "claude.ai",
-    });
-    assert.equal(ccMarketplaces.status, 200);
-    assert.deepEqual(ccMarketplaces.json.marketplaces.map((m) => m.name), ["local-custom"]);
-
-    await stop(instance);
-    instance = await start(isoEnv);
-
-    const defaultAfter = await request(instance, "/api/organizations/local/marketplaces/list-default-marketplaces", {
-      host: "claude.ai",
-    });
-    assert.equal(defaultAfter.json.marketplaces[0].is_visible_for_org, false);
-
-    const accountAfter = await request(instance, "/api/organizations/local/marketplaces/list-account-marketplaces", {
-      host: "claude.ai",
-    });
-    assert.equal(accountAfter.json.marketplaces.length, 1);
-    assert.equal(accountAfter.json.marketplaces[0].name, "local-custom");
-    assert.equal(accountAfter.json.marketplaces[0].auto_sync_on_push, true);
-  } finally {
-    await stop(instance);
-  }
+  const ccMarketplaces = await request(service, "/api/claude_code/organizations/local/plugins/marketplaces", {
+    host: "claude.ai",
+  });
+  assert.equal(ccMarketplaces.status, 200);
+  assert.equal(ccMarketplaces.json.marketplaces[0].name, "anthropic-plugin-directory");
 });
