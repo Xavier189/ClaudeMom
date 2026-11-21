@@ -14,14 +14,15 @@
 | `local/verified-*` | **可选本机回滚锚点标签** | 仅在显式传 `--tag` 或手动排查需要时打标并推送到 `origin`。 |
 | `v*` | **原作者公开发版标签** | **严禁**在个人 Fork 新建或推送（GitHub Ruleset 已在服务端封禁）。 |
 
-## 2. 平台范围与 Git 隐私红线
+## 2. 平台范围、能力选型原则与 Git 隐私红线
 
 1. **专注 macOS 平台（暂不考虑 Windows）**：本 Fork 的开发、测试、打包与验收均只面向 macOS。开发个人定制功能时无需编写 Windows 适配；对于上游源码中已有的 `#[cfg(windows)]` / `win32` 分支，保持原样不主动删除，以避免同步上游时产生无意义的合并冲突。
-2. **严禁暴露本机系统用户名、真实姓名、个人邮箱、公司邮箱或本机家目录路径（如 `/Users/<真实用户名>`）**。
-3. 仓库内所有非上游提交的 `Author` 与 `Committer` 必须严格使用 GitHub 脱敏身份：
+2. **官方原生能力优先原则**：凡是 Claude Desktop / Claude Code 官方原生能力（如官方 Mods `$.theme`、原生设置、官方插件体系等）本身就能满足的需求，优先评估并给出官方原生方案；仅当官方能力无法覆盖目标范围（如跨 Cowork/Chat 全窗口换肤、自定义 DOM 交互、无账号 1P 代理侧适配等）或维护者明确要求走 ClaudeMom 扩展/定制时，再在 ClaudeMom 中实现。
+3. **严禁暴露本机系统用户名、真实姓名、个人邮箱、公司邮箱或本机家目录路径（如 `/Users/<真实用户名>`）**。
+4. 仓库内所有非上游提交的 `Author` 与 `Committer` 必须严格使用 GitHub 脱敏身份：
    - 维护者身份：`Xavier189 <63280269+Xavier189@users.noreply.github.com>`（PR Merge Commit 允许主页名 `Xavier` + 同邮箱）
    - 官方自动化/Agent 身份：`* <*@users.noreply.github.com>` 或 `GitHub <noreply@github.com>`
-4. 严禁将任何上游网关 Base URL、API Key、证书私钥或 `~/.claude-mom` 运行配置写入仓库、测试或 PR 描述。
+5. 严禁将任何上游网关 Base URL、API Key、证书私钥或 `~/.claude-mom` 运行配置写入仓库、测试或 PR 描述。
 
 ## 3. 核心个人定制清单（合并上游时不得静默丢失）
 
