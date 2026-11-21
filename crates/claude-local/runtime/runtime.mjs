@@ -664,7 +664,13 @@ function validateLocalSettings(settings) {
   if (settings === undefined) return true;
   if (!isRecord(settings)) return false;
   for (const [key, value] of Object.entries(settings)) {
-    if (!LOCAL_SETTINGS_KEYS.includes(key) || !isRecord(value) || !validateJsonNode(value, 1)) return false;
+    if (UNSAFE_JSON_KEYS.has(key) || !isText(key, 256)) return false;
+    if (LOCAL_SETTINGS_KEYS.includes(key)) {
+      if (!isRecord(value) || !validateJsonNode(value, 1)) return false;
+    } else if (!validateJsonNode(value, 1)) {
+      // 忽略旧版本残留的已废弃顶层键（如 marketplaces），加载时只提取已知键，避免整份状态被判为损坏。
+      return false;
+    }
   }
   return Buffer.byteLength(JSON.stringify(settings)) <= 1024 * 1024;
 }

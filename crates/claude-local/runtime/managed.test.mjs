@@ -2177,11 +2177,39 @@ test("account, profile, avatar, memory, and settings persist across proxy restar
     version: 1,
     conversations: [],
     notifications: [],
-    localSettings: { unknownKey: {} },
+    localSettings: { account: "not-a-record" },
   }));
   const warnings = [];
   createStateStore(badState, new Map(), new Map(), (msg) => warnings.push(msg), new Map(), new Map(), { account: {} });
   assert.equal(warnings.length, 1);
+
+  // 旧版残留的已废弃顶层键（如 marketplaces）应被静默忽略，不影响已知设置加载与后续落盘。
+  const legacyState = path.join(isoDir, "legacy-state.json");
+  fs.writeFileSync(legacyState, JSON.stringify({
+    version: 1,
+    conversations: [],
+    notifications: [],
+    localSettings: { account: { display_name: "Legacy" }, marketplaces: {} },
+  }));
+  const legacyWarnings = [];
+  const legacySettings = {
+    account: {}, accountSettings: {}, accountProfile: {}, orgSettings: {},
+    memorySettings: {}, reflectionsSettings: {}, coworkSettings: {}, userSettings: {}, memoryData: {},
+  };
+  const legacyStore = createStateStore(
+    legacyState,
+    new Map(),
+    new Map(),
+    (msg) => legacyWarnings.push(msg),
+    new Map(),
+    new Map(),
+    legacySettings,
+  );
+  assert.deepEqual(legacyWarnings, []);
+  assert.equal(legacySettings.account.display_name, "Legacy");
+  legacyStore.flush();
+  const flushedLegacy = JSON.parse(fs.readFileSync(legacyState, "utf8"));
+  assert.equal(flushedLegacy.localSettings.marketplaces, undefined);
 
   const isoEnv = {
     CLAUDE_LOCAL_STATE_FILE: path.join(isoDir, "state.json"),
