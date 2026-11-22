@@ -28,10 +28,11 @@ import { fileURLToPath } from "node:url";
 import { ConnectorError, connectorRecord, createConnectorService } from "./connectors.mjs";
 import { createConversationService } from "./conversation-service.mjs";
 import { isPatchedStartupAsset, startupAssets } from "./scripts/patch-dictation-start.mjs";
-import { createGatewayStreamParser, createStateStore, gatewayBody, gatewayHttpError, gatewayModel, gatewayTarget, isLocalNetworkHost, isPrivateFile, mergePoolModels, modelList, modelSelectors, modelWindow, normalizeCurrentUserAccess, planProfile, runtimeConfig, sanitizeJsonValue } from "./runtime.mjs";
+import { createGatewayStreamParser, createStateStore, gatewayBody, gatewayHttpError, gatewayModel, gatewayTarget, isLocalNetworkHost, isPrivateFile, mergePoolModels, modelList, modelSelectors, modelWindow, normalizeCurrentUserAccess, opencodeSessionHeaders, planProfile, requestSessionId, runtimeConfig, sanitizeJsonValue } from "./runtime.mjs";
 import { createOfficialAssets, loadCoworkSystemPrompt } from "./official-assets.mjs";
 import { EXTENSION_PREFIX, createExtensions } from "./extensions.mjs";
 import { DIRECTORY_MARKETPLACE, installablePlugin, installedDirectoryRecord, libraryItem, pluginRecord, pluginRepository, zipSubtree } from "./plugins.mjs";
+import { createBlobStore, createProjectApi, withProjectContext, withProjectMessages } from "./projects.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const runtime = runtimeConfig();
@@ -559,6 +560,7 @@ const CONV_STATE = new Map();
 const NOTIFICATION_SETTINGS = new Map();
 const INSTALLED_PLUGINS = new Map(); // 插件 id → 安装时的目录记录
 const CONNECTORS = new Map(); // 连接器 uuid → 记录（见 connectors.mjs）
+const PROJECTS = new Map(); // 项目 uuid → 记录（见 projects.mjs）
 const LOCAL_SETTINGS = {
   account: {},
   accountSettings: {},
@@ -574,7 +576,20 @@ let DEVICE_ROW = null; // Code 模式注册的设备行 {id, k, ...}
 const stateStore = createStateStore(STATE_FILE, CONV_STATE, NOTIFICATION_SETTINGS, (warning) => {
   persistenceWarning = warning;
   console.error(warning);
-}, INSTALLED_PLUGINS, CONNECTORS, LOCAL_SETTINGS);
+}, INSTALLED_PLUGINS, CONNECTORS, PROJECTS, LOCAL_SETTINGS);
+const projectApi = createProjectApi({
+  projects: PROJECTS,
+  // 项目知识的正文和上传的文件放在状态文件旁边，不进状态文件。
+  blobs: createBlobStore(STATE_FILE ? path.join(path.dirname(STATE_FILE), "project-files") : null),
+  account: ACCOUNT,
+  changed: () => stateStore.flush(),
+  conversations: () => [...CONV_STATE.values()],
+  conversationRecord: (conv) => convToRest(conv),
+  removeConversation: (uuid) => CONV_STATE.delete(uuid),
+  json,
+  readBody,
+  decodeJsonBody,
+});
 
 function ensureConv(uuid) {
   if (!CONV_STATE.has(uuid)) {
@@ -603,6 +618,8 @@ const conversationService = createConversationService({
   log,
   onChange: (flush) => flush ? stateStore.flush() : stateStore.changed(),
   request: (target, options, callback) => gatewayRequest(target, options, callback),
+  projectContext: (conv) => projectApi.context(conv.project_uuid),
+  hasProject: (uuid) => projectApi.has(uuid),
 });
 
 function pushMessage(conv, msg) {
@@ -954,6 +971,17 @@ function allowConnectorSignIn(result, template) {
   };
 }
 
+// 项目知识里能传图片：GrowthBook 功能 `project_image`（id 同样是功能名的 hashCode）。录制模板里是 false，
+// 知识面板就只收文档。图片由本地项目接口存下、对话时发给模型（见 projects.mjs）。
+const PROJECT_IMAGE_FEATURE_ID = "3346981045";
+function allowProjectImages(result, template) {
+  if (!template?.org_growthbook?.features || !result.org_growthbook?.features) return;
+  result.org_growthbook = {
+    ...result.org_growthbook,
+    features: { ...result.org_growthbook.features, [PROJECT_IMAGE_FEATURE_ID]: { defaultValue: true } },
+  };
+}
+
 let resolvedBootstrapCache;
 // 主页问候语里带着称呼：模板里是「Local User」（脱敏时换的），按设置或个人资料里的称呼换掉。
 const TEMPLATE_DISPLAY_NAME = "Local User";
@@ -995,6 +1023,8 @@ function resolvedBootstrap() {
   }
   if (!runtime.hubHome) useClassicHome(result, template);
   allowConnectorSignIn(result, template);
+  allowProjectImages(result, template);
+  result.gated_messages = withProjectMessages(result.gated_messages);
   if (useOfficialShell) {
     // 模板里的 gated_imports 是录制时线上版本的分块清单，与本机外壳对不上：换成本机版本。
     result.gated_imports = {};
@@ -1007,6 +1037,57 @@ function resolvedBootstrap() {
 
 // REST 侧的会话条目：拿录制文件里的第一条当模板，叠动态字段
 let REST_CONV_TEMPLATE = null;
+
+// 记忆（#43）：本地网关没有记忆合成，模型请求也不带记忆。这里按前端 Zod 契约读写并随 state.json 持久化，
+// 支持 memory_mode 推算与 clear_data / reset。
+function memorySettings() {
+  return {
+    ...readMockTemplate("memory_settings", {
+      enabled_saffron: null, enabled_saffron_search: false, enabled_melange: null,
+      memory_mode: "melange", classic_mode_available: false,
+      melange_available: false, melange_imported_at: null,
+    }),
+    ...(LOCAL_SETTINGS.memorySettings || {}),
+  };
+}
+/** memory_mode 按客户端乐观更新的同一套规则推算。 */
+function updateMemorySettings(body) {
+  const settings = memorySettings();
+  for (const key of ["enabled_saffron", "enabled_saffron_search", "enabled_melange"]) {
+    if (typeof body?.[key] === "boolean") settings[key] = body[key];
+  }
+  if (body && "enabled_melange" in body) {
+    settings.memory_mode = body.enabled_melange === true ? "melange" : body.enabled_saffron === true ? "classic" : "off";
+  } else if (body && "enabled_saffron" in body && settings.memory_mode !== "melange") {
+    settings.memory_mode = body.enabled_saffron === true ? "classic" : "off";
+  }
+  LOCAL_SETTINGS.memorySettings = sanitizeJsonValue(settings) ?? {};
+  if (body?.clear_data === true) setMemoryControls(null);
+  stateStore.flush();
+  return settings;
+}
+const DEFAULT_MEMORY = {
+  memory: "", controls: null, updated_at: null,
+  controls_version: null, project_import: null, project_memory_mode: null,
+};
+function currentMemory() {
+  return {
+    ...DEFAULT_MEMORY,
+    ...(LOCAL_SETTINGS.memoryData || {}),
+  };
+}
+function setMemoryControls(controls, extra = {}) {
+  const next = {
+    ...currentMemory(),
+    controls: controls?.length ? controls : null,
+    memory: (controls ?? []).map((c) => `- ${c}`).join("\n"),
+    controls_version: controls ? crypto.randomUUID() : null,
+    updated_at: controls ? now() : null,
+    ...extra,
+  };
+  LOCAL_SETTINGS.memoryData = sanitizeJsonValue(next) ?? {};
+  return next;
+}
 
 function restTime(value, fallback) {
   const date = value ? new Date(value) : null;
@@ -1054,12 +1135,14 @@ function convToRest(c, { messages = false } = {}) {
   }
   const live = c.turns?.some((t) => !t.complete);
   const title = c.name && c.name !== "New conversation" ? c.name : "";
+  const project = c.project_uuid ? PROJECTS.get(c.project_uuid) : undefined;
   return {
     ...REST_CONV_TEMPLATE,
     // 新版前端会对这些字段直接调用数组/对象操作；录制的 conversations.json 可能为空，
     // 而旧模板字段也可能是 null，因此本地 API 必须保证返回正确形状。
     settings: REST_CONV_TEMPLATE.settings && typeof REST_CONV_TEMPLATE.settings === "object" ? REST_CONV_TEMPLATE.settings : {},
-    project_uuid: REST_CONV_TEMPLATE.project_uuid ?? null,
+    project_uuid: project ? project.uuid : null,
+    ...(project ? { project: { uuid: project.uuid, name: project.name } } : {}),
     is_starred: REST_CONV_TEMPLATE.is_starred ?? false,
     is_archived: REST_CONV_TEMPLATE.is_archived ?? false,
     files: Array.isArray(REST_CONV_TEMPLATE.files) ? REST_CONV_TEMPLATE.files : [],
@@ -1106,7 +1189,7 @@ function sanitizeGeneratedTitle(raw) {
   return line.length > 80 ? `${line.slice(0, 80)}…` : line;
 }
 
-function generateSessionTitle(rawText, requestedModel, emptyFallback, callback) {
+function generateSessionTitle(rawText, requestedModel, emptyFallback, callback, sessionId) {
   const input = extractTitleInput(rawText);
   const fallback = fallbackSessionTitle(input, emptyFallback);
   if (!input) return callback(fallback);
@@ -1145,6 +1228,7 @@ function generateSessionTitle(rawText, requestedModel, emptyFallback, callback) 
         "x-api-key": runtime.key,
         authorization: `Bearer ${runtime.key}`,
         "anthropic-version": "2023-06-01",
+        ...opencodeSessionHeaders(target, () => sessionId),
       },
       // 网关在跑长任务时首字可能排队：标题生成等久一点，别退回“截断提示词”。
       timeout: 20000,
@@ -1415,17 +1499,6 @@ function mockApi(req, res, url) {
   if (/\/user_settings$/.test(p)) {
     return handleClaudeCodeUserSettings(req, res);
   }
-  if (/\/memory\/settings$/.test(p)) {
-    return handlePersistedSettings(req, res, {
-      storeKey: "memorySettings",
-      templateSlug: "memory_settings",
-      synthetic: {
-        enabled_saffron: null, enabled_saffron_search: false, enabled_melange: null,
-        memory_mode: "melange", classic_mode_available: false,
-        melange_available: false, melange_imported_at: null,
-      },
-    });
-  }
   if (/^\/api\/organizations\/[^/]+\/cowork_settings$/.test(p)) {
     return handlePersistedSettings(req, res, {
       storeKey: "coworkSettings",
@@ -1435,39 +1508,32 @@ function mockApi(req, res, url) {
       invalidateBootstrap: true,
     });
   }
-  if (/^\/api\/organizations\/[^/]+\/memory(?:\/controls)?$/.test(p)) {
-    const currentMemory = () => ({
-      memory: "",
-      controls: [],
-      updated_at: "2026-01-01T00:00:00Z",
-      controls_version: "1",
-      project_import: null,
-      project_memory_mode: null,
-      ...(LOCAL_SETTINGS.memoryData || {}),
-    });
-    if (method === "GET") return json(res, currentMemory());
-    if (method === "DELETE") {
-      LOCAL_SETTINGS.memoryData = {
-        ...currentMemory(),
-        memory: "",
-        controls: [],
-        updated_at: now(),
-        controls_version: String(Date.now()),
-      };
+  if (/^\/api\/organizations\/[^/]+\/memory\/settings$/.test(p)) {
+    if (method === "GET") return json(res, memorySettings());
+    return readBody(req, (raw) => json(res, updateMemorySettings(sanitizeJsonValue(decodeJsonBody(req, raw)) || {})));
+  }
+  const memoryMatch = p.match(/^\/api\/organizations\/[^/]+\/memory(?:\/(controls|synthesize|reset))?$/);
+  if (memoryMatch) {
+    if (method === "GET" || memoryMatch[1] === "synthesize") return json(res, currentMemory());
+    if (method === "DELETE" || memoryMatch[1] === "reset") {
+      const next = setMemoryControls(null);
       stateStore.flush();
-      return json(res, currentMemory());
+      return json(res, next);
     }
     return readBody(req, (raw) => {
-      const patch = sanitizeJsonValue(decodeJsonBody(req, raw)) || {};
-      const next = currentMemory();
-      if (typeof patch.memory === "string") next.memory = patch.memory;
-      if (Array.isArray(patch.controls)) {
-        next.controls = patch.controls.filter((item) => typeof item === "string");
+      const body = sanitizeJsonValue(decodeJsonBody(req, raw)) || {};
+      const extra = "project_memory_mode" in body ? { project_memory_mode: body.project_memory_mode } : {};
+      if (Array.isArray(body.controls)) {
+        const next = setMemoryControls(body.controls.filter((c) => typeof c === "string"), extra);
+        stateStore.flush();
+        return json(res, next);
       }
-      if ("project_memory_mode" in patch) next.project_memory_mode = patch.project_memory_mode;
+      const next = currentMemory();
+      if (typeof body.memory === "string") next.memory = body.memory;
+      if ("project_memory_mode" in body) next.project_memory_mode = body.project_memory_mode;
       next.updated_at = now();
-      next.controls_version = String(Date.now());
-      LOCAL_SETTINGS.memoryData = next;
+      next.controls_version ??= crypto.randomUUID();
+      LOCAL_SETTINGS.memoryData = sanitizeJsonValue(next) ?? {};
       stateStore.flush();
       return json(res, currentMemory());
     });
@@ -1625,6 +1691,7 @@ function forcedDesktopFeature(value) {
   }
   if (pluginApi(req, res, url, p)) return;
   if (connectorApi(req, res, url, p)) return;
+  if (projectApi.handle(req, res, url, p)) return;
 
   // 分页/列表类接口：客户端会 flatMap 取 .items/.data，回 {} 会出 [undefined] 元素
   // → render 时 TypeError 进 fatal boundary（0NV6PUA 崩溃页的来源）
@@ -1640,8 +1707,6 @@ function forcedDesktopFeature(value) {
     return json(res, { plugins: [], has_more: false });
   }
   if (/\/library(\/|$)/.test(p)) return json(res, pageShape);
-  if (/\/projects\/count$/.test(p)) return json(res, { count: 0 });
-  if (/\/projects(_v2)?$/.test(p)) return json(res, pageShape);
   // Code 模式 OAuth：刷新 token（被通用 /v1/ 兜底吃掉会导致 stale_relogin 常驻）
   if (p === "/v1/oauth/token" && req.method === "POST") {
     return json(res, {
@@ -1871,6 +1936,10 @@ function forcedDesktopFeature(value) {
           ? body.uuid
           : crypto.randomUUID();
         const conv = ensureConv(requestedId);
+        if (projectApi.has(body.project_uuid)) {
+          conv.project_uuid = body.project_uuid;
+          stateStore.flush();
+        }
         if (typeof body.name === "string" && body.name.trim()) {
           conv.name = body.name.trim().slice(0, 200);
           conv.updated_at = now();
@@ -1896,7 +1965,7 @@ function forcedDesktopFeature(value) {
           stateStore.flush();
         }
         json(res, { title });
-      });
+      }, convTitleMatch[1]);
     });
   }
   const convMatch = p.match(/\/chat_conversations\/([^/]+)$/);
@@ -1939,6 +2008,12 @@ function forcedDesktopFeature(value) {
       const model = gatewayModel(runtime, body.model || conv?.model || process.env.GATEWAY_MODEL);
       if (conv && conv.model !== model) {
         conv.model = model;
+        stateStore.changed();
+      }
+      // 网页版不单独建会话：第一条消息的 create_conversation_params 里带着项目。
+      const projectUuid = body.create_conversation_params?.project_uuid;
+      if (conv && !conv.project_uuid && projectApi.has(projectUuid)) {
+        conv.project_uuid = projectUuid;
         stateStore.changed();
       }
       const sendEv = (ev, obj) => {
@@ -1995,14 +2070,14 @@ function forcedDesktopFeature(value) {
         sendEv("message_stop", { type: "message_stop" });
         res.end();
       };
-      const payload = JSON.stringify({
+      const payload = JSON.stringify(withProjectContext({
         model,
         max_tokens: 4096,
         stream: true,
         messages: conv ? conv.chat_messages.map((message) => ({
           role: message.sender === "human" ? "user" : "assistant", content: message.text,
         })) : [{ role: "user", content: prompt }],
-      });
+      }, projectApi.context(conv?.project_uuid)));
       const target = gatewayTarget(runtime, "/v1/messages");
       const greq = gatewayRequest(
         target,
@@ -2018,6 +2093,7 @@ function forcedDesktopFeature(value) {
             authorization: `Bearer ${runtime.key}`,
             "anthropic-version": "2023-06-01",
             accept: "text/event-stream",
+            ...opencodeSessionHeaders(target, () => convUuid),
           },
         },
         (gres) => {
@@ -2286,6 +2362,7 @@ function forwardGateway(req, res, requestPath, raw) {
   }
   const target = gatewayTarget(runtime, requestPath);
   const headers = {
+    ...opencodeSessionHeaders(target, () => requestSessionId(req.headers, body)),
     ...req.headers, host: target.host, "content-length": body.length,
     "x-api-key": runtime.key, authorization: `Bearer ${runtime.key}`,
   };

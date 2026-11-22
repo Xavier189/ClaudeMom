@@ -156,7 +156,7 @@ export const ts = (d = new Date()) =>
 /**
  * Conversation{
  *   id=1, title=2, status=3, created_at=4, updated_at=5, model=6,
- *   current_leaf_message_id=7, status_user_message_id=23,
+ *   current_leaf_message_id=7, project_id=14, status_user_message_id=23,
  *   status_assistant_message_id=24, interrupt_allowed=52
  * }
  */
@@ -168,6 +168,7 @@ export function conversation({
   created,
   updated,
   model,
+  projectId,
   statusUserMessageId,
   statusAssistantMessageId,
   interruptAllowed,
@@ -180,6 +181,7 @@ export function conversation({
     updated ? ld(5, ts(updated)) : Buffer.alloc(0),
     model ? ld(6, ld(2, model)) : Buffer.alloc(0),
     leaf ? ld(7, leaf) : Buffer.alloc(0),
+    projectId ? ld(14, projectId) : Buffer.alloc(0),
     statusUserMessageId ? ld(23, statusUserMessageId) : Buffer.alloc(0),
     statusAssistantMessageId ? ld(24, statusAssistantMessageId) : Buffer.alloc(0),
     interruptAllowed !== undefined ? vi(52, interruptAllowed ? 1 : 0) : Buffer.alloc(0),
