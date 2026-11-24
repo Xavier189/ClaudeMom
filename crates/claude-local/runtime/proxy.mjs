@@ -33,6 +33,7 @@ import { createOfficialAssets, loadCoworkSystemPrompt } from "./official-assets.
 import { EXTENSION_PREFIX, createExtensions } from "./extensions.mjs";
 import { DIRECTORY_MARKETPLACE, installablePlugin, installedDirectoryRecord, libraryItem, pluginRecord, pluginRepository, zipSubtree } from "./plugins.mjs";
 import { createBlobStore, createProjectApi, withProjectContext, withProjectMessages } from "./projects.mjs";
+import { createMemoryApi, createMemoryStore, withMemoryContext } from "./memory.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const runtime = runtimeConfig();
@@ -571,6 +572,7 @@ const LOCAL_SETTINGS = {
   coworkSettings: {},
   userSettings: {},
   memoryData: {},
+  privacyConsents: {},
 };
 let DEVICE_ROW = null; // Code 模式注册的设备行 {id, k, ...}
 const stateStore = createStateStore(STATE_FILE, CONV_STATE, NOTIFICATION_SETTINGS, (warning) => {
@@ -589,6 +591,80 @@ const projectApi = createProjectApi({
   json,
   readBody,
   decodeJsonBody,
+});
+
+function completeWithGateway({ system, user, model, maxTokens = 2048 }) {
+  return new Promise((resolve, reject) => {
+    let target;
+    try {
+      target = gatewayTarget(runtime, "/v1/messages");
+    } catch (err) {
+      return reject(err);
+    }
+    const resolvedModel = gatewayModel(runtime, model || runtime.smallModel || runtime.model);
+    const payload = JSON.stringify({
+      model: resolvedModel,
+      max_tokens: maxTokens,
+      stream: false,
+      thinking: { type: "disabled" },
+      ...(system ? { system } : {}),
+      messages: [{ role: "user", content: user }],
+    });
+    const greq = gatewayRequest(
+      target,
+      {
+        hostname: target.hostname,
+        port: target.port || (target.protocol === "https:" ? 443 : 80),
+        path: target.pathname + target.search,
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "content-length": Buffer.byteLength(payload),
+          "x-api-key": runtime.key,
+          authorization: `Bearer ${runtime.key}`,
+          "anthropic-version": "2023-06-01",
+          ...opencodeSessionHeaders(target, () => null),
+        },
+        timeout: 25000,
+      },
+      (gres) => {
+        const chunks = [];
+        let size = 0;
+        gres.on("data", (c) => { if (size < 256 * 1024) { chunks.push(c); size += c.length; } });
+        gres.on("end", () => {
+          const buf = Buffer.concat(chunks);
+          if (gres.statusCode < 200 || gres.statusCode >= 300) {
+            return reject(new Error(gatewayHttpError(gres.statusCode, buf)));
+          }
+          try {
+            const data = JSON.parse(buf.toString("utf8"));
+            const text = Array.isArray(data?.content)
+              ? data.content.filter((b) => b?.type === "text" && typeof b.text === "string").map((b) => b.text).join("")
+              : typeof data?.completion === "string" ? data.completion : "";
+            resolve(text);
+          } catch (err) {
+            reject(err);
+          }
+        });
+        gres.on("error", reject);
+      },
+    );
+    greq.on("timeout", () => greq.destroy(new Error("Memory gateway request timed out")));
+    greq.on("error", reject);
+    greq.end(payload);
+  });
+}
+
+const memoryStore = createMemoryStore(STATE_FILE ? path.join(path.dirname(STATE_FILE), "memory") : "");
+const memoryApi = createMemoryApi({
+  store: memoryStore,
+  complete: completeWithGateway,
+  isEnabled: () => memorySettings().memory_mode !== "off",
+  isSensitiveAllowed: () => LOCAL_SETTINGS.privacyConsents?.["memory.sensitive_info"] === "CONSENT_DECISION_OPT_IN",
+  log,
+  readBody,
+  decodeJsonBody,
+  json,
 });
 
 function ensureConv(uuid) {
@@ -620,6 +696,21 @@ const conversationService = createConversationService({
   request: (target, options, callback) => gatewayRequest(target, options, callback),
   projectContext: (conv) => projectApi.context(conv.project_uuid),
   hasProject: (uuid) => projectApi.has(uuid),
+  memoryContext: (conv) => {
+    const project = conv.project_uuid ? PROJECTS.get(conv.project_uuid) : null;
+    if (project && project.memory_general_enabled === false) return "";
+    return memoryApi.promptContext();
+  },
+  onTurnComplete: ({ conv, turn }) => {
+    const project = conv.project_uuid ? PROJECTS.get(conv.project_uuid) : null;
+    if (project && project.memory_general_enabled === false) return;
+    memoryApi.scheduleAutoExtract({
+      conversationId: conv.uuid,
+      prompt: turn.prompt,
+      reply: turn.text,
+      model: turn.model,
+    });
+  },
 });
 
 function pushMessage(conv, msg) {
@@ -894,7 +985,7 @@ function localBootstrap() {
     ...modelSelectors(runtime),
     memory_mode: "melange",
     classic_mode_available: false,
-    melange_available: false,
+    melange_available: true,
     claude_ai_available_models: { models: runtime.models.map((model) => ({ model_id: model, minimum_tier: "free" })) },
     personalized_greeting: null,
     hold_notice: null,
@@ -1038,14 +1129,14 @@ function resolvedBootstrap() {
 // REST 侧的会话条目：拿录制文件里的第一条当模板，叠动态字段
 let REST_CONV_TEMPLATE = null;
 
-// 记忆（#43）：本地网关没有记忆合成，模型请求也不带记忆。这里按前端 Zod 契约读写并随 state.json 持久化，
-// 支持 memory_mode 推算与 clear_data / reset。
+// 记忆（#43 + 本地 Melange 扩展）：设置页按前端 Zod 契约读写并随 state.json 持久化；
+// Melange 记忆文件落盘在 <dataDir>/memory/，对话时自动注入并在每轮结束后后台提炼。
 function memorySettings() {
   return {
     ...readMockTemplate("memory_settings", {
-      enabled_saffron: null, enabled_saffron_search: false, enabled_melange: null,
+      enabled_saffron: null, enabled_saffron_search: false, enabled_melange: true,
       memory_mode: "melange", classic_mode_available: false,
-      melange_available: false, melange_imported_at: null,
+      melange_available: true, melange_imported_at: null,
     }),
     ...(LOCAL_SETTINGS.memorySettings || {}),
   };
@@ -1062,7 +1153,10 @@ function updateMemorySettings(body) {
     settings.memory_mode = body.enabled_saffron === true ? "classic" : "off";
   }
   LOCAL_SETTINGS.memorySettings = sanitizeJsonValue(settings) ?? {};
-  if (body?.clear_data === true) setMemoryControls(null);
+  if (body?.clear_data === true) {
+    setMemoryControls(null);
+    memoryApi.clear();
+  }
   stateStore.flush();
   return settings;
 }
@@ -1508,6 +1602,7 @@ function mockApi(req, res, url) {
       invalidateBootstrap: true,
     });
   }
+  if (memoryApi.handle(req, res, url)) return;
   if (/^\/api\/organizations\/[^/]+\/memory\/settings$/.test(p)) {
     if (method === "GET") return json(res, memorySettings());
     return readBody(req, (raw) => json(res, updateMemorySettings(sanitizeJsonValue(decodeJsonBody(req, raw)) || {})));
@@ -1517,6 +1612,7 @@ function mockApi(req, res, url) {
     if (method === "GET" || memoryMatch[1] === "synthesize") return json(res, currentMemory());
     if (method === "DELETE" || memoryMatch[1] === "reset") {
       const next = setMemoryControls(null);
+      memoryApi.clear();
       stateStore.flush();
       return json(res, next);
     }
@@ -1734,6 +1830,30 @@ function forcedDesktopFeature(value) {
     res.on("close", () => clearInterval(ka));
     return;
   }
+  // 隐私同意（非 /api 前缀，含「在记忆中包含敏感话题」开关持久化）
+  if (p === "/v1/privacy-consents/check" && method === "POST") {
+    return readBody(req, (raw) => {
+      const body = sanitizeJsonValue(decodeJsonBody(req, raw)) || {};
+      const type = typeof body.consent_type === "string" ? body.consent_type : "";
+      const decision = type ? LOCAL_SETTINGS.privacyConsents?.[type] ?? "CONSENT_DECISION_OPT_OUT" : "CONSENT_DECISION_OPT_OUT";
+      return json(res, { consent_type: type, consent_decision: decision, disabled_by_org_admin: false });
+    });
+  }
+  if (p === "/v1/privacy-consents" && (method === "PUT" || method === "POST")) {
+    return readBody(req, (raw) => {
+      const body = sanitizeJsonValue(decodeJsonBody(req, raw)) || {};
+      const type = typeof body.consent_type === "string" ? body.consent_type : "";
+      const decision = body.consent_decision === "CONSENT_DECISION_OPT_IN" ? "CONSENT_DECISION_OPT_IN" : "CONSENT_DECISION_OPT_OUT";
+      if (type) {
+        LOCAL_SETTINGS.privacyConsents = { ...(LOCAL_SETTINGS.privacyConsents || {}), [type]: decision };
+        stateStore.flush();
+      }
+      return json(res, { consent_type: type, consent_decision: decision, disabled_by_org_admin: false });
+    });
+  }
+  if (p.startsWith("/v1/privacy-consents")) {
+    return json(res, { consents: LOCAL_SETTINGS.privacyConsents || {}, data: [], prefix: "cookies." });
+  }
   // 代码会话/环境（epitaxy 路由）：(n ?? Ra).filter 要求字段为数组
   if (/^\/v1\//.test(p)) {
     return json(res, {
@@ -1837,10 +1957,6 @@ function forcedDesktopFeature(value) {
       resolved_org_uuid: ORG.uuid,
       feature_flags: BOOTSTRAP.feature_flags,
     });
-  }
-  // 隐私同意（非 /api 前缀，单独兜底）
-  if (p.startsWith("/v1/privacy-consents")) {
-    return json(res, { consents: {}, data: [], prefix: "cookies." });
   }
 
   if (p === "/api/bootstrap") {
@@ -2070,14 +2186,16 @@ function forcedDesktopFeature(value) {
         sendEv("message_stop", { type: "message_stop" });
         res.end();
       };
-      const payload = JSON.stringify(withProjectContext({
+      const convProject = conv?.project_uuid ? PROJECTS.get(conv.project_uuid) : null;
+      const allowMemory = !(convProject && convProject.memory_general_enabled === false);
+      const payload = JSON.stringify(withMemoryContext(withProjectContext({
         model,
         max_tokens: 4096,
         stream: true,
         messages: conv ? conv.chat_messages.map((message) => ({
           role: message.sender === "human" ? "user" : "assistant", content: message.text,
         })) : [{ role: "user", content: prompt }],
-      }, projectApi.context(conv?.project_uuid)));
+      }, projectApi.context(conv?.project_uuid)), allowMemory ? memoryApi.promptContext() : ""));
       const target = gatewayTarget(runtime, "/v1/messages");
       const greq = gatewayRequest(
         target,
@@ -2135,6 +2253,9 @@ function forcedDesktopFeature(value) {
               if (conv && !conv.chat_messages.some((m) => m.uuid === asst)) {
                 pushMessage(conv, { uuid: asst, sender: "assistant", parent: human, text: acc, stop_reason: "end_turn" });
                 stateStore.flush();
+              }
+              if (allowMemory) {
+                memoryApi.scheduleAutoExtract({ conversationId: convUuid, prompt, reply: acc, model });
               }
               closeBlock();
               sendEv("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn" } });
@@ -3469,7 +3590,7 @@ function handle(req, res, hostHeader) {
     return;
   }
 
-  const isApi = url.pathname.startsWith("/api/");
+  const isApi = url.pathname.startsWith("/api/") || url.pathname.startsWith("/v1/privacy-consents");
   if (isApi) {
     if (MODE === "demo" || MODE === "mock") return mockApi(req, res, url);
   }

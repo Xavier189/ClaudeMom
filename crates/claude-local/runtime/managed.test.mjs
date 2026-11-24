@@ -203,7 +203,7 @@ before(async () => {
     "audio/tone.mp3": Buffer.from([0x49, 0x44, 0x33]),
   });
   fs.mkdirSync(path.join(root, "runtime", "scripts"), { recursive: true });
-  for (const file of ["proxy.mjs", "conversation-service.mjs", "rpc.mjs", "runtime.mjs", "official-assets.mjs", "extensions.mjs", "plugins.mjs", "connectors.mjs", "projects.mjs", "scripts/patch-dictation-start.mjs"]) {
+  for (const file of ["proxy.mjs", "conversation-service.mjs", "rpc.mjs", "runtime.mjs", "official-assets.mjs", "extensions.mjs", "plugins.mjs", "connectors.mjs", "projects.mjs", "memory.mjs", "scripts/patch-dictation-start.mjs"]) {
     fs.copyFileSync(path.join(here, file), path.join(root, "runtime", file));
   }
   fs.copyFileSync(
@@ -2598,4 +2598,167 @@ test("cowork_sysprompt_map, Desktop CORS preflight, and combined plugins+localSe
   });
   assert.equal(ccMarketplaces.status, 200);
   assert.equal(ccMarketplaces.json.marketplaces[0].name, "anthropic-plugin-directory");
+});
+
+test("local Melange memory edits, persists across restart, injects into chats, and auto-extracts", async () => {
+  const isoDir = path.join(root, "melange-memory-iso");
+  fs.mkdirSync(isoDir, { recursive: true });
+  const stateFile = path.join(isoDir, "conversations.json");
+  const seenChatPayloads = [];
+  const mockGateway = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    if (body.stream === false) {
+      const prompt = String(body.messages?.[0]?.content || "");
+      let jsonReply = { actions: [], reply: "无需更新", rejected: null };
+      if (prompt.includes("极简风格")) {
+        jsonReply = {
+          actions: [{
+            op: "write",
+            path: "preferences/style.md",
+            name: "回答风格",
+            description: "偏好极简风格",
+            body: "- 回答保持极简风格",
+          }],
+        };
+      } else if (prompt.includes("星主")) {
+        jsonReply = {
+          actions: [{
+            op: "write",
+            path: "preferences/addressing.md",
+            name: "称呼偏好",
+            description: "称呼用户为星主✨",
+            body: "- 称呼用户为「星主✨」",
+          }],
+          reply: "已记住称呼你为星主✨。",
+          rejected: null,
+        };
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      return res.end(JSON.stringify({
+        id: "msg_mem",
+        type: "message",
+        role: "assistant",
+        content: [{ type: "text", text: JSON.stringify(jsonReply) }],
+      }));
+    }
+    seenChatPayloads.push(body);
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write('event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"好的，星主✨"}}\n\n');
+    res.write('event: message_stop\ndata: {"type":"message_stop"}\n\n');
+    res.end();
+  });
+  await new Promise((resolve) => mockGateway.listen(0, "127.0.0.1", resolve));
+  const gwUrl = `http://127.0.0.1:${mockGateway.address().port}`;
+
+  let instance = await start({ CLAUDE_LOCAL_STATE_FILE: stateFile, CLAUDE_LOCAL_GATEWAY_URL: gwUrl });
+  try {
+    // 1. 设置页手动提交记忆（SSE）
+    const editRes = await request(instance, "/api/organizations/local/melange/edit", {
+      host: "claude.ai",
+      method: "POST",
+      body: { instruction: "我喜欢你称呼我为 星主✨" },
+    });
+    assert.equal(editRes.status, 200);
+    assert.match(editRes.headers["content-type"], /text\/event-stream/);
+    const sseText = editRes.bytes.toString("utf8");
+    assert.match(sseText, /event: melange_edit_result/);
+    assert.match(sseText, /preferences\/addressing\.md/);
+
+    // 2. list / read 校验前端所需字段
+    const listed = await request(instance, "/api/organizations/local/melange/list", {
+      host: "claude.ai",
+      method: "POST",
+      body: {},
+    });
+    assert.equal(listed.status, 200);
+    assert.equal(listed.json.data.length, 1);
+    assert.equal(listed.json.data[0].path, "preferences/addressing.md");
+    assert.ok(listed.json.data[0].memory_id);
+    assert.ok(listed.json.data[0].version);
+
+    const readDoc = await request(instance, "/api/organizations/local/melange/read", {
+      host: "claude.ai",
+      method: "POST",
+      body: { path: "preferences/addressing.md" },
+    });
+    assert.equal(readDoc.status, 200);
+    assert.equal(readDoc.json.parsed.name, "称呼偏好");
+    assert.match(readDoc.json.parsed.body, /星主✨/);
+    assert.equal(typeof readDoc.json.stored, "string");
+
+    // 3. 敏感话题开关持久化
+    const putConsent = await request(instance, "/v1/privacy-consents", {
+      host: "claude.ai",
+      method: "PUT",
+      body: { consent_type: "memory.sensitive_info", consent_decision: "CONSENT_DECISION_OPT_IN" },
+    });
+    assert.equal(putConsent.status, 200);
+    assert.equal(putConsent.json.consent_decision, "CONSENT_DECISION_OPT_IN");
+
+    // 4. 普通对话自动注入 <user_memory>，并在对话结束后自动提炼新记忆
+    const convUuid = crypto.randomUUID();
+    const chatRes = await request(instance, `/api/organizations/local/chat_conversations/${convUuid}/completion`, {
+      host: "claude.ai",
+      method: "POST",
+      body: { prompt: "以后回答请保持极简风格" },
+    });
+    assert.equal(chatRes.status, 200);
+    assert.equal(seenChatPayloads.length, 1);
+    assert.match(seenChatPayloads[0].system[0].text, /<user_memory>/);
+    assert.match(seenChatPayloads[0].system[0].text, /星主✨/);
+
+    // 等待后台自动记忆提炼完成
+    for (let i = 0; i < 30; i++) {
+      const check = await request(instance, "/api/organizations/local/melange/list", {
+        host: "claude.ai",
+        method: "POST",
+        body: {},
+      });
+      if (check.json.data.some((item) => item.path === "preferences/style.md")) break;
+      await delay(50);
+    }
+    const writeStatus = await request(instance, `/api/organizations/local/melange/write_status/${convUuid}`, {
+      host: "claude.ai",
+    });
+    assert.equal(writeStatus.status, 200);
+    assert.ok(writeStatus.json.entries.some((e) => e.path === "preferences/style.md"));
+
+    // 5. 重启代理后，Markdown 记忆与敏感话题开关均完整保留
+    await stop(instance);
+    instance = await start({ CLAUDE_LOCAL_STATE_FILE: stateFile, CLAUDE_LOCAL_GATEWAY_URL: gwUrl });
+
+    const listedAfter = await request(instance, "/api/organizations/local/melange/list", {
+      host: "claude.ai",
+      method: "POST",
+      body: {},
+    });
+    assert.deepEqual(
+      listedAfter.json.data.map((i) => i.path).sort(),
+      ["preferences/addressing.md", "preferences/style.md"],
+    );
+    const consentAfter = await request(instance, "/v1/privacy-consents/check", {
+      host: "claude.ai",
+      method: "POST",
+      body: { consent_type: "memory.sensitive_info" },
+    });
+    assert.equal(consentAfter.status, 200);
+    assert.equal(consentAfter.json.consent_decision, "CONSENT_DECISION_OPT_IN");
+
+    // 6. 删除记忆文件
+    const delRes = await request(instance, "/api/organizations/local/melange/delete", {
+      host: "claude.ai",
+      method: "POST",
+      body: { path: "preferences/style.md" },
+    });
+    assert.equal(delRes.status, 200);
+    assert.equal(delRes.json.deleted, true);
+  } catch (err) {
+    console.error("MELANGE TEST PROXY OUTPUT:", instance?.output?.());
+    throw err;
+  } finally {
+    await closeServer(mockGateway);
+    await stop(instance).catch(() => {});
+  }
 });

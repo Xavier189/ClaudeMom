@@ -12,6 +12,7 @@ import http from "node:http";
 import https from "node:https";
 import { createGatewayStreamParser, gatewayHttpError, gatewayModel, gatewayTarget, opencodeSessionHeaders, runtimeConfig } from "./runtime.mjs";
 import { withProjectContext } from "./projects.mjs";
+import { withMemoryContext } from "./memory.mjs";
 import {
   decode, get, asStr, asMsg, asInt, ld, vi,
   requestMessages, frame, endFrame,
@@ -33,15 +34,15 @@ function defaultGatewayRequest(target, options, callback) {
  * 调网关拿一轮回复的增量事件（thinking / thinkingStop / text）。
  * 返回 {next} 迭代器：{done:false,value:{type,value?}} / {done:true}，出错 throw。
  */
-function anthropicStream(messages, model, signal, request = defaultGatewayRequest, sessionId, context = null) {
+function anthropicStream(messages, model, signal, request = defaultGatewayRequest, sessionId, context = null, memoryText = "") {
   const queue = [];
   let notify = null;
   let done = false, failed = null;
   const push = (v) => { queue.push(v); const n = notify; notify = null; n?.(); };
   const fail = (e) => { failed ??= e; done = true; const n = notify; notify = null; n?.(); };
-  const payload = JSON.stringify(withProjectContext({
+  const payload = JSON.stringify(withMemoryContext(withProjectContext({
     model: gatewayModel(runtime, model), max_tokens: 4096, stream: true, messages,
-  }, context));
+  }, context), memoryText));
   const u = gatewayTarget(runtime, "/v1/messages");
   const req = request(
     u,
@@ -101,8 +102,8 @@ function anthropicStream(messages, model, signal, request = defaultGatewayReques
   };
 }
 
-async function* gatewayDeltas(messages, model, signal, request = defaultGatewayRequest, sessionId, context = null) {
-  const it = anthropicStream(messages, model, signal, request, sessionId, context);
+async function* gatewayDeltas(messages, model, signal, request = defaultGatewayRequest, sessionId, context = null, memoryText = "") {
+  const it = anthropicStream(messages, model, signal, request, sessionId, context, memoryText);
   for (;;) {
     const r = await it.next();
     if (r.done) return;
@@ -117,6 +118,7 @@ async function* gatewayDeltas(messages, model, signal, request = defaultGatewayR
 export function createConversationService({
   ensureConv, listConvs, log, onChange = () => {}, request = defaultGatewayRequest,
   projectContext = () => null, hasProject = () => false,
+  memoryContext = () => "", onTurnComplete = () => {},
 }) {
   /** convId -> {res, convId, frames, closed, hb} */
   const streams = new Map();
@@ -282,7 +284,7 @@ export function createConversationService({
           if (previous === turn) break;
           if (previous.text) messages.push({ role: "assistant", content: previous.text });
         }
-        for await (const delta of gatewayDeltas(messages, turn.model, controller.signal, request, conv.uuid, projectContext(conv))) {
+        for await (const delta of gatewayDeltas(messages, turn.model, controller.signal, request, conv.uuid, projectContext(conv), memoryContext(conv))) {
           if (turn.complete) break;
           if (delta.type === "thinking") {
             if (!turn.thinkingBlockId) {
@@ -348,6 +350,9 @@ export function createConversationService({
       });
       const s1 = stream();
       if (s1) writeEvent(s1, streamEvent({ update: upd }));
+      if (!failed && turn.stopReason === "endTurn") {
+        onTurnComplete({ conv, turn });
+      }
       if (failed) {
         const s2 = stream();
         if (s2) writeEvent(s2, streamEvent({ error: streamError("api_error", failed.message, true) }));

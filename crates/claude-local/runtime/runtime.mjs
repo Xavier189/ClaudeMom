@@ -657,6 +657,7 @@ export const LOCAL_SETTINGS_KEYS = [
   "coworkSettings",
   "userSettings",
   "memoryData",
+  "privacyConsents",
 ];
 
 const UNSAFE_JSON_KEYS = new Set(["__proto__", "constructor", "prototype"]);
