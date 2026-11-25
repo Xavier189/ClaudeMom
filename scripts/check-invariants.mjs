@@ -123,10 +123,10 @@ export const PERSONAL_INVARIANTS = [
   },
   {
     id: "INV-CUSTOM-07",
-    title: "1P 模板本地能力权限解锁与 v6 桌面浏览器/CU 门控",
+    title: "1P 模板本地能力权限解锁与 v6 桌面/Web 门控（浏览器地址栏、原地热回退、性能优化等）",
     file: "crates/claude-local/runtime/proxy.mjs",
-    mustContain: ["normalizeCurrentUserAccess(", '"17519066"', '"4293378213"'],
-    fix: "检查 crates/claude-local/runtime/proxy.mjs 与 runtime.mjs 的 normalizeCurrentUserAccess 及 /api/desktop/features。",
+    mustContain: ["normalizeCurrentUserAccess(", "enableLocalWebFeatures(result, template)", '"4112513247"', '"17519066"', '"4293378213"', '"4219913589"', '"2812812313"'],
+    fix: "检查 crates/claude-local/runtime/proxy.mjs 与 runtime.mjs 的 normalizeCurrentUserAccess、enableLocalWebFeatures 及 /api/desktop/features。",
   },
   {
     id: "INV-CUSTOM-07B",

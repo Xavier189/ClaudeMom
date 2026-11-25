@@ -1073,6 +1073,25 @@ function allowProjectImages(result, template) {
   };
 }
 
+// 托管模式下补全录制模板（免费账号 a4ced7f85b）中锁死为 false 的纯本地 Web GrowthBook 门控：
+// - 520984675 (chilling_sloth_multi)：Code 多会话/多栏桌面体验
+// - 1709592054 (autoModeCode)：Code 自动模式门控
+// - 4112513247 (frontend_preview_external_domains)：内置浏览器外站浏览与 URL 地址栏（缺失会降级为 legacyPreview、无地址栏）
+// - 1658632017 / 1868684740 / 3625719812 (yukon_silver_thinking / settings / folders)：Cowork 思考模式、设置页与多目录选择
+const LOCAL_WEB_CODE_FEATURE_IDS = ["520984675", "1709592054"];
+const LOCAL_WEB_COWORK_FEATURE_IDS = ["4112513247", "1658632017", "1868684740", "3625719812"];
+function enableLocalWebFeatures(result, template) {
+  if (!runtime.managed || !template?.org_growthbook?.features || !result.org_growthbook?.features) return;
+  const overrides = Object.fromEntries([
+    ...LOCAL_WEB_CODE_FEATURE_IDS.map((id) => [id, { defaultValue: true }]),
+    ...LOCAL_WEB_COWORK_FEATURE_IDS.map((id) => [id, { defaultValue: runtime.cowork }]),
+  ]);
+  result.org_growthbook = {
+    ...result.org_growthbook,
+    features: { ...result.org_growthbook.features, ...overrides },
+  };
+}
+
 let resolvedBootstrapCache;
 // 主页问候语里带着称呼：模板里是「Local User」（脱敏时换的），按设置或个人资料里的称呼换掉。
 const TEMPLATE_DISPLAY_NAME = "Local User";
@@ -1115,6 +1134,7 @@ function resolvedBootstrap() {
   if (!runtime.hubHome) useClassicHome(result, template);
   allowConnectorSignIn(result, template);
   allowProjectImages(result, template);
+  enableLocalWebFeatures(result, template);
   result.gated_messages = withProjectMessages(result.gated_messages);
   if (useOfficialShell) {
     // 模板里的 gated_imports 是录制时线上版本的分块清单，与本机外壳对不上：换成本机版本。
@@ -1694,12 +1714,26 @@ function forcedDesktopFeature(value) {
     features["1291166712"].on = runtime.computerUse;
     features["1291166712"].off = !runtime.computerUse;
     if (runtime.managed) {
-      // Claude Desktop v6.6395.0 内置浏览器 / Cowork 浏览器面板与 Bridge Computer Use 桌面门控。
-      for (const id of ["17519066", "3990395613", "2464731750"]) {
+      // Claude Desktop v6 内置浏览器 / Cowork 浏览器面板与 Bridge Computer Use 桌面门控。
+      // 1310399734 / 1856403889 为内置浏览器策略与敏感字段保护；3868149774 / 4137635339 为站点 UA 兼容与标签页聚焦。
+      for (const id of ["17519066", "3990395613", "2464731750", "1310399734", "1856403889", "3868149774", "4137635339"]) {
         features[id] = forcedDesktopFeature(runtime.cowork);
       }
       for (const id of ["4293378213", "2486083521", "36693946"]) {
         features[id] = forcedDesktopFeature(runtime.computerUse);
+      }
+      // 托管模式本地交互与性能桌面门控：
+      // - 4219913589 / 2812812313 / 1463346175：原地热回退（rewind_conversation）与未完成轮次原地撤回，避免杀 CLI 进程导致卡顿与主题/插件失效
+      // - 3035426859 / 3596818853：大 transcript 分片读取与子代理记录并发读取，减轻切会话主线程阻塞
+      // - 34744562：关闭主进程 stallWatchBeat 采样开销（官方 3P 强制开启）
+      // - 2115990222 / 2371478310 / 162211072 / 2120747855 / 3531779070：Artifacts 面板、Side Sessions、提示词建议与思考摘要
+      for (const id of [
+        "4219913589", "2812812313", "1463346175",
+        "3035426859", "3596818853", "34744562",
+        "2115990222", "2371478310",
+        "162211072", "2120747855", "3531779070",
+      ]) {
+        features[id] = forcedDesktopFeature(true);
       }
     }
     // 后台模式的 macOS 版本上限（Claude 内置默认 26.x，系统更新就提示「暂不支持」）。

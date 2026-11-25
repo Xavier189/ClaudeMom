@@ -2078,8 +2078,18 @@ test("free-tier recorded templates unlock local user access features and v6 desk
         assert.equal(statusOf(features, cloudOnly), "blocked_by_org_tier", cloudOnly);
       }
     }
+    for (const id of ["520984675", "1709592054", "4112513247", "1658632017", "1868684740", "3625719812"]) {
+      assert.deepEqual(bootstrap.org_growthbook.features[id], { defaultValue: true }, `web growthbook ${id}`);
+    }
     const desktop = (await request(defaultInstance, "/api/desktop/features", { host: "claude.ai" })).json.features;
-    for (const id of ["17519066", "3990395613", "2464731750", "4293378213", "2486083521", "36693946"]) {
+    for (const id of [
+      "17519066", "3990395613", "2464731750", "1310399734", "1856403889", "3868149774", "4137635339",
+      "4293378213", "2486083521", "36693946",
+      "4219913589", "2812812313", "1463346175",
+      "3035426859", "3596818853", "34744562",
+      "2115990222", "2371478310",
+      "162211072", "2120747855", "3531779070",
+    ]) {
       assert.equal(desktop[id].on, true, id);
       assert.equal(desktop[id].value, true, id);
     }
@@ -2100,10 +2110,23 @@ test("free-tier recorded templates unlock local user access features and v6 desk
     assert.equal(statusOf(features, "computer_use"), "blocked_by_org_tier");
     assert.equal(statusOf(features, "work_across_apps"), "available");
     assert.equal(bootstrap.account.capabilities.includes("cowork"), false);
+    for (const id of ["520984675", "1709592054"]) {
+      assert.deepEqual(bootstrap.org_growthbook.features[id], { defaultValue: true }, `web code ${id} stays on`);
+    }
+    for (const id of ["4112513247", "1658632017", "1868684740", "3625719812"]) {
+      assert.deepEqual(bootstrap.org_growthbook.features[id], { defaultValue: false }, `web cowork ${id} follows cowork=0`);
+    }
     const desktop = (await request(disabledInstance, "/api/desktop/features", { host: "claude.ai" })).json.features;
-    for (const id of ["17519066", "3990395613", "2464731750", "4293378213", "2486083521", "36693946"]) {
+    for (const id of [
+      "17519066", "3990395613", "2464731750", "1310399734", "1856403889", "3868149774", "4137635339",
+      "4293378213", "2486083521", "36693946",
+    ]) {
       assert.equal(desktop[id].on, false, id);
       assert.equal(desktop[id].value, false, id);
+    }
+    for (const id of ["4219913589", "2812812313", "1463346175", "3035426859", "3596818853", "34744562", "2115990222", "2371478310"]) {
+      assert.equal(desktop[id].on, true, `${id} stays on when cowork/computerUse=0`);
+      assert.equal(desktop[id].value, true, `${id} stays true when cowork/computerUse=0`);
     }
   } finally {
     await stop(disabledInstance);
