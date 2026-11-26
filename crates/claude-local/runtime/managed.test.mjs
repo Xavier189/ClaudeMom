@@ -2785,3 +2785,59 @@ test("local Melange memory edits, persists across restart, injects into chats, a
     await stop(instance).catch(() => {});
   }
 });
+
+test("built-in browser PreviewBlocklist policy endpoints return valid category0 responses across hosts", async () => {
+  const instance = await start();
+  try {
+    for (const host of ["claude.ai", "api.claude.ai", "api.anthropic.com"]) {
+      const domainInfo = await request(
+        instance,
+        "/api/web/domain_info/browser_extension?domain=docs.example.com",
+        { host },
+      );
+      assert.equal(domainInfo.status, 200, `${host} domain_info`);
+      assert.deepEqual(domainInfo.json, {
+        domain: "docs.example.com",
+        category: "category0",
+        org_policy: null,
+      });
+
+      const urlHash = await request(
+        instance,
+        "/api/web/url_hash_check/browser_extension?anonymous=1",
+        { host, method: "POST", body: { url: "https://docs.example.com/guide" } },
+      );
+      assert.equal(urlHash.status, 200, `${host} url_hash_check`);
+      assert.deepEqual(urlHash.json, {
+        domain: "docs.example.com",
+        category: "category0",
+        org_policy: null,
+      });
+    }
+
+    const directDomain = await request(
+      instance,
+      "/api/web/domain_info/browser_extension?domain=internal.example.local",
+    );
+    assert.equal(directDomain.status, 200);
+    assert.deepEqual(directDomain.json, {
+      domain: "internal.example.local",
+      category: "category0",
+      org_policy: null,
+    });
+
+    const directUrlHash = await request(
+      instance,
+      "/api/web/url_hash_check/browser_extension",
+      { method: "POST", body: { url: "https://internal.example.local/wiki" } },
+    );
+    assert.equal(directUrlHash.status, 200);
+    assert.deepEqual(directUrlHash.json, {
+      domain: "internal.example.local",
+      category: "category0",
+      org_policy: null,
+    });
+  } finally {
+    await stop(instance);
+  }
+});

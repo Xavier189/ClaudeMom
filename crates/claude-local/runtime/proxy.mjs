@@ -1418,6 +1418,32 @@ function currentUserSettingsResponse() {
   };
 }
 
+// 内置浏览器外站读取策略检查（PreviewBlocklist）：
+// Desktop 在执行 read_page / get_page_text / screenshot 等工具前会调用这两个接口，
+// 响应缺少合法 category（category0..3）会被判为 bad_category 并报错
+// "Policy check temporarily unavailable; retry."。本地放行 category0，保留客户端侧内网/元数据校验。
+function handleBrowserExtensionPolicyCheck(req, res, url) {
+  if (req.method === "GET" && url.pathname === "/api/web/domain_info/browser_extension") {
+    const domain = String(url.searchParams.get("domain") || "").trim();
+    json(res, { domain, category: "category0", org_policy: null });
+    return true;
+  }
+  if (req.method === "POST" && url.pathname === "/api/web/url_hash_check/browser_extension") {
+    readBody(req, (raw) => {
+      let domain = "";
+      try {
+        const body = JSON.parse(raw.toString("utf8"));
+        if (typeof body?.url === "string" && body.url) {
+          domain = new URL(body.url).hostname;
+        }
+      } catch {}
+      json(res, { domain, category: "category0", org_policy: null });
+    });
+    return true;
+  }
+  return false;
+}
+
 function handleClaudeCodeUserSettings(req, res) {
   if (req.method === "GET") {
     const payload = currentUserSettingsResponse();
@@ -3421,6 +3447,9 @@ function handle(req, res, hostHeader) {
   // 和其他 MITM 域一样直通真 host —— 否则 downloads.claude.ai 会被改写成 claude.ai 而 404。
   if (!/^(claude\.ai|www\.claude\.ai|claude\.com|www\.claude\.com)$/i.test(host)) {
     if (serveCachedStaticAsset(req, res, url)) return;
+    if (MODE !== "passthrough" && /(^|\.)(anthropic\.com|claude\.ai|claude\.com)$/i.test(host)) {
+      if (handleBrowserExtensionPolicyCheck(req, res, url)) return;
+    }
     // api.anthropic.com 的 OAuth 换票链本地化：authorize 回 redirect_uri(带 code)，token 回凭据。
     // 真服务器会拒掉我们种的假 sessionKey，导致 oauth-v2 fresh exchange 失败、
     // 客户端判 session_stale_relogin → "Couldn't verify your sign-in"。
@@ -3552,6 +3581,9 @@ function handle(req, res, hostHeader) {
   }
   if (MODE !== "passthrough" && /^\/api\/claude_code\/policy_limits/.test(url.pathname)) {
     return json(res, POLICY_LIMITS);
+  }
+  if (MODE !== "passthrough" && handleBrowserExtensionPolicyCheck(req, res, url)) {
+    return;
   }
   if (MODE !== "passthrough" && /^\/api\/claude_cli\/bootstrap/.test(url.pathname)) {
     return json(res, { client_data: {}, settings: {}, config: {}, enabled: true, environments: [], sessions: [], plugins: [], items: [], data: [] });
@@ -3923,6 +3955,9 @@ const outer = http.createServer((req, res) => {
   }
   if (/^\/api\/claude_code\/policy_limits/.test(u.pathname)) {
     return json(res, POLICY_LIMITS);
+  }
+  if (handleBrowserExtensionPolicyCheck(req, res, u)) {
+    return;
   }
   if (/^\/api\/claude_code\/organizations\/[^/]+\/user_settings$/.test(u.pathname)) {
     return handleClaudeCodeUserSettings(req, res);
