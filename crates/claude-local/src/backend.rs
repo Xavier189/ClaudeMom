@@ -1,7 +1,7 @@
 //! 原版 Claude Desktop 的本地兼容服务（完整功能模式）：资源与证书、代理进程、真实 profile 切换、启动 / 停止。
 //! 上游、设置、听写服务由宿主提供（见 [`crate::host::Host`]）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::host::{Upstream, host};
@@ -1751,6 +1751,12 @@ pub fn resume_attached_proxy() -> Result<Option<u16>> {
     // 程序升级后恢复的代理也要用新版脚本，不能沿用状态目录里的旧副本。
     install_assets(&root)?;
     let upstream = host().prepare_upstream(&config)?;
+    if let Err(error) = sync_host_code_settings(&root, &config) {
+        crate::host::diagnostic(
+            "claude_local.sync_host_code_settings_failed",
+            json!({ "message": format!("{error:#}") }),
+        );
+    }
     sync_model_compact_windows(&root, &config, &upstream);
     start_backend(&root, &node, &config, &upstream, Some(port)).map(Some)
 }
@@ -2199,6 +2205,486 @@ fn local_launch_args(_root: &Path, port: u16, localization: bool) -> Vec<String>
     args
 }
 
+
+/// 宿主 `settings.json`（如 Magpie 写入的 `~/.claude-mom/settings.json`）里由 ClaudeMom / 上游模型池
+/// 独占、绝不合并进内置 Claude Code `settings.json` 的顶层字段。
+const HOST_CODE_SETTINGS_EXCLUDED_TOP_KEYS: &[&str] = &[
+    "claudeDesktopLocal",
+    "model",
+    "modelPicker",
+];
+
+/// 宿主 `settings.json` 的 `env` 中属于代理路由 / 鉴权 / 默认模型映射的键：
+/// 这些由 ClaudeMom 在启动时按当前上游和本地代理端口控制，不能透传到内置 Claude Code 的 `settings.json`。
+const HOST_CODE_SETTINGS_EXCLUDED_ENV_KEYS: &[&str] = &[
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    "ANTHROPIC_DEFAULT_FABLE_MODEL",
+    "ANTHROPIC_SMALL_FAST_MODEL",
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+];
+
+/// 目标 `code_dir/settings.json` 的 `env` 中严禁出现的路由覆盖键：
+/// Claude Code 读取 `settings.json` 的 `env` 优先级高于进程环境变量，存在这些键会绕过 ClaudeMom 本地代理。
+const TARGET_CODE_SETTINGS_FORBIDDEN_ENV_KEYS: &[&str] = &[
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+];
+
+const SYNCED_CODE_SETTINGS_FILE: &str = "synced-code-settings.json";
+
+fn is_secret_like_key(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    ["TOKEN", "KEY", "SECRET", "PASSWORD", "AUTH"]
+        .iter()
+        .any(|needle| upper.contains(needle))
+}
+
+fn format_conflict_value(key: &str, value: &Value) -> String {
+    if is_secret_like_key(key) {
+        return "<已隐藏>".to_string();
+    }
+    let raw = match value {
+        Value::String(text) => format!("{text:?}"),
+        other => other.to_string(),
+    };
+    const LIMIT: usize = 72;
+    let mut chars = raw.chars();
+    let head: String = chars.by_ref().take(LIMIT).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
+    }
+}
+
+fn read_json_object_or_empty(path: &Path, label: &str) -> Result<Map<String, Value>> {
+    match fs::read(path) {
+        Ok(bytes) => {
+            if bytes.iter().all(|byte| byte.is_ascii_whitespace()) {
+                return Ok(Map::new());
+            }
+            match serde_json::from_slice::<Value>(&bytes)
+                .with_context(|| format!("{label} JSON 解析失败：{}", path.display()))?
+            {
+                Value::Object(map) => Ok(map),
+                _ => bail!("{label} 根节点不是 JSON 对象：{}", path.display()),
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Map::new()),
+        Err(error) => Err(error).with_context(|| format!("读取{label}失败：{}", path.display())),
+    }
+}
+
+fn read_sync_baseline(path: &Path) -> Map<String, Value> {
+    fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|value| match value {
+            Value::Object(map) => Some(map),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+fn extract_host_code_overlay(host_map: &Map<String, Value>, conflicts: &mut Vec<String>) -> Map<String, Value> {
+    let mut overlay = Map::new();
+    for (key, value) in host_map {
+        if HOST_CODE_SETTINGS_EXCLUDED_TOP_KEYS.contains(&key.as_str()) {
+            continue;
+        }
+        match key.as_str() {
+            "env" => {
+                let Some(env_map) = value.as_object() else {
+                    conflicts.push("env：宿主 settings.json 中的 env 不是对象".to_string());
+                    continue;
+                };
+                let mut filtered = Map::new();
+                for (env_key, env_value) in env_map {
+                    if !HOST_CODE_SETTINGS_EXCLUDED_ENV_KEYS.contains(&env_key.as_str()) {
+                        filtered.insert(env_key.clone(), env_value.clone());
+                    }
+                }
+                if !filtered.is_empty() {
+                    overlay.insert("env".into(), Value::Object(filtered));
+                }
+            }
+            "permissions" => {
+                let Some(perm_map) = value.as_object() else {
+                    conflicts.push("permissions：宿主 settings.json 中的 permissions 不是对象".to_string());
+                    continue;
+                };
+                if !perm_map.is_empty() {
+                    overlay.insert("permissions".into(), Value::Object(perm_map.clone()));
+                }
+            }
+            "modelSettings" => {
+                let Some(models_map) = value.as_object() else {
+                    conflicts.push("modelSettings：宿主 settings.json 中的 modelSettings 不是对象".to_string());
+                    continue;
+                };
+                let mut filtered_models = Map::new();
+                for (model_id, slot_val) in models_map {
+                    let Some(slot_map) = slot_val.as_object() else {
+                        conflicts.push(format!("modelSettings.{model_id}：宿主 settings.json 中的模型项不是对象"));
+                        continue;
+                    };
+                    let mut filtered_slot = Map::new();
+                    for (prop, prop_val) in slot_map {
+                        // autoCompactWindow 由 ClaudeMom 的 write_model_compact_windows 独占维护。
+                        if prop != "autoCompactWindow" {
+                            filtered_slot.insert(prop.clone(), prop_val.clone());
+                        }
+                    }
+                    if !filtered_slot.is_empty() {
+                        filtered_models.insert(model_id.clone(), Value::Object(filtered_slot));
+                    }
+                }
+                if !filtered_models.is_empty() {
+                    overlay.insert("modelSettings".into(), Value::Object(filtered_models));
+                }
+            }
+            _ => {
+                overlay.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    overlay
+}
+
+fn merge_leaf_entry(
+    label: &str,
+    key: &str,
+    target: &mut Map<String, Value>,
+    incoming: Option<&Value>,
+    base: Option<&Value>,
+    next_base: &mut Map<String, Value>,
+    conflicts: &mut Vec<String>,
+) {
+    match incoming {
+        Some(inc) => match target.get(key) {
+            None => {
+                target.insert(key.to_string(), inc.clone());
+                next_base.insert(key.to_string(), inc.clone());
+            }
+            Some(cur) if cur == inc => {
+                next_base.insert(key.to_string(), inc.clone());
+            }
+            Some(cur) if base == Some(cur) => {
+                // 目标值仍是上次同步写入的值，说明未被手动修改，直接跟随宿主更新。
+                target.insert(key.to_string(), inc.clone());
+                next_base.insert(key.to_string(), inc.clone());
+            }
+            Some(cur) => {
+                conflicts.push(format!(
+                    "{label}：宿主配置为 {}，本地配置为 {}",
+                    format_conflict_value(key, inc),
+                    format_conflict_value(key, cur),
+                ));
+            }
+        },
+        None => {
+            if let Some(prev) = base
+                && target.get(key) == Some(prev)
+            {
+                // 宿主侧已移除该项且本地未手改过，同步清理。
+                target.remove(key);
+            }
+        }
+    }
+}
+
+fn merge_object_section(
+    section: &str,
+    target_root: &mut Map<String, Value>,
+    incoming_map: Option<&Map<String, Value>>,
+    base_map: Option<&Map<String, Value>>,
+    next_base_root: &mut Map<String, Value>,
+    conflicts: &mut Vec<String>,
+) {
+    let mut keys = BTreeSet::new();
+    if let Some(map) = incoming_map {
+        keys.extend(map.keys().cloned());
+    }
+    if let Some(map) = base_map {
+        keys.extend(map.keys().cloned());
+    }
+    if keys.is_empty() {
+        return;
+    }
+
+    let existed = target_root.contains_key(section);
+    let mut target_section = match target_root.get(section) {
+        Some(Value::Object(map)) => map.clone(),
+        Some(_) => {
+            conflicts.push(format!("{section}：本地 settings.json 中的 {section} 不是对象"));
+            return;
+        }
+        None => Map::new(),
+    };
+    let mut next_base_section = Map::new();
+
+    for key in keys {
+        let label = format!("{section}.{key}");
+        merge_leaf_entry(
+            &label,
+            &key,
+            &mut target_section,
+            incoming_map.and_then(|map| map.get(&key)),
+            base_map.and_then(|map| map.get(&key)),
+            &mut next_base_section,
+            conflicts,
+        );
+    }
+
+    if !target_section.is_empty() {
+        target_root.insert(section.to_string(), Value::Object(target_section));
+    } else if existed {
+        target_root.remove(section);
+    }
+    if !next_base_section.is_empty() {
+        next_base_root.insert(section.to_string(), Value::Object(next_base_section));
+    }
+}
+
+fn merge_model_settings_section(
+    target_root: &mut Map<String, Value>,
+    incoming_models: Option<&Map<String, Value>>,
+    base_models: Option<&Map<String, Value>>,
+    next_base_root: &mut Map<String, Value>,
+    conflicts: &mut Vec<String>,
+) {
+    let mut model_ids = BTreeSet::new();
+    if let Some(map) = incoming_models {
+        model_ids.extend(map.keys().cloned());
+    }
+    if let Some(map) = base_models {
+        model_ids.extend(map.keys().cloned());
+    }
+    if model_ids.is_empty() {
+        return;
+    }
+
+    let existed = target_root.contains_key("modelSettings");
+    let mut target_models = match target_root.get("modelSettings") {
+        Some(Value::Object(map)) => map.clone(),
+        Some(_) => {
+            conflicts.push("modelSettings：本地 settings.json 中的 modelSettings 不是对象".to_string());
+            return;
+        }
+        None => Map::new(),
+    };
+    let mut next_base_models = Map::new();
+
+    for model_id in model_ids {
+        let inc_slot = incoming_models
+            .and_then(|map| map.get(&model_id))
+            .and_then(Value::as_object);
+        let base_slot = base_models
+            .and_then(|map| map.get(&model_id))
+            .and_then(Value::as_object);
+
+        let mut props = BTreeSet::new();
+        if let Some(map) = inc_slot {
+            props.extend(map.keys().cloned());
+        }
+        if let Some(map) = base_slot {
+            props.extend(map.keys().cloned());
+        }
+        if props.is_empty() {
+            continue;
+        }
+
+        let slot_existed = target_models.contains_key(&model_id);
+        let mut target_slot = match target_models.get(&model_id) {
+            Some(Value::Object(map)) => map.clone(),
+            Some(_) => {
+                conflicts.push(format!(
+                    "modelSettings.{model_id}：本地 settings.json 中的模型项不是对象"
+                ));
+                continue;
+            }
+            None => Map::new(),
+        };
+        let mut next_base_slot = Map::new();
+
+        for prop in props {
+            if prop == "autoCompactWindow" {
+                continue;
+            }
+            let label = format!("modelSettings.{model_id}.{prop}");
+            merge_leaf_entry(
+                &label,
+                &prop,
+                &mut target_slot,
+                inc_slot.and_then(|map| map.get(&prop)),
+                base_slot.and_then(|map| map.get(&prop)),
+                &mut next_base_slot,
+                conflicts,
+            );
+        }
+
+        if !target_slot.is_empty() {
+            target_models.insert(model_id.clone(), Value::Object(target_slot));
+        } else if slot_existed {
+            target_models.remove(&model_id);
+        }
+        if !next_base_slot.is_empty() {
+            next_base_models.insert(model_id, Value::Object(next_base_slot));
+        }
+    }
+
+    if !target_models.is_empty() {
+        target_root.insert("modelSettings".to_string(), Value::Object(target_models));
+    } else if existed {
+        target_root.remove("modelSettings");
+    }
+    if !next_base_models.is_empty() {
+        next_base_root.insert("modelSettings".to_string(), Value::Object(next_base_models));
+    }
+}
+
+/// 将宿主 `settings.json`（如 Magpie 写入的 `~/.claude-mom/settings.json`）中的非路由 Claude Code
+/// 偏好通过三方合并同步到内置 Claude Code 的 `settings.json`（如 `~/.claude-desktop-local/claude-code/settings.json`）。
+///
+/// - 跳过代理路由 / 鉴权 / 默认模型映射键，避免绕过 ClaudeMom 本地代理。
+/// - 若目标 `settings.json` 包含会覆盖本地代理的路由键，或与本地手动修改的同键值冲突，则拒绝写入并报错。
+fn merge_host_code_settings(
+    host_settings_path: &Path,
+    target_settings_path: &Path,
+    baseline_path: &Path,
+) -> Result<()> {
+    let host_map = read_json_object_or_empty(host_settings_path, "宿主配置文件")?;
+    let mut target_map = read_json_object_or_empty(target_settings_path, "内置 Claude Code 配置文件")?;
+    let original_target = target_map.clone();
+    let base_map = read_sync_baseline(baseline_path);
+
+    let mut conflicts = Vec::new();
+
+    if let Some(target_env_val) = target_map.get("env") {
+        match target_env_val.as_object() {
+            Some(target_env) => {
+                for key in TARGET_CODE_SETTINGS_FORBIDDEN_ENV_KEYS {
+                    if let Some(val) = target_env.get(*key) {
+                        conflicts.push(format!(
+                            "env.{key}：本地配置包含 {}，会覆盖 ClaudeMom 本地代理设置，请先移除",
+                            format_conflict_value(key, val),
+                        ));
+                    }
+                }
+            }
+            None => {
+                conflicts.push("env：本地 settings.json 中的 env 不是对象".to_string());
+            }
+        }
+    }
+
+    let incoming = extract_host_code_overlay(&host_map, &mut conflicts);
+    let mut next_base = Map::new();
+
+    merge_object_section(
+        "env",
+        &mut target_map,
+        incoming.get("env").and_then(Value::as_object),
+        base_map.get("env").and_then(Value::as_object),
+        &mut next_base,
+        &mut conflicts,
+    );
+    merge_object_section(
+        "permissions",
+        &mut target_map,
+        incoming.get("permissions").and_then(Value::as_object),
+        base_map.get("permissions").and_then(Value::as_object),
+        &mut next_base,
+        &mut conflicts,
+    );
+    merge_model_settings_section(
+        &mut target_map,
+        incoming.get("modelSettings").and_then(Value::as_object),
+        base_map.get("modelSettings").and_then(Value::as_object),
+        &mut next_base,
+        &mut conflicts,
+    );
+
+    let mut top_keys = BTreeSet::new();
+    for key in incoming.keys().chain(base_map.keys()) {
+        if !matches!(key.as_str(), "env" | "permissions" | "modelSettings") {
+            top_keys.insert(key.clone());
+        }
+    }
+    for key in top_keys {
+        merge_leaf_entry(
+            &key,
+            &key,
+            &mut target_map,
+            incoming.get(&key),
+            base_map.get(&key),
+            &mut next_base,
+            &mut conflicts,
+        );
+    }
+
+    if !conflicts.is_empty() {
+        bail!(
+            "合并 Claude Code 配置存在冲突，已中止启动：\n- {}\n请检查 {} 与 {}，解决冲突后重新启动。",
+            conflicts.join("\n- "),
+            host_settings_path.display(),
+            target_settings_path.display(),
+        );
+    }
+
+    if target_map != original_target {
+        if let Some(parent) = target_settings_path.parent() {
+            private_dir(parent)?;
+        }
+        crate::fsutil::atomic_write(
+            target_settings_path,
+            &serde_json::to_vec_pretty(&Value::Object(target_map))?,
+        )?;
+    }
+
+    if next_base != base_map {
+        if next_base.is_empty() {
+            let _ = fs::remove_file(baseline_path);
+        } else {
+            write_private(
+                baseline_path,
+                &serde_json::to_vec_pretty(&Value::Object(next_base))?,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// 独立目录模式下（`codeShareHome = false`），在启动前将宿主 `settings.json` 中的非路由 Claude Code
+/// 偏好合并到内置目录；若存在配置冲突则返回错误以阻止带错启动。
+fn sync_host_code_settings(root: &Path, config: &ClaudeLocalSettings) -> Result<()> {
+    if code_share_home(config) {
+        return Ok(());
+    }
+    let host_settings = host().state_dir().join("settings.json");
+    let target_settings = full_code_dir(root).join("settings.json");
+    let baseline = root.join(SYNCED_CODE_SETTINGS_FILE);
+    merge_host_code_settings(&host_settings, &target_settings, &baseline)
+}
 
 /// 把每个模型的压缩窗口写进 Claude Code 的 `settings.json`。
 ///
@@ -2769,6 +3255,7 @@ pub fn perform(action: &str) -> Result<ClaudeLocalResult> {
                     prepare_dictation(&root, &node)?;
                 }
                 let upstream = host().prepare_upstream(&config)?;
+                sync_host_code_settings(&root, &config)?;
                 sync_model_compact_windows(&root, &config, &upstream);
                 let port = start_backend(&root, &node, &config, &upstream, None)?;
                 if let Err(error) = launch_original(
@@ -3035,6 +3522,152 @@ mod tests {
         assert_eq!(settings["modelSettings"]["other"]["autoCompactWindow"], 300_000);
         assert_eq!(settings["modelSettings"]["relay/gpt-6.1-sol"]["autoCompactWindow"], 1_000_000);
         assert_eq!(settings["modelSettings"]["relay/small"]["autoCompactWindow"], 128_000);
+    }
+
+    #[test]
+    fn host_code_settings_merge_updates_cleanly_and_filters_routing_keys() {
+        let temp = tempfile::tempdir().unwrap();
+        let host_settings = temp.path().join("host-settings.json");
+        let code_dir = temp.path().join("claude-code");
+        let target_settings = code_dir.join("settings.json");
+        let baseline = temp.path().join("synced-code-settings.json");
+        fs::create_dir_all(&code_dir).unwrap();
+
+        fs::write(
+            &target_settings,
+            serde_json::to_vec_pretty(&json!({
+                "theme": "dark",
+                "modelSettings": {
+                    "claude-sonnet-5-5": { "autoCompactWindow": 400000 }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 1. 首次合并：应同步非路由项、过滤路由/默认模型项、保留本地 autoCompactWindow 与 theme。
+        fs::write(
+            &host_settings,
+            serde_json::to_vec_pretty(&json!({
+                "claudeDesktopLocal": { "codeShareHome": false },
+                "model": "joycode/gpt-6.2-sol",
+                "modelPicker": { "options": [] },
+                "advisorModel": "joycode/gpt-6.2-astra",
+                "effortLevel": "xhigh",
+                "permissions": { "defaultMode": "auto" },
+                "modelSettings": {
+                    "claude-sonnet-5-5": { "effortLevel": "xhigh", "autoCompactWindow": 200000 }
+                },
+                "env": {
+                    "ANTHROPIC_BASE_URL": "http://127.0.0.1:3425",
+                    "ANTHROPIC_AUTH_TOKEN": "magpie-secret",
+                    "ANTHROPIC_DEFAULT_OPUS_MODEL": "joycode/gpt-6.2-sol",
+                    "CLAUDE_CODE_AUTO_MODE_MODEL": "joycode/deepseek-v4.1-flash[1m]",
+                    "CLAUDE_CODE_AUTO_MODE_SERVER": "0",
+                    "ENABLE_TOOL_SEARCH": "true"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        merge_host_code_settings(&host_settings, &target_settings, &baseline).unwrap();
+        let merged: Value = serde_json::from_slice(&fs::read(&target_settings).unwrap()).unwrap();
+        assert_eq!(merged["theme"], "dark");
+        assert!(merged.get("claudeDesktopLocal").is_none());
+        assert!(merged.get("model").is_none());
+        assert!(merged.get("modelPicker").is_none());
+        assert_eq!(merged["advisorModel"], "joycode/gpt-6.2-astra");
+        assert_eq!(merged["effortLevel"], "xhigh");
+        assert_eq!(merged["permissions"]["defaultMode"], "auto");
+        assert_eq!(merged["modelSettings"]["claude-sonnet-5-5"]["autoCompactWindow"], 400000);
+        assert_eq!(merged["modelSettings"]["claude-sonnet-5-5"]["effortLevel"], "xhigh");
+        assert_eq!(merged["env"]["CLAUDE_CODE_AUTO_MODE_MODEL"], "joycode/deepseek-v4.1-flash[1m]");
+        assert_eq!(merged["env"]["CLAUDE_CODE_AUTO_MODE_SERVER"], "0");
+        assert_eq!(merged["env"]["ENABLE_TOOL_SEARCH"], "true");
+        assert!(merged["env"].get("ANTHROPIC_BASE_URL").is_none());
+        assert!(merged["env"].get("ANTHROPIC_AUTH_TOKEN").is_none());
+        assert!(merged["env"].get("ANTHROPIC_DEFAULT_OPUS_MODEL").is_none());
+
+        // 2. Magpie 更新字段且本地未手改：应平滑更新，不报假冲突；Magpie 删掉的字段也应同步移除。
+        fs::write(
+            &host_settings,
+            serde_json::to_vec_pretty(&json!({
+                "claudeDesktopLocal": { "codeShareHome": false },
+                "effortLevel": "high",
+                "env": {
+                    "CLAUDE_CODE_AUTO_MODE_MODEL": "zhipu/glm-5.4[1m]"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        merge_host_code_settings(&host_settings, &target_settings, &baseline).unwrap();
+        let updated: Value = serde_json::from_slice(&fs::read(&target_settings).unwrap()).unwrap();
+        assert_eq!(updated["effortLevel"], "high");
+        assert!(updated.get("advisorModel").is_none());
+        assert!(updated.get("permissions").is_none());
+        assert_eq!(updated["env"]["CLAUDE_CODE_AUTO_MODE_MODEL"], "zhipu/glm-5.4[1m]");
+        assert!(updated["env"].get("CLAUDE_CODE_AUTO_MODE_SERVER").is_none());
+        assert_eq!(updated["modelSettings"]["claude-sonnet-5-5"]["autoCompactWindow"], 400000);
+        assert!(updated["modelSettings"]["claude-sonnet-5-5"].get("effortLevel").is_none());
+    }
+
+    #[test]
+    fn host_code_settings_merge_reports_manual_and_proxy_conflicts_without_writing() {
+        let temp = tempfile::tempdir().unwrap();
+        let host_settings = temp.path().join("host-settings.json");
+        let target_settings = temp.path().join("target-settings.json");
+        let baseline = temp.path().join("synced-code-settings.json");
+
+        // 场景 A：本地已手写不同的 CLAUDE_CODE_AUTO_MODE_MODEL -> 冲突报错，且不改写目标文件。
+        let target_initial = serde_json::to_vec_pretty(&json!({
+            "effortLevel": "low",
+            "env": {
+                "CLAUDE_CODE_AUTO_MODE_MODEL": "manual/local-classifier"
+            }
+        }))
+        .unwrap();
+        fs::write(&target_settings, &target_initial).unwrap();
+        fs::write(
+            &host_settings,
+            serde_json::to_vec_pretty(&json!({
+                "effortLevel": "xhigh",
+                "env": {
+                    "CLAUDE_CODE_AUTO_MODE_MODEL": "joycode/deepseek-v4.1-flash[1m]"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let err = merge_host_code_settings(&host_settings, &target_settings, &baseline).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("env.CLAUDE_CODE_AUTO_MODE_MODEL"), "应指出冲突的 env 键: {msg}");
+        assert!(msg.contains("effortLevel"), "应指出冲突的顶层键: {msg}");
+        assert_eq!(fs::read(&target_settings).unwrap(), target_initial, "冲突时绝不覆盖目标文件");
+        assert!(!baseline.exists(), "冲突时不写入基线快照");
+
+        // 场景 B：目标文件含 ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN -> 报代理劫持冲突且脱敏 token。
+        fs::write(
+            &target_settings,
+            serde_json::to_vec_pretty(&json!({
+                "env": {
+                    "ANTHROPIC_BASE_URL": "http://127.0.0.1:3425",
+                    "ANTHROPIC_AUTH_TOKEN": "super-secret-value"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(&host_settings, b"{}").unwrap();
+
+        let err = merge_host_code_settings(&host_settings, &target_settings, &baseline).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("env.ANTHROPIC_BASE_URL"), "应拦截路由覆盖键: {msg}");
+        assert!(msg.contains("env.ANTHROPIC_AUTH_TOKEN"), "应拦截鉴权覆盖键: {msg}");
+        assert!(!msg.contains("super-secret-value"), "报错文案不得回显敏感凭据: {msg}");
     }
 
     #[test]
