@@ -959,6 +959,23 @@ test("Artifacts shared galleries receive frame arrays instead of load-error stat
     assert.equal(result.status, 200);
     assert.deepEqual(result.body.frames, []);
   }
+  const frameArtifacts = await request("/api/frame/artifacts?rel=all&limit=100", { host: "claude.ai" });
+  assert.equal(frameArtifacts.status, 200);
+  assert.deepEqual(frameArtifacts.body.artifacts, []);
+  assert.deepEqual(frameArtifacts.body.frames, []);
+
+  const gallery = await request("/api/frame/gallery?sort=new&limit=20", { host: "claude.ai" });
+  assert.equal(gallery.status, 200);
+  assert.deepEqual(gallery.body.artifacts, []);
+  assert.deepEqual(gallery.body.frames, []);
+
+  const defaults = await request("/api/frame/types/defaults", { host: "claude.ai" });
+  assert.equal(defaults.status, 200);
+  assert.deepEqual(defaults.body.defaults, []);
+
+  const published = await request("/api/organizations/local/published_artifacts?include_deleted=false", { host: "claude.ai" });
+  assert.equal(published.status, 200);
+  assert.deepEqual(published.body, []);
 });
 
 test("chats shares and billing pricing keep the array and tax-country contract expected by the web UI", async () => {

@@ -546,17 +546,26 @@ const COWORK_ACCESS_FEATURES = new Set([
   "cowork_watch_record",
 ]);
 
+function isCloudOnlyFrameArtifactFeature(name) {
+  return name === "cobalt_plinth" || name.startsWith("cobalt_plinth_");
+}
+
 /**
- * 解锁免费账号录制模板（如 2026-11-17 的 a4ced7f85b）中按套餐屏蔽的本地可用功能。
+ * 解锁免费账号录制模板（如 2026-11-17 的 a4ced7f85b）中按套餐屏蔽的本地可用功能，
+ * 同时关闭需要 Anthropic 云端 Frame 托管服务的 `cobalt_plinth*`（避免 Code 会话向模型
+ * 暴露无法在本地无账号模式发布的云端 `Artifact` 工具）。
  *
  * 仅原地更新已有的 `features` 条目，不在无模板的合成空表里凭空造条目；
- * 云端专属能力（Remote Control / Routines / Fast Mode 等）保持原状态。
+ * 其余云端专属能力（Remote Control / Routines / Fast Mode 等）保持原状态。
  */
 export function normalizeCurrentUserAccess(access, config) {
   if (!isRecord(access) || !Array.isArray(access.features) || !access.features.length) return access;
   const features = access.features.map((entry) => {
     if (!isRecord(entry) || typeof entry.feature !== "string") return entry;
     const name = entry.feature;
+    if (isCloudOnlyFrameArtifactFeature(name) && entry.status === "available") {
+      return { ...entry, status: "blocked_by_platform" };
+    }
     if (entry.status === "blocked_by_org_tier") {
       const unlock = LOCAL_ACCESS_FEATURES.has(name) ||
         (config.cowork && COWORK_ACCESS_FEATURES.has(name)) ||

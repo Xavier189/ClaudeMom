@@ -2077,6 +2077,9 @@ test("free-tier recorded templates unlock local user access features and v6 desk
       for (const cloudOnly of ["claude_code_fast_mode", "claude_code_remote_control", "cowork_remote_control", "claude_code_routines", "claude_code_security"]) {
         assert.equal(statusOf(features, cloudOnly), "blocked_by_org_tier", cloudOnly);
       }
+      for (const cloudFrame of ["cobalt_plinth", "cobalt_plinth_presence", "cobalt_plinth_juniper"]) {
+        assert.equal(statusOf(features, cloudFrame), "blocked_by_platform", cloudFrame);
+      }
     }
     for (const id of ["520984675", "1709592054", "4112513247", "1658632017", "1868684740", "3625719812"]) {
       assert.deepEqual(bootstrap.org_growthbook.features[id], { defaultValue: true }, `web growthbook ${id}`);
@@ -2087,12 +2090,13 @@ test("free-tier recorded templates unlock local user access features and v6 desk
       "4293378213", "2486083521", "36693946",
       "4219913589", "2812812313", "1463346175",
       "3035426859", "3596818853", "34744562",
-      "2115990222", "2371478310",
+      "2371478310",
       "162211072", "2120747855", "3531779070",
     ]) {
       assert.equal(desktop[id].on, true, id);
       assert.equal(desktop[id].value, true, id);
     }
+    assert.equal(desktop["2115990222"], undefined, "cloud Frame artifacts pane gate is not forced on");
   } finally {
     await stop(defaultInstance);
   }
@@ -2124,7 +2128,7 @@ test("free-tier recorded templates unlock local user access features and v6 desk
       assert.equal(desktop[id].on, false, id);
       assert.equal(desktop[id].value, false, id);
     }
-    for (const id of ["4219913589", "2812812313", "1463346175", "3035426859", "3596818853", "34744562", "2115990222", "2371478310"]) {
+    for (const id of ["4219913589", "2812812313", "1463346175", "3035426859", "3596818853", "34744562", "2371478310"]) {
       assert.equal(desktop[id].on, true, `${id} stays on when cowork/computerUse=0`);
       assert.equal(desktop[id].value, true, `${id} stays true when cowork/computerUse=0`);
     }
