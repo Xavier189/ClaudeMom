@@ -1752,11 +1752,12 @@ function forcedDesktopFeature(value) {
       // - 4219913589 / 2812812313 / 1463346175：原地热回退（rewind_conversation）与未完成轮次原地撤回，避免杀 CLI 进程导致卡顿与主题/插件失效
       // - 3035426859 / 3596818853：大 transcript 分片读取与子代理记录并发读取，减轻切会话主线程阻塞
       // - 34744562：关闭主进程 stallWatchBeat 采样开销（官方 3P 强制开启）
-      // - 2115990222 / 2371478310 / 162211072 / 2120747855 / 3531779070：Artifacts 面板、Side Sessions、提示词建议与思考摘要
+      // - 2371478310 / 162211072 / 2120747855 / 3531779070：Side Sessions、提示词建议与思考摘要
+      //   （云端 Frame Artifacts `cobalt_plinth` 在无账号本地模式下无托管后端，不再强开 2115990222）
       for (const id of [
         "4219913589", "2812812313", "1463346175",
         "3035426859", "3596818853", "34744562",
-        "2115990222", "2371478310",
+        "2371478310",
         "162211072", "2120747855", "3531779070",
       ]) {
         features[id] = forcedDesktopFeature(true);
@@ -1791,6 +1792,9 @@ function forcedDesktopFeature(value) {
   }
   if (method === "GET" && /^\/api\/organizations\/[^/]+\/user_artifacts\/count$/.test(p)) {
     return json(res, { count: 0 });
+  }
+  if (method === "GET" && /^\/api\/organizations\/[^/]+\/published_artifacts$/.test(p)) {
+    return json(res, []);
   }
   if (method === "GET" && /^\/api\/organizations\/[^/]+\/shares$/.test(p)) {
     return json(res, []);
@@ -1925,6 +1929,13 @@ function forcedDesktopFeature(value) {
     return json(res, { ...pageShape, marketplaces: [] });
   }
   if (method === "GET" && p === "/api/frame/types") return json(res, { ...pageShape, types: [] });
+  if (method === "GET" && p === "/api/frame/types/defaults") return json(res, { ...pageShape, defaults: [] });
+  if (method === "GET" && p === "/api/frame/artifacts") {
+    return json(res, { ...pageShape, artifacts: [], frames: [], next_page_token: null, starsEnabled: false });
+  }
+  if (method === "GET" && p === "/api/frame/gallery") {
+    return json(res, { ...pageShape, artifacts: [], frames: [] });
+  }
   if (p.startsWith("/api/frame/")) return json(res, pageShape);
   if (method === "GET" && /^\/api\/organizations\/[^/]+\/plugins\/registry$/.test(p)) return json(res, { data: [] });
   // 客户端按 plugin id 读取元数据字典，每个值都必须是对象。

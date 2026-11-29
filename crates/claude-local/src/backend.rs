@@ -2399,7 +2399,7 @@ fn extract_code_settings_overlay(
     overlay
 }
 
-/// 将宿主/Magpie 覆盖层（`top`）叠加到本地 CLI 底座（`base`）之上：同名非路由键以 `top` 为准。
+/// 将主来源覆盖层（`top`，如 CLI `~/.claude/settings.json`）叠加到底座（`base`，如宿主 `~/.claude-mom/settings.json`）之上：同名非路由键以 `top` 为准。
 fn layer_code_settings_overlay(base: &mut Map<String, Value>, top: Map<String, Value>) {
     for (key, value) in top {
         if MERGED_OBJECT_SECTIONS.contains(&key.as_str()) {
@@ -2444,41 +2444,26 @@ fn layer_code_settings_overlay(base: &mut Map<String, Value>, top: Map<String, V
 }
 
 fn merge_leaf_entry(
-    label: &str,
     key: &str,
     target: &mut Map<String, Value>,
     incoming: Option<&Value>,
     base: Option<&Value>,
     next_base: &mut Map<String, Value>,
-    conflicts: &mut Vec<String>,
 ) {
     match incoming {
-        Some(inc) => match target.get(key) {
-            None => {
+        Some(inc) => {
+            // CLI / 宿主合并后的非路由偏好作为单一事实来源直接同步到内置目录，
+            // 避免 CLI 修改插件开关或偏好后与旧基线/残留值发生启动期误阻断。
+            if target.get(key) != Some(inc) {
                 target.insert(key.to_string(), inc.clone());
-                next_base.insert(key.to_string(), inc.clone());
             }
-            Some(cur) if cur == inc => {
-                next_base.insert(key.to_string(), inc.clone());
-            }
-            Some(cur) if base == Some(cur) => {
-                // 目标值仍是上次同步写入的值，说明未被手动修改，直接跟随宿主更新。
-                target.insert(key.to_string(), inc.clone());
-                next_base.insert(key.to_string(), inc.clone());
-            }
-            Some(cur) => {
-                conflicts.push(format!(
-                    "{label}：宿主配置为 {}，本地配置为 {}",
-                    format_conflict_value(key, inc),
-                    format_conflict_value(key, cur),
-                ));
-            }
-        },
+            next_base.insert(key.to_string(), inc.clone());
+        }
         None => {
             if let Some(prev) = base
                 && target.get(key) == Some(prev)
             {
-                // 宿主侧已移除该项且本地未手改过，同步清理。
+                // 来源侧已移除该项且本地未改动，同步清理。
                 target.remove(key);
             }
         }
@@ -2516,15 +2501,12 @@ fn merge_object_section(
     let mut next_base_section = Map::new();
 
     for key in keys {
-        let label = format!("{section}.{key}");
         merge_leaf_entry(
-            &label,
             &key,
             &mut target_section,
             incoming_map.and_then(|map| map.get(&key)),
             base_map.and_then(|map| map.get(&key)),
             &mut next_base_section,
-            conflicts,
         );
     }
 
@@ -2603,15 +2585,12 @@ fn merge_model_settings_section(
             if prop == "autoCompactWindow" {
                 continue;
             }
-            let label = format!("modelSettings.{model_id}.{prop}");
             merge_leaf_entry(
-                &label,
                 &prop,
                 &mut target_slot,
                 inc_slot.and_then(|map| map.get(&prop)),
                 base_slot.and_then(|map| map.get(&prop)),
                 &mut next_base_slot,
-                conflicts,
             );
         }
 
@@ -2719,12 +2698,13 @@ fn sync_cli_shared_assets(_home: &Path, _code_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// 将 CLI `settings.json`（可选底座，如 `~/.claude/settings.json`）与宿主 `settings.json`
-/// （如 Magpie 写入的 `~/.claude-mom/settings.json`，同名非路由键优先）中的非路由 Claude Code
-/// 偏好通过三方合并同步到内置 Claude Code 的 `settings.json`（如 `~/.claude-desktop-local/claude-code/settings.json`）。
+/// 将宿主 `settings.json`（底座，如 Magpie 写入的 `~/.claude-mom/settings.json`）与 CLI `settings.json`
+/// （可选主覆盖层，如 `~/.claude/settings.json`，同名非路由键以 CLI 为主）中的非路由 Claude Code
+/// 偏好同步到内置 Claude Code 的 `settings.json`（如 `~/.claude-desktop-local/claude-code/settings.json`）。
 ///
 /// - 跳过代理路由 / 鉴权 / 默认模型映射键，避免绕过 ClaudeMom 本地代理。
-/// - 若目标 `settings.json` 包含会覆盖本地代理的路由键，或与本地手动修改的同键值冲突，则拒绝写入并报错。
+/// - 非路由偏好以合并来源为准更新到内置目录，不再因目标旧值差异阻断启动；
+///   若目标 `settings.json` 包含会覆盖本地代理的禁区路由键或结构损坏，仍拒绝写入并报错。
 fn merge_code_settings(
     cli_settings_path: Option<&Path>,
     host_settings_path: &Path,
@@ -2760,9 +2740,9 @@ fn merge_code_settings(
         }
     }
 
-    let mut incoming = extract_code_settings_overlay(&cli_map, "CLI settings.json", &mut conflicts);
-    let host_overlay = extract_code_settings_overlay(&host_map, "宿主 settings.json", &mut conflicts);
-    layer_code_settings_overlay(&mut incoming, host_overlay);
+    let mut incoming = extract_code_settings_overlay(&host_map, "宿主 settings.json", &mut conflicts);
+    let cli_overlay = extract_code_settings_overlay(&cli_map, "CLI settings.json", &mut conflicts);
+    layer_code_settings_overlay(&mut incoming, cli_overlay);
     let mut next_base = Map::new();
 
     for section in MERGED_OBJECT_SECTIONS {
@@ -2792,12 +2772,10 @@ fn merge_code_settings(
     for key in top_keys {
         merge_leaf_entry(
             &key,
-            &key,
             &mut target_map,
             incoming.get(&key),
             base_map.get(&key),
             &mut next_base,
-            &mut conflicts,
         );
     }
 
@@ -3792,25 +3770,35 @@ mod tests {
     }
 
     #[test]
-    fn host_code_settings_merge_reports_manual_and_proxy_conflicts_without_writing() {
+    fn host_code_settings_merge_overwrites_stale_preferences_and_blocks_proxy_hijack_keys() {
         let temp = tempfile::tempdir().unwrap();
         let host_settings = temp.path().join("host-settings.json");
         let target_settings = temp.path().join("target-settings.json");
         let baseline = temp.path().join("synced-code-settings.json");
 
-        // 场景 A：本地已手写不同的 CLAUDE_CODE_AUTO_MODE_MODEL -> 冲突报错，且不改写目标文件。
-        let target_initial = serde_json::to_vec_pretty(&json!({
-            "effortLevel": "low",
-            "env": {
-                "CLAUDE_CODE_AUTO_MODE_MODEL": "manual/local-classifier"
-            }
-        }))
+        // 场景 A：目标文件已有旧值且尚无基线 -> 直接以来源为准覆盖同步，不误阻断启动；目标独有键仍保留。
+        fs::write(
+            &target_settings,
+            serde_json::to_vec_pretty(&json!({
+                "theme": "dark",
+                "effortLevel": "low",
+                "enabledPlugins": {
+                    "frontend-design@claude-plugins-official": true
+                },
+                "env": {
+                    "CLAUDE_CODE_AUTO_MODE_MODEL": "manual/local-classifier"
+                }
+            }))
+            .unwrap(),
+        )
         .unwrap();
-        fs::write(&target_settings, &target_initial).unwrap();
         fs::write(
             &host_settings,
             serde_json::to_vec_pretty(&json!({
                 "effortLevel": "xhigh",
+                "enabledPlugins": {
+                    "frontend-design@claude-plugins-official": false
+                },
                 "env": {
                     "CLAUDE_CODE_AUTO_MODE_MODEL": "joycode/deepseek-v4.1-flash[1m]"
                 }
@@ -3819,25 +3807,23 @@ mod tests {
         )
         .unwrap();
 
-        let err = merge_host_code_settings(&host_settings, &target_settings, &baseline).unwrap_err();
-        let msg = format!("{err:#}");
-        assert!(msg.contains("env.CLAUDE_CODE_AUTO_MODE_MODEL"), "应指出冲突的 env 键: {msg}");
-        assert!(msg.contains("effortLevel"), "应指出冲突的顶层键: {msg}");
-        assert_eq!(fs::read(&target_settings).unwrap(), target_initial, "冲突时绝不覆盖目标文件");
-        assert!(!baseline.exists(), "冲突时不写入基线快照");
+        merge_host_code_settings(&host_settings, &target_settings, &baseline).unwrap();
+        let synced: Value = serde_json::from_slice(&fs::read(&target_settings).unwrap()).unwrap();
+        assert_eq!(synced["theme"], "dark");
+        assert_eq!(synced["effortLevel"], "xhigh");
+        assert_eq!(synced["enabledPlugins"]["frontend-design@claude-plugins-official"], false);
+        assert_eq!(synced["env"]["CLAUDE_CODE_AUTO_MODE_MODEL"], "joycode/deepseek-v4.1-flash[1m]");
+        assert!(baseline.exists());
 
-        // 场景 B：目标文件含 ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN -> 报代理劫持冲突且脱敏 token。
-        fs::write(
-            &target_settings,
-            serde_json::to_vec_pretty(&json!({
-                "env": {
-                    "ANTHROPIC_BASE_URL": "http://127.0.0.1:3425",
-                    "ANTHROPIC_AUTH_TOKEN": "super-secret-value"
-                }
-            }))
-            .unwrap(),
-        )
+        // 场景 B：目标文件含 ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN -> 报代理劫持冲突且脱敏 token，且不改写目标。
+        let forbidden_target = serde_json::to_vec_pretty(&json!({
+            "env": {
+                "ANTHROPIC_BASE_URL": "http://127.0.0.1:3425",
+                "ANTHROPIC_AUTH_TOKEN": "super-secret-value"
+            }
+        }))
         .unwrap();
+        fs::write(&target_settings, &forbidden_target).unwrap();
         fs::write(&host_settings, b"{}").unwrap();
 
         let err = merge_host_code_settings(&host_settings, &target_settings, &baseline).unwrap_err();
@@ -3845,27 +3831,39 @@ mod tests {
         assert!(msg.contains("env.ANTHROPIC_BASE_URL"), "应拦截路由覆盖键: {msg}");
         assert!(msg.contains("env.ANTHROPIC_AUTH_TOKEN"), "应拦截鉴权覆盖键: {msg}");
         assert!(!msg.contains("super-secret-value"), "报错文案不得回显敏感凭据: {msg}");
+        assert_eq!(fs::read(&target_settings).unwrap(), forbidden_target, "拦截时不得改写目标文件");
     }
 
     #[test]
-    fn dual_source_code_settings_merge_combines_cli_base_and_host_overlay() {
+    fn dual_source_code_settings_merge_prefers_cli_over_host_and_keeps_host_extras() {
         let temp = tempfile::tempdir().unwrap();
         let cli_settings = temp.path().join("cli-settings.json");
         let host_settings = temp.path().join("host-settings.json");
         let target_settings = temp.path().join("target-settings.json");
         let baseline = temp.path().join("synced-code-settings.json");
 
+        // 模拟目标目录残留旧的插件开启状态（基线缺失）
+        fs::write(
+            &target_settings,
+            serde_json::to_vec_pretty(&json!({
+                "enabledPlugins": {
+                    "frontend-design@claude-plugins-official": true
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
         fs::write(
             &cli_settings,
             serde_json::to_vec_pretty(&json!({
                 "enabledPlugins": {
                     "rainy-window@claude-code-themes": true,
-                    "github@claude-plugins-official": false
+                    "frontend-design@claude-plugins-official": false
                 },
                 "permissions": {
                     "allow": ["Bash(git *)"],
-                    "deny": ["Read(./.env)"],
-                    "defaultMode": "default"
+                    "deny": ["Read(./.env)"]
                 },
                 "statusLine": { "type": "command", "command": "bash ~/.claude/statusline.sh" },
                 "effortLevel": "high",
@@ -3888,6 +3886,7 @@ mod tests {
             &host_settings,
             serde_json::to_vec_pretty(&json!({
                 "claudeDesktopLocal": { "codeShareHome": false },
+                "advisorModel": "joycode/gpt-6.2-astra",
                 "effortLevel": "xhigh",
                 "permissions": { "defaultMode": "auto" },
                 "statusLine": { "type": "command", "command": "/Applications/magpie.app/Contents/MacOS/magpie statusline" },
@@ -3902,21 +3901,19 @@ mod tests {
 
         merge_code_settings(Some(&cli_settings), &host_settings, &target_settings, &baseline).unwrap();
         let merged: Value = serde_json::from_slice(&fs::read(&target_settings).unwrap()).unwrap();
-        // CLI 非路由配置应被带入
+        // CLI 配置优先，且直接覆盖内置目录里残留的旧插件开关
         assert_eq!(merged["enabledPlugins"]["rainy-window@claude-code-themes"], true);
-        assert_eq!(merged["enabledPlugins"]["github@claude-plugins-official"], false);
+        assert_eq!(merged["enabledPlugins"]["frontend-design@claude-plugins-official"], false);
         assert_eq!(merged["permissions"]["allow"], json!(["Bash(git *)"]));
         assert_eq!(merged["permissions"]["deny"], json!(["Read(./.env)"]));
+        assert_eq!(merged["effortLevel"], "high");
+        assert_eq!(merged["statusLine"]["command"], "bash ~/.claude/statusline.sh");
         assert_eq!(merged["env"]["CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"], "1");
         assert_eq!(merged["env"]["MCP_TIMEOUT"], "5000");
         assert_eq!(merged["env"]["CLAUDE_CODE_AUTO_MODE_SERVER"], "0");
-        // 同名非路由键以宿主（Magpie）覆盖层为准，不误报冲突
-        assert_eq!(merged["effortLevel"], "xhigh");
+        // CLI 未设的宿主/Magpie 扩展项继续自动补齐
+        assert_eq!(merged["advisorModel"], "joycode/gpt-6.2-astra");
         assert_eq!(merged["permissions"]["defaultMode"], "auto");
-        assert_eq!(
-            merged["statusLine"]["command"],
-            "/Applications/magpie.app/Contents/MacOS/magpie statusline"
-        );
         assert_eq!(merged["env"]["CLAUDE_CODE_AUTO_MODE_MODEL"], "joycode/deepseek-v4.1-flash[1m]");
         // 两边的路由/代理/默认模型名称键全部被过滤
         assert!(merged["env"].get("ANTHROPIC_BASE_URL").is_none());
