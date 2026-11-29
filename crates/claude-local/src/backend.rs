@@ -2225,6 +2225,10 @@ const HOST_CODE_SETTINGS_EXCLUDED_ENV_KEYS: &[&str] = &[
     "ANTHROPIC_DEFAULT_SONNET_MODEL",
     "ANTHROPIC_DEFAULT_HAIKU_MODEL",
     "ANTHROPIC_DEFAULT_FABLE_MODEL",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL_NAME",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL_NAME",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME",
+    "ANTHROPIC_DEFAULT_FABLE_MODEL_NAME",
     "ANTHROPIC_SMALL_FAST_MODEL",
     "CLAUDE_CONFIG_DIR",
     "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
@@ -2237,6 +2241,27 @@ const HOST_CODE_SETTINGS_EXCLUDED_ENV_KEYS: &[&str] = &[
     "https_proxy",
     "all_proxy",
     "no_proxy",
+];
+
+/// 独立目录模式下（`codeShareHome = false`）按需软链共享的本地 CLI 资产目录/文件（位于 `~/.claude/<name>`）。
+#[cfg(unix)]
+const CLI_SHARED_SUBPATHS: &[&str] = &[
+    "skills",
+    "plugins",
+    "agents",
+    "commands",
+    "hooks",
+    "rules",
+    "CLAUDE.md",
+];
+
+/// 按键逐项合并的二级对象段（既避免整块覆盖冲突，也便于 CLI 底座与宿主/Magpie 覆盖层精确叠加）。
+const MERGED_OBJECT_SECTIONS: &[&str] = &[
+    "env",
+    "permissions",
+    "enabledPlugins",
+    "extraKnownMarketplaces",
+    "skillOverrides",
 ];
 
 /// 目标 `code_dir/settings.json` 的 `env` 中严禁出现的路由覆盖键：
@@ -2305,16 +2330,20 @@ fn read_sync_baseline(path: &Path) -> Map<String, Value> {
         .unwrap_or_default()
 }
 
-fn extract_host_code_overlay(host_map: &Map<String, Value>, conflicts: &mut Vec<String>) -> Map<String, Value> {
+fn extract_code_settings_overlay(
+    source_map: &Map<String, Value>,
+    source_label: &str,
+    conflicts: &mut Vec<String>,
+) -> Map<String, Value> {
     let mut overlay = Map::new();
-    for (key, value) in host_map {
+    for (key, value) in source_map {
         if HOST_CODE_SETTINGS_EXCLUDED_TOP_KEYS.contains(&key.as_str()) {
             continue;
         }
         match key.as_str() {
             "env" => {
                 let Some(env_map) = value.as_object() else {
-                    conflicts.push("env：宿主 settings.json 中的 env 不是对象".to_string());
+                    conflicts.push(format!("env：{source_label} 中的 env 不是对象"));
                     continue;
                 };
                 let mut filtered = Map::new();
@@ -2327,24 +2356,24 @@ fn extract_host_code_overlay(host_map: &Map<String, Value>, conflicts: &mut Vec<
                     overlay.insert("env".into(), Value::Object(filtered));
                 }
             }
-            "permissions" => {
-                let Some(perm_map) = value.as_object() else {
-                    conflicts.push("permissions：宿主 settings.json 中的 permissions 不是对象".to_string());
+            "permissions" | "enabledPlugins" | "extraKnownMarketplaces" | "skillOverrides" => {
+                let Some(obj_map) = value.as_object() else {
+                    conflicts.push(format!("{key}：{source_label} 中的 {key} 不是对象"));
                     continue;
                 };
-                if !perm_map.is_empty() {
-                    overlay.insert("permissions".into(), Value::Object(perm_map.clone()));
+                if !obj_map.is_empty() {
+                    overlay.insert(key.clone(), Value::Object(obj_map.clone()));
                 }
             }
             "modelSettings" => {
                 let Some(models_map) = value.as_object() else {
-                    conflicts.push("modelSettings：宿主 settings.json 中的 modelSettings 不是对象".to_string());
+                    conflicts.push(format!("modelSettings：{source_label} 中的 modelSettings 不是对象"));
                     continue;
                 };
                 let mut filtered_models = Map::new();
                 for (model_id, slot_val) in models_map {
                     let Some(slot_map) = slot_val.as_object() else {
-                        conflicts.push(format!("modelSettings.{model_id}：宿主 settings.json 中的模型项不是对象"));
+                        conflicts.push(format!("modelSettings.{model_id}：{source_label} 中的模型项不是对象"));
                         continue;
                     };
                     let mut filtered_slot = Map::new();
@@ -2368,6 +2397,50 @@ fn extract_host_code_overlay(host_map: &Map<String, Value>, conflicts: &mut Vec<
         }
     }
     overlay
+}
+
+/// 将宿主/Magpie 覆盖层（`top`）叠加到本地 CLI 底座（`base`）之上：同名非路由键以 `top` 为准。
+fn layer_code_settings_overlay(base: &mut Map<String, Value>, top: Map<String, Value>) {
+    for (key, value) in top {
+        if MERGED_OBJECT_SECTIONS.contains(&key.as_str()) {
+            if let Value::Object(top_obj) = value {
+                let entry = base.entry(key).or_insert_with(|| Value::Object(Map::new()));
+                if let Some(base_obj) = entry.as_object_mut() {
+                    for (k, v) in top_obj {
+                        base_obj.insert(k, v);
+                    }
+                } else {
+                    *entry = Value::Object(top_obj);
+                }
+            }
+            continue;
+        }
+        if key == "modelSettings" {
+            if let Value::Object(top_models) = value {
+                let entry = base.entry(key).or_insert_with(|| Value::Object(Map::new()));
+                if let Some(base_models) = entry.as_object_mut() {
+                    for (model_id, slot_val) in top_models {
+                        if let Value::Object(top_slot) = slot_val {
+                            let slot = base_models
+                                .entry(model_id)
+                                .or_insert_with(|| Value::Object(Map::new()));
+                            if let Some(base_slot) = slot.as_object_mut() {
+                                for (prop, prop_val) in top_slot {
+                                    base_slot.insert(prop, prop_val);
+                                }
+                            } else {
+                                *slot = Value::Object(top_slot);
+                            }
+                        }
+                    }
+                } else {
+                    *entry = Value::Object(top_models);
+                }
+            }
+            continue;
+        }
+        base.insert(key, value);
+    }
 }
 
 fn merge_leaf_entry(
@@ -2562,16 +2635,106 @@ fn merge_model_settings_section(
     }
 }
 
-/// 将宿主 `settings.json`（如 Magpie 写入的 `~/.claude-mom/settings.json`）中的非路由 Claude Code
+/// 独立目录模式下（`codeShareHome = false`），自动将本机 CLI 的 `skills` / `plugins` / `agents` /
+/// `commands` / `hooks` / `rules` / `CLAUDE.md` 与 `~/.claude.json` 以软链共享到内置目录。
+///
+/// - 全部路径基于当前用户的 `home` 动态拼接，不硬编码机器用户名，换机打包即生效。
+/// - 若源路径不存在则跳过（不建悬空软链）；若目标位置已有真实文件/目录（如首启生成的空 `plugins/`），
+///   先归档备份到 `code_dir/backups/pre-symlink-<epoch>/` 再建软链；若已有旧软链指向失效/其它路径则自动修正。
+#[cfg(unix)]
+fn sync_cli_shared_assets(home: &Path, code_dir: &Path) -> Result<()> {
+    let cli_dir = home.join(".claude");
+    if code_dir == cli_dir {
+        return Ok(());
+    }
+    private_dir(code_dir)?;
+
+    let mut pairs: Vec<(&str, PathBuf)> = CLI_SHARED_SUBPATHS
+        .iter()
+        .map(|name| (*name, cli_dir.join(name)))
+        .collect();
+    pairs.push((".claude.json", home.join(".claude.json")));
+
+    let mut backup_dir: Option<PathBuf> = None;
+
+    for (name, source_path) in pairs {
+        if !source_path.exists() {
+            continue;
+        }
+        let link_path = code_dir.join(name);
+        match fs::symlink_metadata(&link_path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if fs::read_link(&link_path).ok().as_deref() == Some(source_path.as_path()) {
+                    continue;
+                }
+                fs::remove_file(&link_path).with_context(|| {
+                    format!("清理过期软链失败：{}", link_path.display())
+                })?;
+            }
+            Ok(_) => {
+                let dir = match &backup_dir {
+                    Some(dir) => dir.clone(),
+                    None => {
+                        let epoch = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        let candidate = code_dir.join("backups").join(format!("pre-symlink-{epoch}"));
+                        fs::create_dir_all(&candidate)?;
+                        backup_dir = Some(candidate.clone());
+                        candidate
+                    }
+                };
+                let mut target_bak = dir.join(name);
+                if target_bak.exists() {
+                    target_bak = dir.join(format!("{name}-{}", std::process::id()));
+                }
+                fs::rename(&link_path, &target_bak).with_context(|| {
+                    format!(
+                        "备份内置目录旧资产失败：{} -> {}",
+                        link_path.display(),
+                        target_bak.display()
+                    )
+                })?;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("检查内置目录路径失败：{}", link_path.display()));
+            }
+        }
+        std::os::unix::fs::symlink(&source_path, &link_path).with_context(|| {
+            format!(
+                "创建 CLI 资产软链失败：{} -> {}",
+                link_path.display(),
+                source_path.display()
+            )
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn sync_cli_shared_assets(_home: &Path, _code_dir: &Path) -> Result<()> {
+    Ok(())
+}
+
+/// 将 CLI `settings.json`（可选底座，如 `~/.claude/settings.json`）与宿主 `settings.json`
+/// （如 Magpie 写入的 `~/.claude-mom/settings.json`，同名非路由键优先）中的非路由 Claude Code
 /// 偏好通过三方合并同步到内置 Claude Code 的 `settings.json`（如 `~/.claude-desktop-local/claude-code/settings.json`）。
 ///
 /// - 跳过代理路由 / 鉴权 / 默认模型映射键，避免绕过 ClaudeMom 本地代理。
 /// - 若目标 `settings.json` 包含会覆盖本地代理的路由键，或与本地手动修改的同键值冲突，则拒绝写入并报错。
-fn merge_host_code_settings(
+fn merge_code_settings(
+    cli_settings_path: Option<&Path>,
     host_settings_path: &Path,
     target_settings_path: &Path,
     baseline_path: &Path,
 ) -> Result<()> {
+    let cli_map = match cli_settings_path {
+        Some(path) => read_json_object_or_empty(path, "CLI 配置文件")?,
+        None => Map::new(),
+    };
     let host_map = read_json_object_or_empty(host_settings_path, "宿主配置文件")?;
     let mut target_map = read_json_object_or_empty(target_settings_path, "内置 Claude Code 配置文件")?;
     let original_target = target_map.clone();
@@ -2597,25 +2760,21 @@ fn merge_host_code_settings(
         }
     }
 
-    let incoming = extract_host_code_overlay(&host_map, &mut conflicts);
+    let mut incoming = extract_code_settings_overlay(&cli_map, "CLI settings.json", &mut conflicts);
+    let host_overlay = extract_code_settings_overlay(&host_map, "宿主 settings.json", &mut conflicts);
+    layer_code_settings_overlay(&mut incoming, host_overlay);
     let mut next_base = Map::new();
 
-    merge_object_section(
-        "env",
-        &mut target_map,
-        incoming.get("env").and_then(Value::as_object),
-        base_map.get("env").and_then(Value::as_object),
-        &mut next_base,
-        &mut conflicts,
-    );
-    merge_object_section(
-        "permissions",
-        &mut target_map,
-        incoming.get("permissions").and_then(Value::as_object),
-        base_map.get("permissions").and_then(Value::as_object),
-        &mut next_base,
-        &mut conflicts,
-    );
+    for section in MERGED_OBJECT_SECTIONS {
+        merge_object_section(
+            section,
+            &mut target_map,
+            incoming.get(*section).and_then(Value::as_object),
+            base_map.get(*section).and_then(Value::as_object),
+            &mut next_base,
+            &mut conflicts,
+        );
+    }
     merge_model_settings_section(
         &mut target_map,
         incoming.get("modelSettings").and_then(Value::as_object),
@@ -2626,7 +2785,7 @@ fn merge_host_code_settings(
 
     let mut top_keys = BTreeSet::new();
     for key in incoming.keys().chain(base_map.keys()) {
-        if !matches!(key.as_str(), "env" | "permissions" | "modelSettings") {
+        if !MERGED_OBJECT_SECTIONS.contains(&key.as_str()) && key != "modelSettings" {
             top_keys.insert(key.clone());
         }
     }
@@ -2643,10 +2802,14 @@ fn merge_host_code_settings(
     }
 
     if !conflicts.is_empty() {
+        let sources = match cli_settings_path {
+            Some(cli) if cli.exists() => format!("{}、{}", cli.display(), host_settings_path.display()),
+            _ => host_settings_path.display().to_string(),
+        };
         bail!(
             "合并 Claude Code 配置存在冲突，已中止启动：\n- {}\n请检查 {} 与 {}，解决冲突后重新启动。",
             conflicts.join("\n- "),
-            host_settings_path.display(),
+            sources,
             target_settings_path.display(),
         );
     }
@@ -2674,16 +2837,30 @@ fn merge_host_code_settings(
     Ok(())
 }
 
-/// 独立目录模式下（`codeShareHome = false`），在启动前将宿主 `settings.json` 中的非路由 Claude Code
-/// 偏好合并到内置目录；若存在配置冲突则返回错误以阻止带错启动。
+#[cfg(test)]
+fn merge_host_code_settings(
+    host_settings_path: &Path,
+    target_settings_path: &Path,
+    baseline_path: &Path,
+) -> Result<()> {
+    merge_code_settings(None, host_settings_path, target_settings_path, baseline_path)
+}
+
+/// 独立目录模式下（`codeShareHome = false`），在启动前自动软链共享 CLI 资产目录与 `.claude.json`，
+/// 并将 `~/.claude/settings.json` 与宿主 `settings.json` 中的非路由偏好合并到内置目录；
+/// 若存在配置冲突则返回错误以阻止带错启动。
 fn sync_host_code_settings(root: &Path, config: &ClaudeLocalSettings) -> Result<()> {
     if code_share_home(config) {
         return Ok(());
     }
+    let home = home_dir();
+    let code_dir = full_code_dir(root);
+    sync_cli_shared_assets(&home, &code_dir)?;
+    let cli_settings = home.join(".claude").join("settings.json");
     let host_settings = host().state_dir().join("settings.json");
-    let target_settings = full_code_dir(root).join("settings.json");
+    let target_settings = code_dir.join("settings.json");
     let baseline = root.join(SYNCED_CODE_SETTINGS_FILE);
-    merge_host_code_settings(&host_settings, &target_settings, &baseline)
+    merge_code_settings(Some(&cli_settings), &host_settings, &target_settings, &baseline)
 }
 
 /// 把每个模型的压缩窗口写进 Claude Code 的 `settings.json`。
@@ -3668,6 +3845,130 @@ mod tests {
         assert!(msg.contains("env.ANTHROPIC_BASE_URL"), "应拦截路由覆盖键: {msg}");
         assert!(msg.contains("env.ANTHROPIC_AUTH_TOKEN"), "应拦截鉴权覆盖键: {msg}");
         assert!(!msg.contains("super-secret-value"), "报错文案不得回显敏感凭据: {msg}");
+    }
+
+    #[test]
+    fn dual_source_code_settings_merge_combines_cli_base_and_host_overlay() {
+        let temp = tempfile::tempdir().unwrap();
+        let cli_settings = temp.path().join("cli-settings.json");
+        let host_settings = temp.path().join("host-settings.json");
+        let target_settings = temp.path().join("target-settings.json");
+        let baseline = temp.path().join("synced-code-settings.json");
+
+        fs::write(
+            &cli_settings,
+            serde_json::to_vec_pretty(&json!({
+                "enabledPlugins": {
+                    "rainy-window@claude-code-themes": true,
+                    "github@claude-plugins-official": false
+                },
+                "permissions": {
+                    "allow": ["Bash(git *)"],
+                    "deny": ["Read(./.env)"],
+                    "defaultMode": "default"
+                },
+                "statusLine": { "type": "command", "command": "bash ~/.claude/statusline.sh" },
+                "effortLevel": "high",
+                "env": {
+                    "ANTHROPIC_BASE_URL": "https://relay.example.com",
+                    "ANTHROPIC_AUTH_TOKEN": "cli-secret",
+                    "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus",
+                    "ANTHROPIC_DEFAULT_OPUS_MODEL_NAME": "claude-opus",
+                    "HTTPS_PROXY": "http://127.0.0.1:1082",
+                    "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS": "1",
+                    "MCP_TIMEOUT": "5000",
+                    "CLAUDE_CODE_AUTO_MODE_SERVER": "0"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        fs::write(
+            &host_settings,
+            serde_json::to_vec_pretty(&json!({
+                "claudeDesktopLocal": { "codeShareHome": false },
+                "effortLevel": "xhigh",
+                "permissions": { "defaultMode": "auto" },
+                "statusLine": { "type": "command", "command": "/Applications/magpie.app/Contents/MacOS/magpie statusline" },
+                "env": {
+                    "ANTHROPIC_BASE_URL": "http://127.0.0.1:3425",
+                    "CLAUDE_CODE_AUTO_MODE_MODEL": "joycode/deepseek-v4.1-flash[1m]"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        merge_code_settings(Some(&cli_settings), &host_settings, &target_settings, &baseline).unwrap();
+        let merged: Value = serde_json::from_slice(&fs::read(&target_settings).unwrap()).unwrap();
+        // CLI 非路由配置应被带入
+        assert_eq!(merged["enabledPlugins"]["rainy-window@claude-code-themes"], true);
+        assert_eq!(merged["enabledPlugins"]["github@claude-plugins-official"], false);
+        assert_eq!(merged["permissions"]["allow"], json!(["Bash(git *)"]));
+        assert_eq!(merged["permissions"]["deny"], json!(["Read(./.env)"]));
+        assert_eq!(merged["env"]["CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS"], "1");
+        assert_eq!(merged["env"]["MCP_TIMEOUT"], "5000");
+        assert_eq!(merged["env"]["CLAUDE_CODE_AUTO_MODE_SERVER"], "0");
+        // 同名非路由键以宿主（Magpie）覆盖层为准，不误报冲突
+        assert_eq!(merged["effortLevel"], "xhigh");
+        assert_eq!(merged["permissions"]["defaultMode"], "auto");
+        assert_eq!(
+            merged["statusLine"]["command"],
+            "/Applications/magpie.app/Contents/MacOS/magpie statusline"
+        );
+        assert_eq!(merged["env"]["CLAUDE_CODE_AUTO_MODE_MODEL"], "joycode/deepseek-v4.1-flash[1m]");
+        // 两边的路由/代理/默认模型名称键全部被过滤
+        assert!(merged["env"].get("ANTHROPIC_BASE_URL").is_none());
+        assert!(merged["env"].get("ANTHROPIC_AUTH_TOKEN").is_none());
+        assert!(merged["env"].get("ANTHROPIC_DEFAULT_OPUS_MODEL").is_none());
+        assert!(merged["env"].get("ANTHROPIC_DEFAULT_OPUS_MODEL_NAME").is_none());
+        assert!(merged["env"].get("HTTPS_PROXY").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_shared_assets_symlinks_dynamically_backs_up_existing_and_repairs_stale_links() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home-user");
+        let cli_dir = home.join(".claude");
+        let code_dir = home.join(".claude-desktop-local/claude-code");
+        fs::create_dir_all(cli_dir.join("skills/my-skill")).unwrap();
+        fs::write(cli_dir.join("skills/my-skill/SKILL.md"), "# skill").unwrap();
+        fs::create_dir_all(cli_dir.join("plugins")).unwrap();
+        fs::write(cli_dir.join("plugins/installed.json"), "{}").unwrap();
+        fs::write(cli_dir.join("CLAUDE.md"), "# rules").unwrap();
+        fs::write(home.join(".claude.json"), r#"{"mcpServers":{"context7":{}}}"#).unwrap();
+
+        // 模拟新机器首次独立启动时已创建的空 plugins/、空 .claude.json 以及一个指向旧用户名的过期软链
+        fs::create_dir_all(code_dir.join("plugins")).unwrap();
+        fs::write(code_dir.join("plugins/empty-marker"), "old").unwrap();
+        fs::write(code_dir.join(".claude.json"), "{}").unwrap();
+        std::os::unix::fs::symlink("/nonexistent/other-user/.claude/skills", code_dir.join("skills")).unwrap();
+
+        sync_cli_shared_assets(&home, &code_dir).unwrap();
+
+        // 存在的源资产全部正确软链到当前 home
+        assert_eq!(fs::read_link(code_dir.join("skills")).unwrap(), cli_dir.join("skills"));
+        assert_eq!(fs::read_link(code_dir.join("plugins")).unwrap(), cli_dir.join("plugins"));
+        assert_eq!(fs::read_link(code_dir.join("CLAUDE.md")).unwrap(), cli_dir.join("CLAUDE.md"));
+        assert_eq!(fs::read_link(code_dir.join(".claude.json")).unwrap(), home.join(".claude.json"));
+        // 不存在的 CLI 目录（如 agents / commands）不创建悬空软链
+        assert!(fs::symlink_metadata(code_dir.join("agents")).is_err());
+        assert!(fs::symlink_metadata(code_dir.join("commands")).is_err());
+        // 被替换前的真实 plugins/ 与 .claude.json 已自动备份保留
+        let backups_root = code_dir.join("backups");
+        let backup_dirs: Vec<_> = fs::read_dir(&backups_root)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .collect();
+        assert_eq!(backup_dirs.len(), 1);
+        assert!(backup_dirs[0].join("plugins/empty-marker").is_file());
+        assert!(backup_dirs[0].join(".claude.json").is_file());
+
+        // 二次调用应完全幂等，不产生多余备份
+        sync_cli_shared_assets(&home, &code_dir).unwrap();
+        assert_eq!(fs::read_dir(&backups_root).unwrap().count(), 1);
     }
 
     #[test]

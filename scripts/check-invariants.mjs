@@ -137,10 +137,10 @@ export const PERSONAL_INVARIANTS = [
   },
   {
     id: "INV-CUSTOM-08",
-    title: "宿主 settings.json 非路由 Claude Code 偏好三方合并与启动期冲突报错",
+    title: "独立目录自动软链共享 CLI 资产及 CLI+宿主 settings.json 双源三方合并与启动期冲突报错",
     file: "crates/claude-local/src/backend.rs",
-    mustContain: ["fn merge_host_code_settings", "fn sync_host_code_settings", "TARGET_CODE_SETTINGS_FORBIDDEN_ENV_KEYS"],
-    fix: "检查 crates/claude-local/src/backend.rs 的 merge_host_code_settings / sync_host_code_settings 及其在 launch 中的调用。",
+    mustContain: ["fn sync_cli_shared_assets", "fn merge_code_settings", "fn sync_host_code_settings", "TARGET_CODE_SETTINGS_FORBIDDEN_ENV_KEYS"],
+    fix: "检查 crates/claude-local/src/backend.rs 的 sync_cli_shared_assets / merge_code_settings / sync_host_code_settings 及其在 launch 中的调用。",
   },
   {
     id: "INV-FORK-01",
