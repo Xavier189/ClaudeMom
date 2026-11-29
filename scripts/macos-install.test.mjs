@@ -3,7 +3,12 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { buildCleanAppEnv, cleanupTargetBundles, findRunningClaudeAppProcesses } from "./macos-install.mjs";
+import {
+  buildCleanAppEnv,
+  cleanupTargetBundles,
+  copyStateSnapshotExcludingBackups,
+  findRunningClaudeAppProcesses,
+} from "./macos-install.mjs";
 
 test("findRunningClaudeAppProcesses matches real Claude / ClaudeMom app binaries only", () => {
   const samplePs = [
@@ -53,5 +58,22 @@ test("cleanupTargetBundles removes staged macOS app and dmg artifacts", () => {
     assert.equal(fs.existsSync(dmgFile), false);
   } finally {
     fs.rmSync(fakeRoot, { recursive: true, force: true });
+  }
+});
+
+test("copyStateSnapshotExcludingBackups copies config state but skips backups dir", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "claudemom-snap-test-"));
+  try {
+    const home = path.join(tmp, "home");
+    const snap = path.join(tmp, "snap");
+    fs.mkdirSync(path.join(home, "backups", "Old.app"), { recursive: true });
+    fs.writeFileSync(path.join(home, "settings.json"), '{"ok":true}');
+    fs.writeFileSync(path.join(home, "backups", "Old.app", "stub"), "x");
+
+    copyStateSnapshotExcludingBackups(home, snap);
+    assert.equal(fs.existsSync(path.join(snap, "settings.json")), true);
+    assert.equal(fs.existsSync(path.join(snap, "backups")), false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

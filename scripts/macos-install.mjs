@@ -90,8 +90,25 @@ export function unregisterBackupAppBundles(backupsDir) {
   if (!fs.existsSync(backupsDir)) return;
   for (const entry of fs.readdirSync(backupsDir, { withFileTypes: true })) {
     if (entry.isDirectory() && entry.name.endsWith(".app")) {
-      unregisterBundle(path.join(backupsDir, entry.name));
+      const appPath = path.join(backupsDir, entry.name);
+      unregisterBundle(appPath);
+      const zipPath = `${appPath}.zip`;
+      if (!fs.existsSync(zipPath)) {
+        archiveAppToZip(appPath, zipPath);
+      }
+      fs.rmSync(appPath, { recursive: true, force: true });
     }
+  }
+}
+
+/** 备份配置目录至快照路径，跳过 backups/ 避免嵌套复制历史应用包导致 LaunchServices 重复注册。 */
+export function copyStateSnapshotExcludingBackups(claudeHome, stateBackupPath) {
+  fs.mkdirSync(stateBackupPath, { recursive: true, mode: 0o700 });
+  for (const entry of fs.readdirSync(claudeHome, { withFileTypes: true })) {
+    if (entry.name === "backups") continue;
+    const src = path.join(claudeHome, entry.name);
+    const dest = path.join(stateBackupPath, entry.name);
+    execFileSync("/usr/bin/ditto", [src, dest], { stdio: "inherit" });
   }
 }
 
@@ -171,7 +188,7 @@ export function backupAndInstallApp(stagedBundle, options = {}) {
   let stateBackupPath = null;
   if (fs.existsSync(claudeHome)) {
     stateBackupPath = path.join(snapshotsDir, stateBackupName);
-    execFileSync("/usr/bin/ditto", [claudeHome, stateBackupPath], { stdio: "inherit" });
+    copyStateSnapshotExcludingBackups(claudeHome, stateBackupPath);
   }
 
   const tempStage = fs.mkdtempSync(path.join(path.dirname(targetApp), ".claudemom-install."));
@@ -218,7 +235,7 @@ export function backupAndInstallApp(stagedBundle, options = {}) {
 }
 
 export function launchCleanApp(bundlePath = DEFAULT_TARGET_APP) {
-  spawn("open", ["-n", bundlePath], {
+  spawn("open", [bundlePath], {
     detached: true,
     stdio: "ignore",
     env: buildCleanAppEnv(),

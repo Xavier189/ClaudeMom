@@ -28,11 +28,12 @@ import { fileURLToPath } from "node:url";
 import { ConnectorError, connectorRecord, createConnectorService } from "./connectors.mjs";
 import { createConversationService } from "./conversation-service.mjs";
 import { isPatchedStartupAsset, startupAssets } from "./scripts/patch-dictation-start.mjs";
-import { createGatewayStreamParser, createStateStore, gatewayBody, gatewayHttpError, gatewayModel, gatewayTarget, isLocalNetworkHost, isPrivateFile, mergePoolModels, modelList, modelSelectors, modelWindow, normalizeCurrentUserAccess, opencodeSessionHeaders, planProfile, requestSessionId, runtimeConfig } from "./runtime.mjs";
+import { createGatewayStreamParser, createStateStore, gatewayBody, gatewayHttpError, gatewayModel, gatewayTarget, isLocalNetworkHost, isPrivateFile, mergePoolModels, modelList, modelSelectors, modelWindow, normalizeCurrentUserAccess, opencodeSessionHeaders, planProfile, requestSessionId, runtimeConfig, sanitizeJsonValue } from "./runtime.mjs";
 import { createOfficialAssets, loadCoworkSystemPrompt } from "./official-assets.mjs";
 import { EXTENSION_PREFIX, createExtensions } from "./extensions.mjs";
 import { DIRECTORY_MARKETPLACE, installablePlugin, installedDirectoryRecord, libraryItem, pluginRecord, pluginRepository, zipSubtree } from "./plugins.mjs";
 import { createBlobStore, createProjectApi, withProjectContext, withProjectMessages } from "./projects.mjs";
+import { createMemoryApi, createMemoryStore, withMemoryContext } from "./memory.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const runtime = runtimeConfig();
@@ -474,6 +475,31 @@ function firstUserText(value, depth = 0) {
   return "";
 }
 
+const DEFAULT_CORS_ALLOW_HEADERS = "authorization, content-type, anthropic-version, anthropic-beta, x-api-key, x-organization-uuid, connect-protocol-version";
+const ASCII_HEADER_LIST_RE = /^[A-Za-z0-9!#$%&'*+.^_`|~,\s-]+$/;
+
+function corsHeadersForRequest(req, { includePreflight = false } = {}) {
+  const origin = typeof req?.headers?.origin === "string" && DESKTOP_WEB_ORIGINS.has(req.headers.origin)
+    ? req.headers.origin
+    : null;
+  if (!origin) return {};
+  const headers = {
+    "access-control-allow-origin": origin,
+    "access-control-allow-credentials": "true",
+    vary: "Origin",
+  };
+  if (includePreflight) {
+    const requested = typeof req.headers["access-control-request-headers"] === "string" &&
+      ASCII_HEADER_LIST_RE.test(req.headers["access-control-request-headers"])
+      ? req.headers["access-control-request-headers"]
+      : DEFAULT_CORS_ALLOW_HEADERS;
+    headers["access-control-allow-methods"] = "GET, POST, PUT, PATCH, DELETE, OPTIONS";
+    headers["access-control-allow-headers"] = requested;
+    headers["access-control-max-age"] = "600";
+  }
+  return headers;
+}
+
 function json(res, obj, code = 200, extraHeaders = {}) {
   const body = JSON.stringify(obj);
   res.writeHead(code, {
@@ -536,11 +562,23 @@ const NOTIFICATION_SETTINGS = new Map();
 const INSTALLED_PLUGINS = new Map(); // 插件 id → 安装时的目录记录
 const CONNECTORS = new Map(); // 连接器 uuid → 记录（见 connectors.mjs）
 const PROJECTS = new Map(); // 项目 uuid → 记录（见 projects.mjs）
+const LOCAL_SETTINGS = {
+  account: {},
+  accountSettings: {},
+  accountProfile: {},
+  orgSettings: {},
+  memorySettings: {},
+  reflectionsSettings: {},
+  coworkSettings: {},
+  userSettings: {},
+  memoryData: {},
+  privacyConsents: {},
+};
 let DEVICE_ROW = null; // Code 模式注册的设备行 {id, k, ...}
 const stateStore = createStateStore(STATE_FILE, CONV_STATE, NOTIFICATION_SETTINGS, (warning) => {
   persistenceWarning = warning;
   console.error(warning);
-}, INSTALLED_PLUGINS, CONNECTORS, PROJECTS);
+}, INSTALLED_PLUGINS, CONNECTORS, PROJECTS, LOCAL_SETTINGS);
 const projectApi = createProjectApi({
   projects: PROJECTS,
   // 项目知识的正文和上传的文件放在状态文件旁边，不进状态文件。
@@ -553,6 +591,80 @@ const projectApi = createProjectApi({
   json,
   readBody,
   decodeJsonBody,
+});
+
+function completeWithGateway({ system, user, model, maxTokens = 2048 }) {
+  return new Promise((resolve, reject) => {
+    let target;
+    try {
+      target = gatewayTarget(runtime, "/v1/messages");
+    } catch (err) {
+      return reject(err);
+    }
+    const resolvedModel = gatewayModel(runtime, model || runtime.smallModel || runtime.model);
+    const payload = JSON.stringify({
+      model: resolvedModel,
+      max_tokens: maxTokens,
+      stream: false,
+      thinking: { type: "disabled" },
+      ...(system ? { system } : {}),
+      messages: [{ role: "user", content: user }],
+    });
+    const greq = gatewayRequest(
+      target,
+      {
+        hostname: target.hostname,
+        port: target.port || (target.protocol === "https:" ? 443 : 80),
+        path: target.pathname + target.search,
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "content-length": Buffer.byteLength(payload),
+          "x-api-key": runtime.key,
+          authorization: `Bearer ${runtime.key}`,
+          "anthropic-version": "2023-06-01",
+          ...opencodeSessionHeaders(target, () => null),
+        },
+        timeout: 25000,
+      },
+      (gres) => {
+        const chunks = [];
+        let size = 0;
+        gres.on("data", (c) => { if (size < 256 * 1024) { chunks.push(c); size += c.length; } });
+        gres.on("end", () => {
+          const buf = Buffer.concat(chunks);
+          if (gres.statusCode < 200 || gres.statusCode >= 300) {
+            return reject(new Error(gatewayHttpError(gres.statusCode, buf)));
+          }
+          try {
+            const data = JSON.parse(buf.toString("utf8"));
+            const text = Array.isArray(data?.content)
+              ? data.content.filter((b) => b?.type === "text" && typeof b.text === "string").map((b) => b.text).join("")
+              : typeof data?.completion === "string" ? data.completion : "";
+            resolve(text);
+          } catch (err) {
+            reject(err);
+          }
+        });
+        gres.on("error", reject);
+      },
+    );
+    greq.on("timeout", () => greq.destroy(new Error("Memory gateway request timed out")));
+    greq.on("error", reject);
+    greq.end(payload);
+  });
+}
+
+const memoryStore = createMemoryStore(STATE_FILE ? path.join(path.dirname(STATE_FILE), "memory") : "");
+const memoryApi = createMemoryApi({
+  store: memoryStore,
+  complete: completeWithGateway,
+  isEnabled: () => memorySettings().memory_mode !== "off",
+  isSensitiveAllowed: () => LOCAL_SETTINGS.privacyConsents?.["memory.sensitive_info"] === "CONSENT_DECISION_OPT_IN",
+  log,
+  readBody,
+  decodeJsonBody,
+  json,
 });
 
 function ensureConv(uuid) {
@@ -584,6 +696,21 @@ const conversationService = createConversationService({
   request: (target, options, callback) => gatewayRequest(target, options, callback),
   projectContext: (conv) => projectApi.context(conv.project_uuid),
   hasProject: (uuid) => projectApi.has(uuid),
+  memoryContext: (conv) => {
+    const project = conv.project_uuid ? PROJECTS.get(conv.project_uuid) : null;
+    if (project && project.memory_general_enabled === false) return "";
+    return memoryApi.promptContext();
+  },
+  onTurnComplete: ({ conv, turn }) => {
+    const project = conv.project_uuid ? PROJECTS.get(conv.project_uuid) : null;
+    if (project && project.memory_general_enabled === false) return;
+    memoryApi.scheduleAutoExtract({
+      conversationId: conv.uuid,
+      prompt: turn.prompt,
+      reply: turn.text,
+      model: turn.model,
+    });
+  },
 });
 
 function pushMessage(conv, msg) {
@@ -633,11 +760,85 @@ const FAKE_ACCOUNT = {
 
 const LOCAL_MEMBERSHIP_ID = "11111111-2222-4333-8444-555555555556";
 
+function effectiveOrg() {
+  const saved = LOCAL_SETTINGS.orgSettings || {};
+  return {
+    ...ORG,
+    ...saved,
+    settings: {
+      ...ORG.settings,
+      ...(saved.settings && typeof saved.settings === "object" ? saved.settings : {}),
+    },
+  };
+}
+
+function effectiveAccountSettings(base = {}) {
+  const saved = LOCAL_SETTINGS.accountSettings || {};
+  const baseObj = base && typeof base === "object" && !Array.isArray(base) ? base : {};
+  const merged = {
+    ...baseObj,
+    ...ACCOUNT.settings,
+    ...saved,
+  };
+  const baseMcp = baseObj.enabled_mcp_tools && typeof baseObj.enabled_mcp_tools === "object" ? baseObj.enabled_mcp_tools : {};
+  const acctMcp = ACCOUNT.settings?.enabled_mcp_tools && typeof ACCOUNT.settings.enabled_mcp_tools === "object" ? ACCOUNT.settings.enabled_mcp_tools : {};
+  const savedMcp = saved.enabled_mcp_tools && typeof saved.enabled_mcp_tools === "object" ? saved.enabled_mcp_tools : {};
+  if (Object.keys(baseMcp).length || Object.keys(acctMcp).length || Object.keys(savedMcp).length) {
+    const nextMcp = { ...baseMcp, ...acctMcp, ...savedMcp };
+    for (const [k, v] of Object.entries(nextMcp)) {
+      if (v === null) delete nextMcp[k];
+    }
+    merged.enabled_mcp_tools = nextMcp;
+  }
+  return merged;
+}
+
+function savedAccountFields() {
+  const saved = LOCAL_SETTINGS.account || {};
+  return {
+    fullName: typeof saved.full_name === "string" ? saved.full_name : ACCOUNT.name,
+    preferredName: typeof saved.display_name === "string" ? saved.display_name : ACCOUNT.name,
+    ageVerified: typeof saved.age_is_verified === "boolean" ? saved.age_is_verified : true,
+  };
+}
+
+function mergeSettingsPatch(target, patch) {
+  const clean = sanitizeJsonValue(patch);
+  if (!clean || typeof clean !== "object" || Array.isArray(clean)) return target;
+  const next = { ...target };
+  for (const [key, value] of Object.entries(clean)) {
+    if (value && typeof value === "object" && !Array.isArray(value) &&
+        ["enabled_mcp_tools", "features_viewed", "entries", "settings"].includes(key)) {
+      const prev = next[key] && typeof next[key] === "object" && !Array.isArray(next[key]) ? next[key] : {};
+      const merged = { ...prev, ...value };
+      if (key === "enabled_mcp_tools") {
+        for (const [k, v] of Object.entries(merged)) {
+          if (v === null) delete merged[k];
+        }
+      }
+      next[key] = merged;
+    } else {
+      next[key] = value;
+    }
+  }
+  return next;
+}
+
+function readMockTemplate(slug, synthetic) {
+  const f = path.join(POC_MOCK, "api", `${slug}.json`);
+  if (!dataManaged && fs.existsSync(f)) {
+    try {
+      return JSON.parse(fs.readFileSync(f, "utf8"));
+    } catch {}
+  }
+  return synthetic;
+}
+
 function localMembership() {
   return {
     uuid: LOCAL_MEMBERSHIP_ID,
     organization_uuid: ORG.uuid,
-    organization: ORG,
+    organization: effectiveOrg(),
     role: "admin",
     status: "active",
     seat_tier: "full_member",
@@ -649,24 +850,30 @@ function localMembership() {
 }
 
 function fakeAccount() {
+  const org = effectiveOrg();
   const membership = localMembership();
+  const { fullName, preferredName, ageVerified } = savedAccountFields();
   return {
     ...FAKE_ACCOUNT,
     tagged_id: `acct_${ACCOUNT.uuid}`,
     email_address: ACCOUNT.email,
-    display_name: ACCOUNT.name,
+    name: fullName,
+    full_name: fullName,
+    display_name: preferredName,
     created_at: "2026-01-01T00:00:00Z",
     updated_at: "2026-01-01T00:00:00Z",
     is_verified: true,
-    age_is_verified: true,
+    age_is_verified: ageVerified,
     is_anonymous: false,
     onboarding_complete: true,
+    organization: org,
     workspace_memberships: [membership],
     invites: [],
     never_accepted_legal_document_types: [],
     accepted_clickwrap_versions: {},
-    display_avatar: null,
-    settings: { ...ACCOUNT.settings },
+    avatar_image_url: LOCAL_SETTINGS.accountProfile?.avatar_image_url ?? null,
+    display_avatar: LOCAL_SETTINGS.accountProfile?.display_avatar ?? null,
+    settings: effectiveAccountSettings(),
     memberships: [membership],
     memberships_incomplete: false,
   };
@@ -674,14 +881,15 @@ function fakeAccount() {
 
 function localAccount(source = {}) {
   const account = source && typeof source === "object" && !Array.isArray(source) ? source : {};
+  const org = effectiveOrg();
   const normalized = {
     ...account,
     ...fakeAccount(),
-    settings: { ...(account.settings || {}), ...ACCOUNT.settings },
+    settings: effectiveAccountSettings(account.settings),
   };
   const membership = localMembership();
   normalized.organization_uuid = ORG.uuid;
-  normalized.organization = ORG;
+  normalized.organization = org;
   normalized.plan_type = plan.plan;
   normalized.plan = plan.plan;
   normalized.tier = plan.plan;
@@ -701,6 +909,7 @@ function localAccount(source = {}) {
 
 function normalizeLocalIdentity(source = {}) {
   const payload = source && typeof source === "object" && !Array.isArray(source) ? source : {};
+  const org = effectiveOrg();
   const membership = localMembership();
   const account = localAccount(payload.account);
   const user = localAccount(payload.user || payload.account);
@@ -708,34 +917,38 @@ function normalizeLocalIdentity(source = {}) {
     ...payload,
     account,
     user,
-    organization: ORG,
-    activeOrganization: ORG,
-    organizations: [ORG],
+    organization: org,
+    activeOrganization: org,
+    organizations: [org],
     memberships: [membership],
     resolved_org_uuid: ORG.uuid,
     org_uuid: ORG.uuid,
     active_org_uuid: ORG.uuid,
     organization_uuid: ORG.uuid,
-    locale: runtime.localization ? "zh-Hans" : (payload.locale || "en-US"),
+    locale: LOCAL_SETTINGS.accountProfile?.locale || (runtime.localization ? "zh-Hans" : (payload.locale || "en-US")),
   };
 }
 
 function normalizeAccountProfile(source = {}) {
   const profile = source && typeof source === "object" && !Array.isArray(source) ? source : {};
+  const org = effectiveOrg();
+  const membership = localMembership();
+  const { fullName, preferredName } = savedAccountFields();
   return {
     ...profile,
+    ...(LOCAL_SETTINGS.accountProfile || {}),
     account: localAccount(profile.account),
-    organization: ORG,
+    organization: org,
     organization_uuid: ORG.uuid,
-    activeOrganization: ORG,
+    activeOrganization: org,
     resolved_org_uuid: ORG.uuid,
-    display_name: ACCOUNT.name,
-    full_name: ACCOUNT.name,
+    display_name: preferredName,
+    full_name: fullName,
     email_address: ACCOUNT.email,
-    locale: runtime.localization ? "zh-Hans" : (profile.locale || "en-US"),
-    membership: localMembership(),
-    memberships: [localMembership()],
-    workspace_memberships: [localMembership()],
+    locale: LOCAL_SETTINGS.accountProfile?.locale || (runtime.localization ? "zh-Hans" : (profile.locale || "en-US")),
+    membership,
+    memberships: [membership],
+    workspace_memberships: [membership],
   };
 }
 
@@ -772,7 +985,7 @@ function localBootstrap() {
     ...modelSelectors(runtime),
     memory_mode: "melange",
     classic_mode_available: false,
-    melange_available: false,
+    melange_available: true,
     claude_ai_available_models: { models: runtime.models.map((model) => ({ model_id: model, minimum_tier: "free" })) },
     personalized_greeting: null,
     hold_notice: null,
@@ -860,14 +1073,35 @@ function allowProjectImages(result, template) {
   };
 }
 
+// 托管模式下补全录制模板（免费账号 a4ced7f85b）中锁死为 false 的纯本地 Web GrowthBook 门控：
+// - 520984675 (chilling_sloth_multi)：Code 多会话/多栏桌面体验
+// - 1709592054 (autoModeCode)：Code 自动模式门控
+// - 4112513247 (frontend_preview_external_domains)：内置浏览器外站浏览与 URL 地址栏（缺失会降级为 legacyPreview、无地址栏）
+// - 1658632017 / 1868684740 / 3625719812 (yukon_silver_thinking / settings / folders)：Cowork 思考模式、设置页与多目录选择
+const LOCAL_WEB_CODE_FEATURE_IDS = ["520984675", "1709592054"];
+const LOCAL_WEB_COWORK_FEATURE_IDS = ["4112513247", "1658632017", "1868684740", "3625719812"];
+function enableLocalWebFeatures(result, template) {
+  if (!runtime.managed || !template?.org_growthbook?.features || !result.org_growthbook?.features) return;
+  const overrides = Object.fromEntries([
+    ...LOCAL_WEB_CODE_FEATURE_IDS.map((id) => [id, { defaultValue: true }]),
+    ...LOCAL_WEB_COWORK_FEATURE_IDS.map((id) => [id, { defaultValue: runtime.cowork }]),
+  ]);
+  result.org_growthbook = {
+    ...result.org_growthbook,
+    features: { ...result.org_growthbook.features, ...overrides },
+  };
+}
+
 let resolvedBootstrapCache;
-// 主页问候语里带着称呼：模板里是「Local User」（脱敏时换的），按设置里的用户名换掉。
+// 主页问候语里带着称呼：模板里是「Local User」（脱敏时换的），按设置或个人资料里的称呼换掉。
 const TEMPLATE_DISPLAY_NAME = "Local User";
-function withDisplayName(value) {
-  if (displayName === TEMPLATE_DISPLAY_NAME) return value;
-  if (typeof value === "string") return value.split(TEMPLATE_DISPLAY_NAME).join(displayName);
-  if (Array.isArray(value)) return value.map(withDisplayName);
-  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, withDisplayName(item)]));
+function withDisplayName(value, activeName = savedAccountFields().preferredName || displayName) {
+  if (activeName === TEMPLATE_DISPLAY_NAME) return value;
+  if (typeof value === "string") return value.split(TEMPLATE_DISPLAY_NAME).join(activeName);
+  if (Array.isArray(value)) return value.map((item) => withDisplayName(item, activeName));
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, withDisplayName(item, activeName)]));
+  }
   return value;
 }
 
@@ -887,16 +1121,20 @@ function resolvedBootstrap() {
   };
   // 录制账号自己的状态，不属于本地模式：身份验证待办（hold_notice）会让 Claude 弹「完成验证以继续」、拦掉回复。
   result.hold_notice = null;
-  result.personalized_greeting = withDisplayName(result.personalized_greeting);
+  result.personalized_greeting = withDisplayName(result.personalized_greeting, savedAccountFields().preferredName || displayName);
   if (runtime.cowork) {
     result.system_prompts = { ...result.system_prompts, ...coworkSystemPrompts() };
     forceCowork(result, template);
   }
   enableLocalThemeRenderer(result);
   result.current_user_access = normalizeCurrentUserAccess(result.current_user_access, runtime);
+  if (!result.cowork_sysprompt_map || typeof result.cowork_sysprompt_map !== "object") {
+    result.cowork_sysprompt_map = {};
+  }
   if (!runtime.hubHome) useClassicHome(result, template);
   allowConnectorSignIn(result, template);
   allowProjectImages(result, template);
+  enableLocalWebFeatures(result, template);
   result.gated_messages = withProjectMessages(result.gated_messages);
   if (useOfficialShell) {
     // 模板里的 gated_imports 是录制时线上版本的分块清单，与本机外壳对不上：换成本机版本。
@@ -911,45 +1149,58 @@ function resolvedBootstrap() {
 // REST 侧的会话条目：拿录制文件里的第一条当模板，叠动态字段
 let REST_CONV_TEMPLATE = null;
 
-// 记忆（#43）：本地网关没有记忆合成，模型请求也不带记忆。这里只让设置页读写的形状对得上
-// （{} 会被 zod 判为缺 memory / controls / updated_at，报「无法保存记忆」），改动在本次运行内保留。
-let MEMORY_SETTINGS;
+// 记忆（#43 + 本地 Melange 扩展）：设置页按前端 Zod 契约读写并随 state.json 持久化；
+// Melange 记忆文件落盘在 <dataDir>/memory/，对话时自动注入并在每轮结束后后台提炼。
 function memorySettings() {
-  if (!MEMORY_SETTINGS) {
-    try {
-      if (!dataManaged) MEMORY_SETTINGS = JSON.parse(fs.readFileSync(path.join(POC_MOCK, "api", "memory_settings.json"), "utf8"));
-    } catch {}
-    MEMORY_SETTINGS ??= {
-      enabled_saffron: null, enabled_saffron_search: false, enabled_melange: null,
+  return {
+    ...readMockTemplate("memory_settings", {
+      enabled_saffron: null, enabled_saffron_search: false, enabled_melange: true,
       memory_mode: "melange", classic_mode_available: false,
-      melange_available: false, melange_imported_at: null,
-    };
-  }
-  return MEMORY_SETTINGS;
+      melange_available: true, melange_imported_at: null,
+    }),
+    ...(LOCAL_SETTINGS.memorySettings || {}),
+  };
 }
 /** memory_mode 按客户端乐观更新的同一套规则推算。 */
 function updateMemorySettings(body) {
   const settings = memorySettings();
   for (const key of ["enabled_saffron", "enabled_saffron_search", "enabled_melange"]) {
-    if (typeof body[key] === "boolean") settings[key] = body[key];
+    if (typeof body?.[key] === "boolean") settings[key] = body[key];
   }
-  if ("enabled_melange" in body) {
+  if (body && "enabled_melange" in body) {
     settings.memory_mode = body.enabled_melange === true ? "melange" : body.enabled_saffron === true ? "classic" : "off";
-  } else if ("enabled_saffron" in body && settings.memory_mode !== "melange") {
+  } else if (body && "enabled_saffron" in body && settings.memory_mode !== "melange") {
     settings.memory_mode = body.enabled_saffron === true ? "classic" : "off";
   }
-  if (body.clear_data === true) setMemoryControls(null);
+  LOCAL_SETTINGS.memorySettings = sanitizeJsonValue(settings) ?? {};
+  if (body?.clear_data === true) {
+    setMemoryControls(null);
+    memoryApi.clear();
+  }
+  stateStore.flush();
   return settings;
 }
-const MEMORY = {
+const DEFAULT_MEMORY = {
   memory: "", controls: null, updated_at: null,
   controls_version: null, project_import: null, project_memory_mode: null,
 };
-function setMemoryControls(controls) {
-  MEMORY.controls = controls?.length ? controls : null;
-  MEMORY.memory = (controls ?? []).map((c) => `- ${c}`).join("\n");
-  MEMORY.controls_version = controls ? crypto.randomUUID() : null;
-  MEMORY.updated_at = controls ? now() : null;
+function currentMemory() {
+  return {
+    ...DEFAULT_MEMORY,
+    ...(LOCAL_SETTINGS.memoryData || {}),
+  };
+}
+function setMemoryControls(controls, extra = {}) {
+  const next = {
+    ...currentMemory(),
+    controls: controls?.length ? controls : null,
+    memory: (controls ?? []).map((c) => `- ${c}`).join("\n"),
+    controls_version: controls ? crypto.randomUUID() : null,
+    updated_at: controls ? now() : null,
+    ...extra,
+  };
+  LOCAL_SETTINGS.memoryData = sanitizeJsonValue(next) ?? {};
+  return next;
 }
 
 function restTime(value, fallback) {
@@ -1118,6 +1369,138 @@ function generateSessionTitle(rawText, requestedModel, emptyFallback, callback, 
   greq.end(payload);
 }
 
+function extractMultipartFile(contentType, raw) {
+  const match = String(contentType || "").match(/boundary=(?:"([^"]+)"|([^;\s]+))/i);
+  const boundary = match?.[1] || match?.[2];
+  if (!boundary || !raw?.length) return null;
+  const delim = Buffer.from(`--${boundary}`);
+  let pos = raw.indexOf(delim);
+  while (pos >= 0) {
+    const start = pos + delim.length;
+    if (raw.subarray(start, start + 2).equals(Buffer.from("--"))) break;
+    const headerStart = raw.subarray(start, start + 2).equals(Buffer.from("\r\n")) ? start + 2 : start;
+    const headerEnd = raw.indexOf(Buffer.from("\r\n\r\n"), headerStart);
+    if (headerEnd < 0) break;
+    const headers = raw.subarray(headerStart, headerEnd).toString("utf8");
+    const nextPos = raw.indexOf(delim, headerEnd + 4);
+    if (nextPos < 0) break;
+    const bodyEnd = raw.subarray(nextPos - 2, nextPos).equals(Buffer.from("\r\n")) ? nextPos - 2 : nextPos;
+    if (/\bname="file"/i.test(headers)) {
+      const mimeMatch = headers.match(/^content-type:\s*([^\r\n;]+)/im);
+      return { mime: (mimeMatch?.[1] || "image/png").trim().toLowerCase(), data: raw.subarray(headerEnd + 4, bodyEnd) };
+    }
+    pos = nextPos;
+  }
+  return null;
+}
+
+function currentUserSettingsResponse() {
+  const base = readMockTemplate("claude_code_user_settings", {
+    userId: ACCOUNT.uuid,
+    version: 1,
+    lastModified: "2026-01-01T00:00:00Z",
+    checksum: "local-1",
+    content: { entries: {} },
+  });
+  const saved = LOCAL_SETTINGS.userSettings || {};
+  const entries = {
+    ...(base.content?.entries || {}),
+    ...(saved.entries || {}),
+  };
+  return {
+    uuid: ORG.uuid,
+    userId: ACCOUNT.uuid,
+    version: saved.version ?? base.version ?? 1,
+    lastModified: saved.lastModified ?? base.lastModified ?? "2026-01-01T00:00:00Z",
+    checksum: saved.checksum ?? base.checksum ?? "local-1",
+    settings: saved.settings || {},
+    content: { entries },
+  };
+}
+
+// 内置浏览器外站读取策略检查（PreviewBlocklist）：
+// Desktop 在执行 read_page / get_page_text / screenshot 等工具前会调用这两个接口，
+// 响应缺少合法 category（category0..3）会被判为 bad_category 并报错
+// "Policy check temporarily unavailable; retry."。本地放行 category0，保留客户端侧内网/元数据校验。
+function handleBrowserExtensionPolicyCheck(req, res, url) {
+  if (req.method === "GET" && url.pathname === "/api/web/domain_info/browser_extension") {
+    const domain = String(url.searchParams.get("domain") || "").trim();
+    json(res, { domain, category: "category0", org_policy: null });
+    return true;
+  }
+  if (req.method === "POST" && url.pathname === "/api/web/url_hash_check/browser_extension") {
+    readBody(req, (raw) => {
+      let domain = "";
+      try {
+        const body = JSON.parse(raw.toString("utf8"));
+        if (typeof body?.url === "string" && body.url) {
+          domain = new URL(body.url).hostname;
+        }
+      } catch {}
+      json(res, { domain, category: "category0", org_policy: null });
+    });
+    return true;
+  }
+  return false;
+}
+
+function handleClaudeCodeUserSettings(req, res) {
+  if (req.method === "GET") {
+    const payload = currentUserSettingsResponse();
+    const etag = JSON.stringify(payload.checksum);
+    const ifNoneMatch = String(req.headers["if-none-match"] || "").trim();
+    if (ifNoneMatch && (ifNoneMatch === etag || ifNoneMatch === payload.checksum)) {
+      res.writeHead(304, { etag, "cache-control": "no-store" });
+      return res.end();
+    }
+    return json(res, payload, 200, { etag });
+  }
+  return readBody(req, (raw) => {
+    const patch = sanitizeJsonValue(decodeJsonBody(req, raw)) || {};
+    const current = currentUserSettingsResponse();
+    const incomingEntries = patch.content?.entries && typeof patch.content.entries === "object" && !Array.isArray(patch.content.entries)
+      ? patch.content.entries
+      : (patch.entries && typeof patch.entries === "object" && !Array.isArray(patch.entries) ? patch.entries : null);
+    const nextEntries = incomingEntries
+      ? { ...current.content.entries, ...incomingEntries }
+      : { ...current.content.entries };
+    for (const [k, v] of Object.entries(nextEntries)) {
+      if (v === null) delete nextEntries[k];
+    }
+    const nextVersion = (LOCAL_SETTINGS.userSettings.version ?? current.version ?? 1) + 1;
+    LOCAL_SETTINGS.userSettings = {
+      version: nextVersion,
+      lastModified: now(),
+      checksum: `local-${nextVersion}`,
+      entries: nextEntries,
+      settings: patch.settings && typeof patch.settings === "object" && !Array.isArray(patch.settings)
+        ? mergeSettingsPatch(LOCAL_SETTINGS.userSettings.settings || {}, patch.settings)
+        : (LOCAL_SETTINGS.userSettings.settings || {}),
+    };
+    stateStore.flush();
+    const payload = currentUserSettingsResponse();
+    return json(res, payload, 200, { etag: JSON.stringify(payload.checksum) });
+  });
+}
+
+function handlePersistedSettings(req, res, { storeKey, templateSlug, synthetic, unwrapKey, invalidateBootstrap = false }) {
+  const current = () => ({
+    ...(templateSlug ? readMockTemplate(templateSlug, synthetic) : synthetic),
+    ...(LOCAL_SETTINGS[storeKey] || {}),
+  });
+  if (req.method === "GET") return json(res, current());
+  return readBody(req, (raw) => {
+    const rawPatch = sanitizeJsonValue(decodeJsonBody(req, raw)) || {};
+    const patch = unwrapKey && rawPatch[unwrapKey] && typeof rawPatch[unwrapKey] === "object" && !Array.isArray(rawPatch[unwrapKey])
+      ? rawPatch[unwrapKey]
+      : rawPatch;
+    LOCAL_SETTINGS[storeKey] = mergeSettingsPatch(LOCAL_SETTINGS[storeKey] || {}, patch);
+    if (invalidateBootstrap) resolvedBootstrapCache = undefined;
+    stateStore.flush();
+    return json(res, current());
+  });
+}
+
 function mockApi(req, res, url) {
   const p = url.pathname.replace(/\/+$/, "");
   const method = req.method;
@@ -1154,30 +1537,152 @@ function mockApi(req, res, url) {
     return json(res, { ...base, data: merged });
   }
 
+  if (p === "/api/account" && (method === "GET" || method === "PUT" || method === "PATCH")) {
+    if (method === "GET") return jsonWithActiveOrg(res, localAccount(resolvedBootstrap().account));
+    return readBody(req, (raw) => {
+      const patch = sanitizeJsonValue(decodeJsonBody(req, raw)) || {};
+      if (typeof patch.full_name === "string") LOCAL_SETTINGS.account.full_name = patch.full_name;
+      else if (typeof patch.name === "string") LOCAL_SETTINGS.account.full_name = patch.name;
+      if (typeof patch.display_name === "string") LOCAL_SETTINGS.account.display_name = patch.display_name;
+      if (typeof patch.age_is_verified === "boolean") LOCAL_SETTINGS.account.age_is_verified = patch.age_is_verified;
+      if (patch.settings && typeof patch.settings === "object" && !Array.isArray(patch.settings)) {
+        LOCAL_SETTINGS.accountSettings = mergeSettingsPatch(LOCAL_SETTINGS.accountSettings || {}, patch.settings);
+      }
+      resolvedBootstrapCache = undefined;
+      stateStore.flush();
+      return jsonWithActiveOrg(res, localAccount(resolvedBootstrap().account));
+    });
+  }
+
+  if (p === "/api/account/settings" && (method === "GET" || method === "PATCH" || method === "PUT" || method === "POST")) {
+    if (method === "GET") return json(res, effectiveAccountSettings());
+    return readBody(req, (raw) => {
+      const rawPatch = sanitizeJsonValue(decodeJsonBody(req, raw)) || {};
+      const patch = rawPatch.settings && typeof rawPatch.settings === "object" && !Array.isArray(rawPatch.settings) &&
+        Object.keys(rawPatch).length === 1 ? rawPatch.settings : rawPatch;
+      LOCAL_SETTINGS.accountSettings = mergeSettingsPatch(LOCAL_SETTINGS.accountSettings || {}, patch);
+      resolvedBootstrapCache = undefined;
+      stateStore.flush();
+      return json(res, localAccount(resolvedBootstrap().account));
+    });
+  }
+
+  if (p === "/api/account_profile" && (method === "GET" || method === "PUT" || method === "PATCH" || method === "POST")) {
+    const profileTemplate = () => readMockTemplate("account_profile", {
+      work_function: "", conversation_preferences: null, cowork_global_instructions: null,
+      cowork_instructions_union: false, conversation_preferences_cloud_max_chars: 10000,
+      conversation_preferences_over_cloud_max_chars: false,
+      locale: runtime.localization ? "zh-Hans" : "en-US", onboarding_topics: [], science_fields: [],
+      avatar: null, pixel_avatar: null, avatar_image_url: null, display_avatar: null,
+    });
+    if (method === "GET") return jsonWithActiveOrg(res, normalizeAccountProfile(profileTemplate()));
+    return readBody(req, (raw) => {
+      const patch = sanitizeJsonValue(decodeJsonBody(req, raw)) || {};
+      if (typeof patch.full_name === "string") LOCAL_SETTINGS.account.full_name = patch.full_name;
+      if (typeof patch.display_name === "string") LOCAL_SETTINGS.account.display_name = patch.display_name;
+      const ignored = new Set([
+        "account", "organization", "activeOrganization", "organization_uuid", "resolved_org_uuid",
+        "membership", "memberships", "workspace_memberships", "email_address", "full_name", "display_name",
+      ]);
+      const next = { ...(LOCAL_SETTINGS.accountProfile || {}) };
+      for (const [k, v] of Object.entries(patch)) {
+        if (!ignored.has(k)) next[k] = v;
+      }
+      LOCAL_SETTINGS.accountProfile = next;
+      resolvedBootstrapCache = undefined;
+      stateStore.flush();
+      return jsonWithActiveOrg(res, normalizeAccountProfile(profileTemplate()));
+    });
+  }
+
+  if (p === "/api/account_avatar_image" && (method === "POST" || method === "DELETE")) {
+    if (method === "DELETE") {
+      LOCAL_SETTINGS.accountProfile = {
+        ...(LOCAL_SETTINGS.accountProfile || {}),
+        avatar_image_url: null,
+        display_avatar: null,
+      };
+      resolvedBootstrapCache = undefined;
+      stateStore.flush();
+      return json(res, { avatar_image_url: null, display_avatar: null });
+    }
+    return readBody(req, (raw) => {
+      const file = extractMultipartFile(req.headers["content-type"], raw);
+      const allowed = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp"]);
+      if (!file || !allowed.has(file.mime) || !file.data.length) {
+        return json(res, { error: { message: "Invalid avatar image upload" } }, 400);
+      }
+      if (file.data.length > 512 * 1024) {
+        return json(res, { error: { message: "Avatar image exceeds local storage limit" } }, 413);
+      }
+      const mime = file.mime === "image/jpg" ? "image/jpeg" : file.mime;
+      const urlData = `data:${mime};base64,${file.data.toString("base64")}`;
+      const displayAvatar = { type: "uploaded_image", url: urlData };
+      LOCAL_SETTINGS.accountProfile = {
+        ...(LOCAL_SETTINGS.accountProfile || {}),
+        avatar_image_url: urlData,
+        display_avatar: displayAvatar,
+      };
+      resolvedBootstrapCache = undefined;
+      stateStore.flush();
+      return json(res, { avatar_image_url: urlData, display_avatar: displayAvatar });
+    });
+  }
+
+  if (/\/reflections\/settings$/.test(p)) {
+    return handlePersistedSettings(req, res, {
+      storeKey: "reflectionsSettings",
+      templateSlug: "reflections_settings",
+      synthetic: { time_alert_daily_minutes: null, quiet_hours: null },
+    });
+  }
+  if (/\/user_settings$/.test(p)) {
+    return handleClaudeCodeUserSettings(req, res);
+  }
+  if (/^\/api\/organizations\/[^/]+\/cowork_settings$/.test(p)) {
+    return handlePersistedSettings(req, res, {
+      storeKey: "coworkSettings",
+      templateSlug: null,
+      synthetic: { cowork_enabled: runtime.cowork },
+      unwrapKey: "cowork_settings",
+      invalidateBootstrap: true,
+    });
+  }
+  if (memoryApi.handle(req, res, url)) return;
   if (/^\/api\/organizations\/[^/]+\/memory\/settings$/.test(p)) {
     if (method === "GET") return json(res, memorySettings());
-    return readBody(req, (raw) => json(res, updateMemorySettings(decodeJsonBody(req, raw))));
+    return readBody(req, (raw) => json(res, updateMemorySettings(sanitizeJsonValue(decodeJsonBody(req, raw)) || {})));
   }
   const memoryMatch = p.match(/^\/api\/organizations\/[^/]+\/memory(?:\/(controls|synthesize|reset))?$/);
   if (memoryMatch) {
-    if (method === "GET" || memoryMatch[1] === "synthesize") return json(res, MEMORY);
+    if (method === "GET" || memoryMatch[1] === "synthesize") return json(res, currentMemory());
+    if (method === "DELETE" || memoryMatch[1] === "reset") {
+      const next = setMemoryControls(null);
+      memoryApi.clear();
+      stateStore.flush();
+      return json(res, next);
+    }
     return readBody(req, (raw) => {
-      const body = decodeJsonBody(req, raw);
-      if (memoryMatch[1] === "controls" && Array.isArray(body.controls)) {
-        setMemoryControls(body.controls.filter((c) => typeof c === "string"));
-      } else if (memoryMatch[1] === "reset") {
-        setMemoryControls(null);
+      const body = sanitizeJsonValue(decodeJsonBody(req, raw)) || {};
+      const extra = "project_memory_mode" in body ? { project_memory_mode: body.project_memory_mode } : {};
+      if (Array.isArray(body.controls)) {
+        const next = setMemoryControls(body.controls.filter((c) => typeof c === "string"), extra);
+        stateStore.flush();
+        return json(res, next);
       }
-      json(res, MEMORY);
+      const next = currentMemory();
+      if (typeof body.memory === "string") next.memory = body.memory;
+      if ("project_memory_mode" in body) next.project_memory_mode = body.project_memory_mode;
+      next.updated_at = now();
+      next.controls_version ??= crypto.randomUUID();
+      LOCAL_SETTINGS.memoryData = sanitizeJsonValue(next) ?? {};
+      stateStore.flush();
+      return json(res, currentMemory());
     });
   }
 
   // 录制下来的真实接口形状（mock/api/*.json）
   const apiMap = [
-    [/\/reflections\/settings$/, "reflections_settings"],
-    [/\/user_settings$/, "claude_code_user_settings"],
-    [/\/mcp\/remote_servers_with_connection$/, "mcp_servers"],
-    [/^\/api\/account_profile$/, "account_profile"],
     [/\/trial_status$/, "trial_status"],
     [/\/skills\/list-skills$/, "skills"],
     [/\/experiences\/claude_web$/, "experiences"],
@@ -1189,34 +1694,16 @@ function mockApi(req, res, url) {
       const f = path.join(POC_MOCK, "api", `${slug}.json`);
       if (!dataManaged && fs.existsSync(f)) {
         try {
-          const data = JSON.parse(fs.readFileSync(f, "utf8"));
-          return slug === "account_profile"
-            ? jsonWithActiveOrg(res, normalizeAccountProfile(data))
-            : json(res, data);
+          return json(res, JSON.parse(fs.readFileSync(f, "utf8")));
         } catch {}
       }
       if (dataManaged) {
         const synthetic = {
-          reflections_settings: { time_alert_daily_minutes: null, quiet_hours: null },
-          claude_code_user_settings: {
-            userId: ACCOUNT.uuid, version: 1, lastModified: "2026-01-01T00:00:00Z",
-            checksum: "local-1", content: { entries: {} },
-          },
-          mcp_servers: [],
-          account_profile: {
-            work_function: "", conversation_preferences: null, cowork_global_instructions: null,
-            cowork_instructions_union: false, conversation_preferences_cloud_max_chars: 10000,
-            conversation_preferences_over_cloud_max_chars: false,
-            locale: runtime.localization ? "zh-Hans" : "en-US", onboarding_topics: [], science_fields: [],
-            avatar: null, pixel_avatar: null, avatar_image_url: null, display_avatar: null,
-          },
           trial_status: { eligible: false, in_trial: false, trial_status: null },
           skills: { skills: [] },
           experiences: { experiences: [], rules: { global: { rate_limit: null, cooldown: null }, placements: {}, tiers: {} } },
         };
-        return slug === "account_profile"
-          ? jsonWithActiveOrg(res, normalizeAccountProfile(synthetic[slug]))
-          : json(res, synthetic[slug]);
+        return json(res, synthetic[slug]);
       }
     }
   }
@@ -1253,12 +1740,26 @@ function forcedDesktopFeature(value) {
     features["1291166712"].on = runtime.computerUse;
     features["1291166712"].off = !runtime.computerUse;
     if (runtime.managed) {
-      // Claude Desktop v6.6395.0 内置浏览器 / Cowork 浏览器面板与 Bridge Computer Use 桌面门控。
-      for (const id of ["17519066", "3990395613", "2464731750"]) {
+      // Claude Desktop v6 内置浏览器 / Cowork 浏览器面板与 Bridge Computer Use 桌面门控。
+      // 1310399734 / 1856403889 为内置浏览器策略与敏感字段保护；3868149774 / 4137635339 为站点 UA 兼容与标签页聚焦。
+      for (const id of ["17519066", "3990395613", "2464731750", "1310399734", "1856403889", "3868149774", "4137635339"]) {
         features[id] = forcedDesktopFeature(runtime.cowork);
       }
       for (const id of ["4293378213", "2486083521", "36693946"]) {
         features[id] = forcedDesktopFeature(runtime.computerUse);
+      }
+      // 托管模式本地交互与性能桌面门控：
+      // - 4219913589 / 2812812313 / 1463346175：原地热回退（rewind_conversation）与未完成轮次原地撤回，避免杀 CLI 进程导致卡顿与主题/插件失效
+      // - 3035426859 / 3596818853：大 transcript 分片读取与子代理记录并发读取，减轻切会话主线程阻塞
+      // - 34744562：关闭主进程 stallWatchBeat 采样开销（官方 3P 强制开启）
+      // - 2115990222 / 2371478310 / 162211072 / 2120747855 / 3531779070：Artifacts 面板、Side Sessions、提示词建议与思考摘要
+      for (const id of [
+        "4219913589", "2812812313", "1463346175",
+        "3035426859", "3596818853", "34744562",
+        "2115990222", "2371478310",
+        "162211072", "2120747855", "3531779070",
+      ]) {
+        features[id] = forcedDesktopFeature(true);
       }
     }
     // 后台模式的 macOS 版本上限（Claude 内置默认 26.x，系统更新就提示「暂不支持」）。
@@ -1355,6 +1856,12 @@ function forcedDesktopFeature(value) {
     items: [], data: [], next_cursor: null, has_more: false, facets: null,
     pagination: { has_more: false, next_cursor: null, cursor: null },
   };
+  if (method === "GET" && /\/marketplaces\/(?:ghe|gitlab)-hostnames$/.test(p)) {
+    return json(res, { hostnames: [] });
+  }
+  if (method === "GET" && /\/plugins\/account-list-plugins$/.test(p)) {
+    return json(res, { plugins: [], has_more: false });
+  }
   if (/\/library(\/|$)/.test(p)) return json(res, pageShape);
   // Code 模式 OAuth：刷新 token（被通用 /v1/ 兜底吃掉会导致 stale_relogin 常驻）
   if (p === "/v1/oauth/token" && req.method === "POST") {
@@ -1382,6 +1889,30 @@ function forcedDesktopFeature(value) {
     const ka = setInterval(() => res.write(`event: keep_alive\ndata: {}\n\n`), 25000);
     res.on("close", () => clearInterval(ka));
     return;
+  }
+  // 隐私同意（非 /api 前缀，含「在记忆中包含敏感话题」开关持久化）
+  if (p === "/v1/privacy-consents/check" && method === "POST") {
+    return readBody(req, (raw) => {
+      const body = sanitizeJsonValue(decodeJsonBody(req, raw)) || {};
+      const type = typeof body.consent_type === "string" ? body.consent_type : "";
+      const decision = type ? LOCAL_SETTINGS.privacyConsents?.[type] ?? "CONSENT_DECISION_OPT_OUT" : "CONSENT_DECISION_OPT_OUT";
+      return json(res, { consent_type: type, consent_decision: decision, disabled_by_org_admin: false });
+    });
+  }
+  if (p === "/v1/privacy-consents" && (method === "PUT" || method === "POST")) {
+    return readBody(req, (raw) => {
+      const body = sanitizeJsonValue(decodeJsonBody(req, raw)) || {};
+      const type = typeof body.consent_type === "string" ? body.consent_type : "";
+      const decision = body.consent_decision === "CONSENT_DECISION_OPT_IN" ? "CONSENT_DECISION_OPT_IN" : "CONSENT_DECISION_OPT_OUT";
+      if (type) {
+        LOCAL_SETTINGS.privacyConsents = { ...(LOCAL_SETTINGS.privacyConsents || {}), [type]: decision };
+        stateStore.flush();
+      }
+      return json(res, { consent_type: type, consent_decision: decision, disabled_by_org_admin: false });
+    });
+  }
+  if (p.startsWith("/v1/privacy-consents")) {
+    return json(res, { consents: LOCAL_SETTINGS.privacyConsents || {}, data: [], prefix: "cookies." });
   }
   // 代码会话/环境（epitaxy 路由）：(n ?? Ra).filter 要求字段为数组
   if (/^\/v1\//.test(p)) {
@@ -1487,12 +2018,8 @@ function forcedDesktopFeature(value) {
       feature_flags: BOOTSTRAP.feature_flags,
     });
   }
-  // 隐私同意（非 /api 前缀，单独兜底）
-  if (p.startsWith("/v1/privacy-consents")) {
-    return json(res, { consents: {}, data: [], prefix: "cookies." });
-  }
 
-  if (p === "/api/bootstrap" || p === "/api/account" || p === "/api/account_profile") {
+  if (p === "/api/bootstrap") {
     return jsonWithActiveOrg(res, resolvedBootstrap());
   }
   if (method === "GET" && /^\/api\/bootstrap\/[^/]+\/system_prompts$/.test(p)) {
@@ -1501,8 +2028,12 @@ function forcedDesktopFeature(value) {
   if (/^\/api\/bootstrap\/[^/]+\/app_start$/.test(p)) {
     return jsonWithActiveOrg(res, resolvedBootstrap());
   }
+  if (/^\/api\/bootstrap\/[^/]+\/cowork_sysprompt_map$/.test(p)) {
+    return json(res, {});
+  }
   if (p === "/api/organizations") {
-    return jsonWithActiveOrg(res, { organizations: [ORG], data: [ORG], items: [ORG] });
+    const org = effectiveOrg();
+    return jsonWithActiveOrg(res, { organizations: [org], data: [org], items: [org] });
   }
   if (/\/skills\/download-dot-skill-file/.test(p)) {
     if (runtime.managed && !runtime.recordedDir) {
@@ -1521,9 +2052,10 @@ function forcedDesktopFeature(value) {
   }
   // Join 组织确认
   if (/^\/api\/organizations\/[^/]+\/(join|memberships?)$/.test(p) && method !== "GET") {
+    const org = effectiveOrg();
     return jsonWithActiveOrg(res, {
       ok: true,
-      organization: ORG,
+      organization: org,
       organization_uuid: ORG.uuid,
       membership: localMembership(),
       memberships: [localMembership()],
@@ -1535,7 +2067,24 @@ function forcedDesktopFeature(value) {
   // 而白名单检查正是请求这个接口——每次响应都重写 cookie 会形成死循环，主进程卡死、窗口点不动。
   // 活动组织的 cookie 由 bootstrap / account 等入口设置一次就够了。
   if (/^\/api\/organizations\/[^/]+$/.test(p)) {
-    return json(res, ORG);
+    if (method === "GET") return json(res, effectiveOrg());
+    if (method === "PUT" || method === "PATCH") {
+      return readBody(req, (raw) => {
+        const patch = sanitizeJsonValue(decodeJsonBody(req, raw)) || {};
+        if (patch.cowork_settings && typeof patch.cowork_settings === "object" && !Array.isArray(patch.cowork_settings)) {
+          LOCAL_SETTINGS.coworkSettings = mergeSettingsPatch(LOCAL_SETTINGS.coworkSettings || {}, patch.cowork_settings);
+        }
+        const orgPatch = { ...patch };
+        delete orgPatch.uuid;
+        delete orgPatch.id;
+        delete orgPatch.cowork_settings;
+        LOCAL_SETTINGS.orgSettings = mergeSettingsPatch(LOCAL_SETTINGS.orgSettings || {}, orgPatch);
+        resolvedBootstrapCache = undefined;
+        stateStore.flush();
+        return json(res, effectiveOrg());
+      });
+    }
+    return json(res, effectiveOrg());
   }
   if (/\/dust\/generate_session_title$/.test(p) && method === "POST") {
     return readBody(req, (raw) => {
@@ -1655,7 +2204,6 @@ function forcedDesktopFeature(value) {
         type: "message_start",
         message: { uuid: asst, parent_uuid: human, model: body.model || model, role: "assistant", content: [] },
       });
-      sendEv("content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
       if (conv && !conv.chat_messages.some((m) => m.uuid === human)) {
         pushMessage(conv, { uuid: human, sender: "human", text: prompt, parent: body.parent_message_uuid });
         if ((!conv.name || conv.name === "New conversation") && prompt.trim()) {
@@ -1666,26 +2214,48 @@ function forcedDesktopFeature(value) {
       }
       let acc = "";
       let settled = false;
+      let blockIndex = -1;
+      let currentBlockType = null;
+      const closeBlock = () => {
+        if (currentBlockType !== null) {
+          sendEv("content_block_stop", { type: "content_block_stop", index: blockIndex });
+          currentBlockType = null;
+        }
+      };
+      const ensureBlock = (kind) => {
+        if (currentBlockType === kind) return;
+        closeBlock();
+        blockIndex += 1;
+        currentBlockType = kind;
+        sendEv("content_block_start", {
+          type: "content_block_start",
+          index: blockIndex,
+          content_block: kind === "thinking" ? { type: "thinking", thinking: "" } : { type: "text", text: "" },
+        });
+      };
       // 上游出错时把原因写进回复里：只发 error 事件的话，Claude 只会显示「连接已中断」。
       const fail = (message) => {
         if (settled) return;
         settled = true;
         log(`completion failed${runtime.managed ? "" : `: ${message}`}`);
         const text = `${acc ? "\n\n" : ""}[网关错误：${message}]`;
-        sendEv("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } });
-        sendEv("content_block_stop", { type: "content_block_stop", index: 0 });
+        ensureBlock("text");
+        sendEv("content_block_delta", { type: "content_block_delta", index: blockIndex, delta: { type: "text_delta", text } });
+        closeBlock();
         sendEv("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn" } });
         sendEv("message_stop", { type: "message_stop" });
         res.end();
       };
-      const payload = JSON.stringify(withProjectContext({
+      const convProject = conv?.project_uuid ? PROJECTS.get(conv.project_uuid) : null;
+      const allowMemory = !(convProject && convProject.memory_general_enabled === false);
+      const payload = JSON.stringify(withMemoryContext(withProjectContext({
         model,
         max_tokens: 4096,
         stream: true,
         messages: conv ? conv.chat_messages.map((message) => ({
           role: message.sender === "human" ? "user" : "assistant", content: message.text,
         })) : [{ role: "user", content: prompt }],
-      }, projectApi.context(conv?.project_uuid)));
+      }, projectApi.context(conv?.project_uuid)), allowMemory ? memoryApi.promptContext() : ""));
       const target = gatewayTarget(runtime, "/v1/messages");
       const greq = gatewayRequest(
         target,
@@ -1714,10 +2284,28 @@ function forcedDesktopFeature(value) {
             return;
           }
           const parser = createGatewayStreamParser({
+            thinking: (thinking) => {
+              if (settled) return;
+              ensureBlock("thinking");
+              sendEv("content_block_delta", {
+                type: "content_block_delta",
+                index: blockIndex,
+                delta: { type: "thinking_delta", thinking },
+              });
+            },
+            thinkingStop: () => {
+              if (settled) return;
+              if (currentBlockType === "thinking") closeBlock();
+            },
             text: (text) => {
               if (settled) return;
+              ensureBlock("text");
               acc += text;
-              sendEv("content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } });
+              sendEv("content_block_delta", {
+                type: "content_block_delta",
+                index: blockIndex,
+                delta: { type: "text_delta", text },
+              });
             },
             stop: () => {
               if (settled) return;
@@ -1726,7 +2314,10 @@ function forcedDesktopFeature(value) {
                 pushMessage(conv, { uuid: asst, sender: "assistant", parent: human, text: acc, stop_reason: "end_turn" });
                 stateStore.flush();
               }
-              sendEv("content_block_stop", { type: "content_block_stop", index: 0 });
+              if (allowMemory) {
+                memoryApi.scheduleAutoExtract({ conversationId: convUuid, prompt, reply: acc, model });
+              }
+              closeBlock();
               sendEv("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn" } });
               sendEv("message_stop", { type: "message_stop" });
               res.end();
@@ -2617,7 +3208,7 @@ function pluginApi(req, res, url, p) {
   }
 
   const plugin = /^plugins\/([^/]+)(?:\/(scan-status|versions|download|enabled))?$/.exec(route);
-  if (!plugin || plugin[1] === "registry") return false;
+  if (!plugin || plugin[1] === "registry" || plugin[1] === "account-list-plugins") return false;
   const [, id, action] = plugin;
 
   if (method === "PUT" && action === "enabled") {
@@ -2663,6 +3254,18 @@ function handle(req, res, hostHeader) {
   const url = new URL(req.url, `https://${host}`);
   noteClient();
   log(`${req.method} ${url.pathname}`);
+
+  if (MODE !== "passthrough" && req.method === "OPTIONS") {
+    const preflightHeaders = corsHeadersForRequest(req, { includePreflight: true });
+    if (preflightHeaders["access-control-allow-origin"]) {
+      res.writeHead(204, {
+        ...preflightHeaders,
+        "content-length": 0,
+        "cache-control": "no-store",
+      });
+      return res.end();
+    }
+  }
 
   const hostName = url.hostname.toLowerCase();
   const isMainClaudeHost = /^(claude\.ai|www\.claude\.ai|claude\.com|www\.claude\.com)$/.test(hostName);
@@ -2844,6 +3447,9 @@ function handle(req, res, hostHeader) {
   // 和其他 MITM 域一样直通真 host —— 否则 downloads.claude.ai 会被改写成 claude.ai 而 404。
   if (!/^(claude\.ai|www\.claude\.ai|claude\.com|www\.claude\.com)$/i.test(host)) {
     if (serveCachedStaticAsset(req, res, url)) return;
+    if (MODE !== "passthrough" && /(^|\.)(anthropic\.com|claude\.ai|claude\.com)$/i.test(host)) {
+      if (handleBrowserExtensionPolicyCheck(req, res, url)) return;
+    }
     // api.anthropic.com 的 OAuth 换票链本地化：authorize 回 redirect_uri(带 code)，token 回凭据。
     // 真服务器会拒掉我们种的假 sessionKey，导致 oauth-v2 fresh exchange 失败、
     // 客户端判 session_stale_relogin → "Couldn't verify your sign-in"。
@@ -2881,16 +3487,24 @@ function handle(req, res, hostHeader) {
       }
       // oauth profile：authorize 后的身份确认
       if (req.method === "GET" && url.pathname === "/api/oauth/profile") {
+        const { fullName } = savedAccountFields();
+        const org = effectiveOrg();
         return json(res, {
-          account: { uuid: ACCOUNT.uuid, email_address: ACCOUNT.email, full_name: ACCOUNT.name },
-          organization: { uuid: ORG.uuid, name: ORG.name },
+          account: { uuid: ACCOUNT.uuid, email_address: ACCOUNT.email, full_name: fullName },
+          organization: { uuid: org.uuid, name: org.name },
         });
       }
       if (req.method === "GET" && url.pathname === "/api/directory/plugins") {
         return publicPluginDirectory(req, res, url);
       }
       if (/^\/api\/organizations\/[^/]+\/directory\/plugins$/.test(url.pathname)) {
-        return json(res, EMPTY_PLUGIN_DIRECTORY);
+        return json(res, EMPTY_PLUGIN_DIRECTORY, 200, corsHeadersForRequest(req));
+      }
+      if (url.pathname === "/api/frame/types") {
+        return json(res, {
+          items: [], data: [], next_cursor: null, has_more: false, facets: null,
+          pagination: { has_more: false, next_cursor: null, cursor: null }, types: [],
+        }, 200, corsHeadersForRequest(req));
       }
       if (/\/dxt\/(?:extensions|installable_extensions)$/.test(url.pathname)) {
         return json(res, { entries: [], total: 0 });
@@ -2910,6 +3524,12 @@ function handle(req, res, hostHeader) {
       }
       if (/^\/api\/claude_code\/policy_limits/.test(url.pathname)) {
         return json(res, POLICY_LIMITS);
+      }
+      if (/^\/api\/claude_code\/organizations\/[^/]+\/user_settings$/.test(url.pathname)) {
+        return handleClaudeCodeUserSettings(req, res);
+      }
+      if (/^\/api\/claude_code\/organizations\/[^/]+\/plugins\/marketplaces$/.test(url.pathname)) {
+        return json(res, { marketplaces: [DIRECTORY_MARKETPLACE] });
       }
       // token 计数：网关不一定实现，本地估算
       if (req.method === "POST" && url.pathname === "/v1/messages/count_tokens") {
@@ -2962,8 +3582,17 @@ function handle(req, res, hostHeader) {
   if (MODE !== "passthrough" && /^\/api\/claude_code\/policy_limits/.test(url.pathname)) {
     return json(res, POLICY_LIMITS);
   }
+  if (MODE !== "passthrough" && handleBrowserExtensionPolicyCheck(req, res, url)) {
+    return;
+  }
   if (MODE !== "passthrough" && /^\/api\/claude_cli\/bootstrap/.test(url.pathname)) {
     return json(res, { client_data: {}, settings: {}, config: {}, enabled: true, environments: [], sessions: [], plugins: [], items: [], data: [] });
+  }
+  if (MODE !== "passthrough" && /^\/api\/claude_code\/organizations\/[^/]+\/user_settings$/.test(url.pathname)) {
+    return handleClaudeCodeUserSettings(req, res);
+  }
+  if (MODE !== "passthrough" && /^\/api\/claude_code\/organizations\/[^/]+\/plugins\/marketplaces$/.test(url.pathname)) {
+    return json(res, { marketplaces: [DIRECTORY_MARKETPLACE] });
   }
   if (MODE !== "passthrough" && /^\/api\/claude_code\//.test(url.pathname)) {
     const body = JSON.stringify({ uuid: ORG.uuid, settings: {}, content: { entries: {} }, checksum: "local-1" });
@@ -3027,7 +3656,7 @@ function handle(req, res, hostHeader) {
     return;
   }
 
-  const isApi = url.pathname.startsWith("/api/");
+  const isApi = url.pathname.startsWith("/api/") || url.pathname.startsWith("/v1/privacy-consents");
   if (isApi) {
     if (MODE === "demo" || MODE === "mock") return mockApi(req, res, url);
   }
@@ -3326,6 +3955,15 @@ const outer = http.createServer((req, res) => {
   }
   if (/^\/api\/claude_code\/policy_limits/.test(u.pathname)) {
     return json(res, POLICY_LIMITS);
+  }
+  if (handleBrowserExtensionPolicyCheck(req, res, u)) {
+    return;
+  }
+  if (/^\/api\/claude_code\/organizations\/[^/]+\/user_settings$/.test(u.pathname)) {
+    return handleClaudeCodeUserSettings(req, res);
+  }
+  if (/^\/api\/claude_code\/organizations\/[^/]+\/plugins\/marketplaces$/.test(u.pathname)) {
+    return json(res, { marketplaces: [DIRECTORY_MARKETPLACE] });
   }
   if (/^\/api\/claude_code\//.test(u.pathname)) {
     const body = JSON.stringify({ uuid: ORG.uuid, settings: {}, content: { entries: {} }, checksum: "local-1" });

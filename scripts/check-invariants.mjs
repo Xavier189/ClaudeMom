@@ -123,10 +123,10 @@ export const PERSONAL_INVARIANTS = [
   },
   {
     id: "INV-CUSTOM-07",
-    title: "1P 模板本地能力权限解锁与 v6 桌面浏览器/CU 门控",
+    title: "1P 模板本地能力权限解锁与 v6 桌面/Web 门控（浏览器地址栏、策略放行、原地热回退、性能优化等）",
     file: "crates/claude-local/runtime/proxy.mjs",
-    mustContain: ["normalizeCurrentUserAccess(", '"17519066"', '"4293378213"'],
-    fix: "检查 crates/claude-local/runtime/proxy.mjs 与 runtime.mjs 的 normalizeCurrentUserAccess 及 /api/desktop/features。",
+    mustContain: ["normalizeCurrentUserAccess(", "enableLocalWebFeatures(result, template)", "handleBrowserExtensionPolicyCheck", "/api/web/domain_info/browser_extension", "/api/web/url_hash_check/browser_extension", '"4112513247"', '"17519066"', '"4293378213"', '"4219913589"', '"2812812313"'],
+    fix: "检查 crates/claude-local/runtime/proxy.mjs 与 runtime.mjs 的 normalizeCurrentUserAccess、enableLocalWebFeatures、handleBrowserExtensionPolicyCheck 及 /api/desktop/features。",
   },
   {
     id: "INV-CUSTOM-07B",
@@ -134,6 +134,13 @@ export const PERSONAL_INVARIANTS = [
     file: "crates/claude-local/src/backend.rs",
     mustContain: ['"builtinBrowserEnabled": true', '"desktopHome":', "fn inferred_behaves_as"],
     fix: "检查 crates/claude-local/src/backend.rs 的 gateway_config_entry。",
+  },
+  {
+    id: "INV-CUSTOM-08",
+    title: "宿主 settings.json 非路由 Claude Code 偏好三方合并与启动期冲突报错",
+    file: "crates/claude-local/src/backend.rs",
+    mustContain: ["fn merge_host_code_settings", "fn sync_host_code_settings", "TARGET_CODE_SETTINGS_FORBIDDEN_ENV_KEYS"],
+    fix: "检查 crates/claude-local/src/backend.rs 的 merge_host_code_settings / sync_host_code_settings 及其在 launch 中的调用。",
   },
   {
     id: "INV-FORK-01",

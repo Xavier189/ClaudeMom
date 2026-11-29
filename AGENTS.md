@@ -14,14 +14,15 @@
 | `local/verified-*` | **可选本机回滚锚点标签** | 仅在显式传 `--tag` 或手动排查需要时打标并推送到 `origin`。 |
 | `v*` | **原作者公开发版标签** | **严禁**在个人 Fork 新建或推送（GitHub Ruleset 已在服务端封禁）。 |
 
-## 2. 平台范围与 Git 隐私红线
+## 2. 平台范围、能力选型原则与 Git 隐私红线
 
 1. **专注 macOS 平台（暂不考虑 Windows）**：本 Fork 的开发、测试、打包与验收均只面向 macOS。开发个人定制功能时无需编写 Windows 适配；对于上游源码中已有的 `#[cfg(windows)]` / `win32` 分支，保持原样不主动删除，以避免同步上游时产生无意义的合并冲突。
-2. **严禁暴露本机系统用户名、真实姓名、个人邮箱、公司邮箱或本机家目录路径（如 `/Users/<真实用户名>`）**。
-3. 仓库内所有非上游提交的 `Author` 与 `Committer` 必须严格使用 GitHub 脱敏身份：
+2. **官方原生能力优先原则**：凡是 Claude Desktop / Claude Code 官方原生能力（如官方 Mods `$.theme`、原生设置、官方插件体系等）本身就能满足的需求，优先评估并给出官方原生方案；仅当官方能力无法覆盖目标范围（如跨 Cowork/Chat 全窗口换肤、自定义 DOM 交互、无账号 1P 代理侧适配等）或维护者明确要求走 ClaudeMom 扩展/定制时，再在 ClaudeMom 中实现。
+3. **严禁暴露本机系统用户名、真实姓名、个人邮箱、公司邮箱或本机家目录路径（如 `/Users/<真实用户名>`）**。
+4. 仓库内所有非上游提交的 `Author` 与 `Committer` 必须严格使用 GitHub 脱敏身份：
    - 维护者身份：`Xavier189 <63280269+Xavier189@users.noreply.github.com>`（PR Merge Commit 允许主页名 `Xavier` + 同邮箱）
    - 官方自动化/Agent 身份：`* <*@users.noreply.github.com>` 或 `GitHub <noreply@github.com>`
-4. 严禁将任何上游网关 Base URL、API Key、证书私钥或 `~/.claude-mom` 运行配置写入仓库、测试或 PR 描述。
+5. 严禁将任何上游网关 Base URL、API Key、证书私钥或 `~/.claude-mom` 运行配置写入仓库、测试或 PR 描述。
 
 ## 3. 核心个人定制清单（合并上游时不得静默丢失）
 
@@ -33,7 +34,8 @@
 4. **托管模式启用本地主题渲染门控**（`crates/claude-local/runtime/proxy.mjs`）：`resolvedBootstrap` 调用 `enableLocalThemeRenderer` 注入 `THEME_RENDERER_FEATURE_IDS`。
 5. **托管模式隐藏不可下载的云端示例 Skills**（`crates/claude-local/runtime/proxy.mjs`）：无录制目录的托管模式下 `skills` 接口返回 `{ skills: [] }`，`download-dot-skill-file` 返回明确 404 JSON。
 6. **流式请求中断清理与关停销毁连接池**（`crates/claude-local/runtime/proxy.mjs`）：客户端提前断开时销毁 `upstreamReq`，`shutdown()` 时销毁 `directAgent` / `tunnelAgent`。
-7. **Claude Desktop v6.6395.0 1P/3P 能力适配**（`crates/claude-local/runtime/runtime.mjs`、`crates/claude-local/runtime/proxy.mjs`、`crates/claude-local/src/backend.rs`）：1P 模式通过 `normalizeCurrentUserAccess` 解锁免费模板（`a4ced7f85b`）被套餐屏蔽的本地能力（`cowork`、`cowork_browser_pane`、`browser_data_import`、`cowork_watch_record`、`work_across_apps`、`omelette`、受开关控制的 `computer_use`）并在 `/api/desktop/features` 下发内置浏览器与 Bridge Computer Use 门控；3P 模式在 `gateway_config_entry` 中启用 `builtinBrowserEnabled`、联动 `desktopHome` 并推断 `inferenceModels` 的 `supports1m` / `behavesAs`。
+7. **Claude Desktop v6 1P/3P 能力与性能门控适配**（`crates/claude-local/runtime/runtime.mjs`、`crates/claude-local/runtime/proxy.mjs`、`crates/claude-local/src/backend.rs`）：1P 模式通过 `normalizeCurrentUserAccess` 解锁免费模板（`a4ced7f85b`）被套餐屏蔽的本地能力，通过 `enableLocalWebFeatures` 在 `org_growthbook.features` 启用内置浏览器地址栏（`4112513247`）、Code 多会话/自动模式（`520984675`、`1709592054`）与 Cowork 思考/设置/多目录（`1658632017`、`1868684740`、`3625719812`），通过 `handleBrowserExtensionPolicyCheck` 为内置浏览器 `PreviewBlocklist`（`/api/web/domain_info/browser_extension`、`/api/web/url_hash_check/browser_extension`）返回合法 `category0` 响应以防 `Policy check temporarily unavailable`，并在 `/api/desktop/features` 下发内置浏览器、Bridge Computer Use、原地热回退/撤回（`4219913589`、`2812812313`、`1463346175`）、大记录分片/并发读取与采样减负（`3035426859`、`3596818853`、`34744562`）及 Artifacts/Side Sessions 门控；3P 模式在 `gateway_config_entry` 中启用 `builtinBrowserEnabled`、联动 `desktopHome` 并推断 `inferenceModels` 的 `supports1m` / `behavesAs`。
+8. **宿主 `settings.json` 非路由偏好三方合并与冲突阻断**（`crates/claude-local/src/backend.rs`）：独立目录模式（`codeShareHome = false`）启动 Claude 前调用 `sync_host_code_settings` / `merge_host_code_settings`，将 `~/.claude-mom/settings.json` 中 Magpie 等工具写入的非路由 Claude Code 偏好（如 `env.CLAUDE_CODE_AUTO_MODE_MODEL`、`advisorModel`、`effortLevel`、`permissions`、`statusLine`、`modelSettings` 非窗口项）通过基线快照（`synced-code-settings.json`）三方合并到内置 Claude Code 的 `settings.json`，自动过滤代理/鉴权/默认模型覆盖键；若目标配置含会绕过本地代理的路由键或与手动修改的同键值冲突，则中止启动并直接报错。
 
 ## 4. 标准自动化与验证命令（grokbot / Agent / 本机通用）
 

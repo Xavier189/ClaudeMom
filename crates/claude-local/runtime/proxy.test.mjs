@@ -241,11 +241,14 @@ async function response(req, body) {
   return result;
 }
 
-async function request(pathname, { host, body, type = "application/json", method = body === undefined ? "GET" : "POST", beforeBody } = {}) {
+async function request(pathname, { host, body, type = "application/json", method = body === undefined ? "GET" : "POST", extraHeaders = {}, beforeBody } = {}) {
   const raw = body === undefined ? undefined : Buffer.isBuffer(body) ? body : JSON.stringify(body);
-  const headers = raw === undefined ? {} : {
-    "content-type": type,
-    "content-length": Buffer.byteLength(raw),
+  const headers = {
+    ...(raw === undefined ? {} : {
+      "content-type": type,
+      "content-length": Buffer.byteLength(raw),
+    }),
+    ...extraHeaders,
   };
   const send = async (req) => {
     if (beforeBody) {
@@ -1584,4 +1587,80 @@ test("document navigations replay the app shell rather than logged-out landing s
     assert.match(result.body, /data-build-id="recorded-shell"/, navPath);
     assert.doesNotMatch(result.body, /^<html>redirect<\/html>$/, navPath);
   }
+});
+
+test("mock routes expose memory contract, account top-level uuid, and persisted user settings over api.anthropic.com", async () => {
+  const account = await request("/api/account", { host: "claude.ai" });
+  assert.equal(account.status, 200);
+  assert.equal(typeof account.body.uuid, "string");
+
+  const memory = await request("/api/organizations/local/memory", { host: "claude.ai" });
+  assert.equal(memory.status, 200);
+  assert.equal(typeof memory.body.memory, "string");
+  assert.ok(memory.body.controls === null || Array.isArray(memory.body.controls));
+  assert.ok("updated_at" in memory.body);
+
+  const putControls = await request("/api/organizations/local/memory/controls", {
+    host: "claude.ai",
+    method: "PUT",
+    body: { controls: ["Use concise tables"] },
+  });
+  assert.equal(putControls.status, 200);
+  assert.deepEqual(putControls.body.controls, ["Use concise tables"]);
+  assert.equal(typeof putControls.body.updated_at, "string");
+  const delMemory = await request("/api/organizations/local/memory", {
+    host: "claude.ai",
+    method: "DELETE",
+  });
+  assert.equal(delMemory.status, 200);
+  assert.equal(delMemory.body.controls, null);
+
+  const badUpload = await request("/api/account_avatar_image", {
+    host: "claude.ai",
+    body: { notMultipart: true },
+  });
+  assert.equal(badUpload.status, 400);
+
+  const putUserSettings = await request("/api/claude_code/organizations/local/user_settings", {
+    host: "api.anthropic.com",
+    method: "PUT",
+    body: { entries: { font_size: { value: 14 } } },
+  });
+  assert.equal(putUserSettings.status, 200);
+  assert.deepEqual(putUserSettings.body.content.entries.font_size, { value: 14 });
+  const getUserSettings = await request("/api/claude_code/organizations/local/user_settings", {
+    host: "claude.ai",
+  });
+  assert.deepEqual(getUserSettings.body.content.entries.font_size, { value: 14 });
+});
+
+test("cowork sysprompt map, trusted CORS on org directory, and marketplace helper routes satisfy desktop validators", async () => {
+  const syspromptMap = await request("/api/bootstrap/local/cowork_sysprompt_map", { host: "claude.ai" });
+  assert.equal(syspromptMap.status, 200);
+  assert.deepEqual(syspromptMap.body, {});
+
+  const orgDirTrusted = await requestText("api.anthropic.com", "/api/organizations/local/directory/plugins?limit=1", {
+    origin: "https://claude.ai",
+  });
+  assert.equal(orgDirTrusted.status, 200);
+  assert.equal(orgDirTrusted.headers["access-control-allow-origin"], "https://claude.ai");
+  assert.equal(orgDirTrusted.headers["access-control-allow-credentials"], "true");
+
+  const untrusted = await requestText("api.anthropic.com", "/api/organizations/local/directory/plugins?limit=1", {
+    origin: "https://untrusted.example",
+  });
+  assert.equal(untrusted.status, 200);
+  assert.equal(untrusted.headers["access-control-allow-origin"], undefined);
+
+  const ghe = await request("/api/organizations/local/marketplaces/ghe-hostnames", { host: "claude.ai" });
+  assert.equal(ghe.status, 200);
+  assert.deepEqual(ghe.body, { hostnames: [] });
+
+  const topAccountListPlugins = await request("/api/organizations/local/plugins/account-list-plugins", { host: "claude.ai" });
+  assert.equal(topAccountListPlugins.status, 200);
+  assert.deepEqual(topAccountListPlugins.body, { plugins: [], has_more: false });
+
+  const ccMarketplaces = await request("/api/claude_code/organizations/local/plugins/marketplaces", { host: "claude.ai" });
+  assert.equal(ccMarketplaces.status, 200);
+  assert.equal(ccMarketplaces.body.marketplaces[0].name, "anthropic-plugin-directory");
 });

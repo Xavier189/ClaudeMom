@@ -251,13 +251,15 @@ export function gatewayHttpError(status, body) {
  * 不发 message_stop 就结束，甚至无视 stream:true 直接回一整段 JSON。以前遇到这些
  * 一律静默结束，Claude 只能显示「连接已中断」；这里统一归结为 text / stop / error 三种回调。
  */
-export function createGatewayStreamParser({ text, stop, error }) {
+export function createGatewayStreamParser({ text, thinking, thinkingStop, stop, error }) {
   const decoder = new StringDecoder("utf8");
   let buf = "";
   let pendingCr = false;
   let raw = "";
   let sawEvent = false;
   let sawText = false;
+  let sawOutput = false;
+  const thinkingIndices = new Set();
   let finished = false;
 
   const finish = (fn, ...args) => {
@@ -277,10 +279,39 @@ export function createGatewayStreamParser({ text, stop, error }) {
     if (data === "[DONE]" || finished) return;
     let event;
     try { event = JSON.parse(data); } catch { return; }
-    if (event.type === "content_block_delta" && event.delta?.type === "text_delta" && event.delta.text) {
+    if (event.type === "content_block_start") {
+      const idx = event.index ?? 0;
+      const content = event.content_block;
+      if (content?.type === "thinking") {
+        thinkingIndices.add(idx);
+        if (content.thinking) {
+          sawOutput = true;
+          thinking?.(content.thinking);
+        }
+      } else if (content?.type === "text" && content.text) {
+        sawText = true;
+        sawOutput = true;
+        text(content.text);
+      }
+    } else if (event.type === "content_block_delta" && event.delta?.type === "thinking_delta" && event.delta.thinking) {
+      if (event.index !== undefined) thinkingIndices.add(event.index);
+      sawOutput = true;
+      thinking?.(event.delta.thinking);
+    } else if (event.type === "content_block_delta" && event.delta?.type === "text_delta" && event.delta.text) {
       sawText = true;
+      sawOutput = true;
       text(event.delta.text);
+    } else if (event.type === "content_block_stop") {
+      const idx = event.index ?? 0;
+      if (thinkingIndices.has(idx)) {
+        thinkingIndices.delete(idx);
+        thinkingStop?.();
+      }
     } else if (event.type === "message_stop") {
+      if (thinkingIndices.size) {
+        thinkingIndices.clear();
+        thinkingStop?.();
+      }
       finish(stop);
     } else if (event.type === "error" || (event.error && !event.type)) {
       finish(error, `上游返回错误：${clip(gatewayErrorText(event) || data)}`);
@@ -317,17 +348,27 @@ export function createGatewayStreamParser({ text, stop, error }) {
           return finish(error, `上游返回错误：${clip(message || raw)}`);
         }
         const blocks = Array.isArray(value?.content) ? value.content : [];
+        const thought = blocks.filter((block) => block?.type === "thinking").map((block) => block.thinking || "").join("");
         const reply = blocks.filter((block) => block?.type === "text").map((block) => block.text || "").join("");
+        if (thought) {
+          thinking?.(thought);
+          thinkingStop?.();
+        }
         if (reply) {
           text(reply);
           return finish(stop);
         }
+        if (thought && thinking) return finish(stop);
         return finish(error, raw.trim()
           ? `上游返回的不是流式回复：${clip(raw)}`
           : "上游没有返回任何内容");
       }
-      // 有的网关流完不发 message_stop；有文本就当正常结束。
-      if (sawText) return finish(stop);
+      if (thinkingIndices.size) {
+        thinkingIndices.clear();
+        thinkingStop?.();
+      }
+      // 有的网关流完不发 message_stop；有文本或思考内容就当正常结束。
+      if (sawText || (sawOutput && thinking)) return finish(stop);
       return finish(error, "上游没有返回任何内容");
     },
   };
@@ -606,10 +647,71 @@ export function modelSelectors(config, selected = config.model) {
   };
 }
 
+export const LOCAL_SETTINGS_KEYS = [
+  "account",
+  "accountSettings",
+  "accountProfile",
+  "orgSettings",
+  "memorySettings",
+  "reflectionsSettings",
+  "coworkSettings",
+  "userSettings",
+  "memoryData",
+  "privacyConsents",
+];
+
+const UNSAFE_JSON_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+export function sanitizeJsonValue(value, depth = 0) {
+  if (depth > 16) return undefined;
+  if (value === null || typeof value === "string" || typeof value === "boolean") return value;
+  if (typeof value === "number") return Number.isFinite(value) ? value : undefined;
+  if (Array.isArray(value)) {
+    return value.slice(0, 512).map((item) => sanitizeJsonValue(item, depth + 1)).filter((item) => item !== undefined);
+  }
+  if (!isRecord(value)) return undefined;
+  const clean = {};
+  for (const [key, item] of Object.entries(value)) {
+    if (UNSAFE_JSON_KEYS.has(key) || !isText(key, 256)) continue;
+    const next = sanitizeJsonValue(item, depth + 1);
+    if (next !== undefined) clean[key] = next;
+  }
+  return clean;
+}
+
+function validateJsonNode(value, depth = 0) {
+  if (depth > 16) return false;
+  if (value === null || typeof value === "string" || typeof value === "boolean") return true;
+  if (typeof value === "number") return Number.isFinite(value);
+  if (Array.isArray(value)) return value.length <= 512 && value.every((item) => validateJsonNode(item, depth + 1));
+  if (!isRecord(value)) return false;
+  return Object.entries(value).every(
+    ([key, item]) => !UNSAFE_JSON_KEYS.has(key) && isText(key, 256) && validateJsonNode(item, depth + 1),
+  );
+}
+
+function validateLocalSettings(settings) {
+  if (settings === undefined) return true;
+  if (!isRecord(settings)) return false;
+  for (const [key, value] of Object.entries(settings)) {
+    if (UNSAFE_JSON_KEYS.has(key) || !isText(key, 256)) return false;
+    if (LOCAL_SETTINGS_KEYS.includes(key)) {
+      if (!isRecord(value) || !validateJsonNode(value, 1)) return false;
+    } else if (!validateJsonNode(value, 1)) {
+      // 忽略旧版本残留的已废弃顶层键（如 marketplaces），加载时只提取已知键，避免整份状态被判为损坏。
+      return false;
+    }
+  }
+  return Buffer.byteLength(JSON.stringify(settings)) <= 1024 * 1024;
+}
+
 function validateTurn(turn) {
   return isRecord(turn) &&
     ["humanId", "asstId", "groupId", "blockId"].every((key) => isId(turn[key])) &&
     (turn.humanParent === undefined || isId(turn.humanParent)) &&
+    (turn.thinkingBlockId === undefined || isId(turn.thinkingBlockId)) &&
+    (turn.thinkingText === undefined || isText(turn.thinkingText)) &&
+    (turn.thinkingComplete === undefined || typeof turn.thinkingComplete === "boolean") &&
     Number.isSafeInteger(turn.humanIndex) && turn.humanIndex >= 0 &&
     Number.isSafeInteger(turn.asstIndex) && turn.asstIndex >= 0 &&
     isText(turn.prompt) && isText(turn.text) &&
@@ -664,9 +766,10 @@ export function isLocalNetworkHost(hostname) {
 
 /**
  * `plugins`：装上的插件，id → 安装时那份目录记录。`connectors`：添加的连接器，uuid → 记录（含登录令牌）。
- * `projects`：项目，uuid → 记录（知识正文和文件不在这里，见 projects.mjs）。旧状态文件没有这几项。
+ * `projects`：项目，uuid → 记录（知识正文和文件不在这里，见 projects.mjs）。
+ * `localSettings`：本地持久化的账号/个人资料/设置补丁。旧状态文件没有这几项。
  */
-export function createStateStore(file, conversations, notifications, warn = () => {}, plugins = new Map(), connectors = new Map(), projects = new Map()) {
+export function createStateStore(file, conversations, notifications, warn = () => {}, plugins = new Map(), connectors = new Map(), projects = new Map(), localSettings = null) {
   let timer;
   let disabled = false;
   if (file && fs.existsSync(file)) {
@@ -682,12 +785,14 @@ export function createStateStore(file, conversations, notifications, warn = () =
         !(state.connectors === undefined || Array.isArray(state.connectors) && state.connectors.length <= 500 &&
           state.connectors.every(validConnector)) ||
         !(state.projects === undefined || Array.isArray(state.projects) && state.projects.length <= 2000 &&
-          state.projects.every(validProject))) throw new Error("Invalid state contract");
+          state.projects.every(validProject)) ||
+        !validateLocalSettings(state.localSettings)) throw new Error("Invalid state contract");
       for (const conv of state.conversations) {
         // 中断的请求不自动重发，避免重启后重复计费或执行。
         for (const turn of conv.turns) {
           if (!turn.complete) {
             turn.complete = true;
+            if (turn.thinkingComplete === false) turn.thinkingComplete = true;
             turn.stopReason = "interrupted";
           }
           turn.replyStarted = false;
@@ -699,6 +804,13 @@ export function createStateStore(file, conversations, notifications, warn = () =
       for (const entry of state.plugins ?? []) plugins.set(entry.id, entry);
       for (const entry of state.connectors ?? []) connectors.set(entry.uuid, entry);
       for (const entry of state.projects ?? []) projects.set(entry.uuid, entry);
+      if (localSettings && isRecord(state.localSettings)) {
+        for (const key of LOCAL_SETTINGS_KEYS) {
+          if (isRecord(state.localSettings[key])) {
+            localSettings[key] = sanitizeJsonValue(state.localSettings[key]) ?? {};
+          }
+        }
+      }
     } catch {
       disabled = true;
       warn("Local conversation state is invalid; the original file was preserved");
@@ -710,14 +822,16 @@ export function createStateStore(file, conversations, notifications, warn = () =
     if (!file || disabled) return;
     let temporary;
     try {
-      const body = Buffer.from(JSON.stringify({
+      const payload = {
         version: 1,
         conversations: [...conversations.values()],
         notifications: [...notifications].map(([org, value]) => ({ org, value })),
         plugins: [...plugins.values()],
         connectors: [...connectors.values()],
         projects: [...projects.values()],
-      }));
+      };
+      if (localSettings) payload.localSettings = localSettings;
+      const body = Buffer.from(JSON.stringify(payload));
       if (body.length > MAX_STATE_BYTES) throw new Error("State exceeds size limit");
       fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
       temporary = `${file}.${process.pid}.${crypto.randomUUID()}.tmp`;
