@@ -165,6 +165,14 @@ html[data-mode="dark"] :is(.cm-ma-root, .cm-ma-drawer, .cm-ma-dialog, .cm-ma-toa
   align-items: center;
   justify-content: space-between;
   gap: 14px;
+  -webkit-app-region: drag;
+}
+
+.cm-ma-header button,
+.cm-ma-header input,
+.cm-ma-header select,
+.cm-ma-header a {
+  -webkit-app-region: no-drag;
 }
 
 .cm-ma-title-group {
@@ -783,6 +791,14 @@ html[data-mode="dark"] :is(.cm-ma-root, .cm-ma-drawer, .cm-ma-dialog, .cm-ma-toa
   border-bottom: 1px solid var(--cm-ma-border);
   background: var(--cm-ma-surface);
   flex-wrap: wrap;
+  -webkit-app-region: drag;
+}
+
+.cm-ma-viewer-bar button,
+.cm-ma-viewer-bar input,
+.cm-ma-viewer-bar select,
+.cm-ma-viewer-bar a {
+  -webkit-app-region: no-drag;
 }
 
 .cm-ma-viewer-left,
@@ -917,48 +933,67 @@ html[data-mode="dark"] .cm-ma-chat-chip {
   border-color: rgba(201, 100, 66, 0.6);
 }
 
-/* ── 左侧导航栏兜底注入的原生质感 Artifacts 入口 ── */
+/* ── 左侧导航栏注入的原生质感 Artifacts 入口（兼容 Claude Desktop v6 dframe） ── */
 
 .cm-ma-nav-item {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: var(--df-row-gap, 10px);
   width: 100%;
-  min-height: 34px;
-  padding-block: 6px;
-  padding-inline: 10px;
-  border-radius: 8px;
+  height: var(--df-row-h, 34px);
+  min-height: 32px;
+  padding-block: 0;
+  padding-inline: var(--df-row-px, 10px);
+  border-radius: var(--df-radius-pill, 8px);
   text-decoration: none;
+  text-align: start;
   color: inherit;
-  font-size: 14px;
+  font-size: var(--df-row-font, 14px);
   font-weight: 450;
+  font-family: inherit;
   cursor: pointer;
   border: none;
   background: transparent;
   box-sizing: border-box;
+  flex-shrink: 0;
+  user-select: none;
+  -webkit-app-region: no-drag;
   transition: background-color 120ms ease;
 }
 
 .cm-ma-nav-item:hover {
-  background: rgba(128, 128, 128, 0.12);
+  background: var(--df-hover, rgba(128, 128, 128, 0.12));
 }
 
 .cm-ma-nav-item[aria-current="page"] {
-  background: rgba(128, 128, 128, 0.16);
+  background: var(--df-selected, rgba(128, 128, 128, 0.16));
   font-weight: 550;
 }
 
-.cm-ma-nav-item svg {
-  width: 17px;
-  height: 17px;
+.cm-ma-nav-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: var(--df-leading-slot, 18px);
   flex-shrink: 0;
   opacity: 0.85;
 }
 
+.cm-ma-nav-item svg {
+  width: var(--df-icon-size, 17px);
+  height: var(--df-icon-size, 17px);
+  flex-shrink: 0;
+}
+
 .cm-ma-nav-label {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.dframe-root[data-collapsed]:not([data-hovering]) .cm-ma-nav-label {
+  opacity: 0;
 }
 
 /* ── 原生 <dialog>（分享 / 删除确认） ── */

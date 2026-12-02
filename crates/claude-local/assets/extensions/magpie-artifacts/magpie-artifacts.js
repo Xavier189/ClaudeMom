@@ -13,6 +13,7 @@
 
   const API_BASE = "/__codex_plus/magpie-artifacts";
   const A_PREFIX = `${API_BASE}/a/`;
+  const STYLESHEET_HREF = "/__codex_plus/ext/magpie-artifacts/magpie-artifacts.css";
   const VIEW_KEY = "claude-mom-ext:magpie-artifacts:view";
   const SORT_KEY = "claude-mom-ext:magpie-artifacts:sort";
   const LOCAL_ARTIFACT_URL_RE = /https?:\/\/(?:127\.0\.0\.1|localhost):\d+\/a\/([a-z0-9]{8,64})(?:@([1-9]\d*))?\/?/i;
@@ -47,6 +48,7 @@
   let thumbObserver = null;
   let sidebarResizeObserver = null;
   let observedSidebar = null;
+  let observedMain = null;
   let navInjected = null;
   let pendingDeleteArtifact = null;
   let pendingShareArtifact = null;
@@ -572,7 +574,7 @@
           type: "button",
           className: "cm-ma-btn cm-ma-btn-sm",
           title: "返回对话 (Alt+Shift+A)",
-          onClick: leaveArtifacts,
+          onClick: () => leaveArtifacts({ restoreRoute: true }),
         }, [el("span", { iconSvg: ICONS.back }), "返回"]) : null,
         el("h1", { className: "cm-ma-title", text: "Artifacts" }),
         el("span", { className: "cm-ma-count", text: `${state.artifacts.length}` }),
@@ -859,20 +861,65 @@
     }
   }
 
-  // ── 路由与侧边栏同步 ──────────────────────────────────────────
+  // ── 路由与侧边栏同步（兼容 Claude Desktop v6 dframe：Chat / Cowork / Code） ──
+
+  const NATIVE_ARTIFACTS_SELECTOR = [
+    '[data-nav-item="artifacts"]',
+    '[data-nav-item="artifacts-chorus"]',
+    '[data-nav-item="cowork-artifacts"]',
+    '[data-nav-item="epitaxy-apps"]',
+    'a[href="/artifacts"]',
+    'a[href="/epitaxy/apps"]',
+    'a[href="/code/artifacts"]',
+  ].join(", ");
+
+  const NAV_ANCHOR_SELECTORS = [
+    '[data-nav-item="customize"]',
+    '[data-nav-item="plugins"]',
+    '[data-nav-item="projects"]',
+    '[data-nav-item="epitaxy-projects"]',
+    '[data-nav-item="scheduled"]',
+    '[data-nav-item="routines-chorus"]',
+    '[data-nav-item="search"]',
+    '[data-nav-item="new"]',
+    'a[href="/plugins"]',
+    'a[href="/customize"]',
+    'a[href="/projects"]',
+    'a[href="/recents"]',
+    'a[href="/chats"]',
+    'a[href="/code"]',
+  ];
 
   function isArtifactsRoute(pathname = location.pathname) {
-    return pathname === "/artifacts" || pathname.startsWith("/artifacts/");
+    return (
+      pathname === "/artifacts" ||
+      pathname.startsWith("/artifacts/") ||
+      pathname === "/epitaxy/apps" ||
+      pathname.startsWith("/epitaxy/artifact/") ||
+      pathname === "/code/artifacts" ||
+      pathname === "/cowork-artifact"
+    );
+  }
+
+  function isElementVisible(node) {
+    if (!node || !node.isConnected) return false;
+    if (node.getAttribute?.("aria-hidden") === "true") return false;
+    if (node.closest?.('[hidden], [inert], [aria-hidden="true"]')) return false;
+    const rect = node.getBoundingClientRect?.();
+    if (!rect) return true;
+    return rect.width > 0 && rect.height > 0;
   }
 
   function parseRoute() {
     const onRoute = isArtifactsRoute(location.pathname);
     if (!onRoute) {
       state.lastNonArtifactsPath = `${location.pathname}${location.search}${location.hash}`;
-      state.active = false;
-      state.selectedId = null;
-      state.selectedVersion = null;
-      render();
+      if (state.active) {
+        state.active = false;
+        state.selectedId = null;
+        state.selectedVersion = null;
+        render();
+      }
       return;
     }
     const params = new URLSearchParams(location.search);
@@ -887,27 +934,48 @@
   }
 
   function navigateArtifacts(id = null, version = null) {
-    const query = id ? `?magpie=${encodeURIComponent(id)}${version ? `&v=${version}` : ""}` : "";
-    const target = `/artifacts${query}`;
-    if (`${location.pathname}${location.search}` !== target) {
-      history.pushState(null, "", target);
+    state.active = true;
+    state.selectedId = id && /^[a-z0-9]{8,64}$/.test(id) ? id : null;
+    state.selectedVersion = version && Number.isInteger(Number(version)) && Number(version) > 0 ? Number(version) : null;
+    if (isArtifactsRoute(location.pathname)) {
+      const query = state.selectedId
+        ? `?magpie=${encodeURIComponent(state.selectedId)}${state.selectedVersion ? `&v=${state.selectedVersion}` : ""}`
+        : "";
+      const target = `${location.pathname}${query}`;
+      if (`${location.pathname}${location.search}` !== target) {
+        origReplaceState(null, "", target);
+      }
     }
-    parseRoute();
+    closeDrawer();
+    render();
+    fetchArtifacts({ silent: state.artifacts.length > 0 });
   }
 
-  function leaveArtifacts() {
-    const back = state.lastNonArtifactsPath && !isArtifactsRoute(state.lastNonArtifactsPath)
-      ? state.lastNonArtifactsPath
-      : "/new";
-    history.pushState(null, "", back);
-    window.dispatchEvent(new PopStateEvent("popstate"));
-    parseRoute();
+  function leaveArtifacts({ restoreRoute = false } = {}) {
+    state.active = false;
+    state.selectedId = null;
+    state.selectedVersion = null;
+    render();
+    if (restoreRoute && isArtifactsRoute(location.pathname)) {
+      const back = state.lastNonArtifactsPath && !isArtifactsRoute(state.lastNonArtifactsPath)
+        ? state.lastNonArtifactsPath
+        : "/new";
+      origPushState(null, "", back);
+      window.dispatchEvent(new PopStateEvent("popstate"));
+    }
   }
 
   function findSidebarNav() {
-    const candidates = document.querySelectorAll('nav, [data-testid*="sidebar"]');
+    const dframeSidebars = document.querySelectorAll(".dframe-sidebar, [data-app-frame-sidebar]");
+    for (const sb of dframeSidebars) {
+      if (isElementVisible(sb) && sb.querySelector("[data-nav-item], [data-row-nav], [data-nav-list], a[href]")) {
+        return sb;
+      }
+    }
+    const candidates = document.querySelectorAll('nav, aside, [data-testid*="sidebar"]');
     for (const nav of candidates) {
-      if (nav.querySelector('a[href="/projects"], a[href="/recents"], a[href="/chats"], a[href="/new"], a[href="/code"]')) {
+      if (!isElementVisible(nav)) continue;
+      if (nav.querySelector('[data-nav-item], [data-row-nav], [data-nav-list], a[href="/plugins"], a[href="/customize"], a[href="/projects"], a[href="/recents"], a[href="/chats"], a[href="/new"], a[href="/code"]')) {
         return nav;
       }
     }
@@ -917,20 +985,35 @@
   function updateSidebarOffset() {
     if (!rootEl) return;
     const nav = findSidebarNav();
-    if (nav && nav !== observedSidebar) {
+    const dframeRoot = document.querySelector(".dframe-root");
+    if (nav !== observedSidebar || dframeRoot !== observedMain) {
       sidebarResizeObserver?.disconnect();
       observedSidebar = nav;
-      sidebarResizeObserver = new ResizeObserver(updateSidebarOffset);
-      sidebarResizeObserver.observe(nav);
+      observedMain = dframeRoot;
+      if (nav || dframeRoot) {
+        sidebarResizeObserver = new ResizeObserver(updateSidebarOffset);
+        if (nav) sidebarResizeObserver.observe(nav);
+        if (dframeRoot) sidebarResizeObserver.observe(dframeRoot);
+      }
     }
-    const rect = nav ? nav.getBoundingClientRect() : null;
-    const width = rect && rect.width > 20 && rect.left < 60 && rect.right < window.innerWidth * 0.5
+
+    const collapsed = Boolean(dframeRoot?.hasAttribute("data-collapsed") && !dframeRoot.hasAttribute("data-hovering"));
+    const rect = nav && !collapsed ? nav.getBoundingClientRect() : null;
+    const left = rect && rect.width > 20 && rect.left < 60 && rect.right < window.innerWidth * 0.55
       ? Math.round(rect.right)
       : 0;
-    const topOffset = rect && rect.top > 0 && rect.top < 120 ? Math.round(rect.top) : 0;
-    const widthChanged = (state.sidebarWidth === 0) !== (width === 0);
-    state.sidebarWidth = width;
-    rootEl.style.setProperty("--cm-ma-sidebar-w", `${width}px`);
+    let topOffset = 0;
+    if (left === 0) {
+      const titlebar = document.querySelector(".df-titlebar, .dframe-header");
+      const tbRect = titlebar && isElementVisible(titlebar) ? titlebar.getBoundingClientRect() : null;
+      topOffset = tbRect && tbRect.bottom > 0 && tbRect.bottom < 120 ? Math.round(tbRect.bottom) : (dframeRoot ? 44 : 0);
+    } else if (rect && rect.top > 0 && rect.top < 120) {
+      topOffset = 0;
+    }
+
+    const widthChanged = (state.sidebarWidth === 0) !== (left === 0);
+    state.sidebarWidth = left;
+    rootEl.style.setProperty("--cm-ma-sidebar-w", `${left}px`);
     rootEl.style.setProperty("--cm-ma-top-offset", `${topOffset}px`);
     if (drawerEl) drawerEl.style.setProperty("--cm-ma-top-offset", `${topOffset}px`);
     if (widthChanged && state.active && !state.selectedId) {
@@ -939,11 +1022,59 @@
   }
 
   function updateNavActiveState() {
-    const links = document.querySelectorAll('a[href="/artifacts"], .cm-ma-nav-item');
+    const links = document.querySelectorAll(`${NATIVE_ARTIFACTS_SELECTOR}, .cm-ma-nav-item`);
     for (const link of links) {
-      if (state.active) link.setAttribute("aria-current", "page");
-      else link.removeAttribute("aria-current");
+      if (state.active) {
+        link.setAttribute("aria-current", "page");
+        if (link.classList.contains("cm-ma-nav-item")) link.setAttribute("data-selected", "focused");
+      } else {
+        link.removeAttribute("aria-current");
+        if (link.classList.contains("cm-ma-nav-item")) link.removeAttribute("data-selected");
+      }
     }
+  }
+
+  function findNavAnchor(sidebar) {
+    const scope = sidebar.querySelector("[data-nav-list]") || sidebar;
+    for (const selector of NAV_ANCHOR_SELECTORS) {
+      const matches = scope.querySelectorAll(selector);
+      for (const elNode of matches) {
+        if (elNode.classList.contains("cm-ma-nav-item") || elNode.closest(".cm-ma-nav-item")) continue;
+        if (isElementVisible(elNode)) return elNode;
+      }
+    }
+    const navRows = [...scope.querySelectorAll("[data-row-nav], [data-nav-item]")].filter(
+      (n) => !n.classList.contains("cm-ma-nav-item") && isElementVisible(n),
+    );
+    if (navRows.length) return navRows[navRows.length - 1];
+    if (scope !== sidebar) {
+      for (const selector of NAV_ANCHOR_SELECTORS) {
+        const matches = sidebar.querySelectorAll(selector);
+        for (const elNode of matches) {
+          if (elNode.classList.contains("cm-ma-nav-item") || elNode.closest(".cm-ma-nav-item")) continue;
+          if (isElementVisible(elNode)) return elNode;
+        }
+      }
+    }
+    return null;
+  }
+
+  function findInsertionTarget(anchor, sidebar) {
+    const li = anchor.closest("li");
+    if (li && sidebar.contains(li)) return { node: li, asListItem: true };
+    let target = anchor;
+    let depth = 0;
+    while (
+      depth < 2 &&
+      target.parentElement &&
+      target.parentElement !== sidebar &&
+      target.parentElement.children.length === 1 &&
+      !target.parentElement.matches("nav, aside, ul, ol, .dframe-sidebar, .dframe-sidebar-body")
+    ) {
+      target = target.parentElement;
+      depth += 1;
+    }
+    return { node: target, asListItem: false };
   }
 
   function ensureSidebarEntry() {
@@ -951,55 +1082,82 @@
     if (!nav) return;
     updateSidebarOffset();
 
-    // 若官方侧边栏本身已有 /artifacts 链接，直接接管点击，不重复注入
-    const existing = nav.querySelector('a[href="/artifacts"]:not(.cm-ma-nav-item)');
+    // 若官方侧边栏本身已渲染可见的 Artifacts 入口，直接接管点击，不重复注入
+    const existingCandidates = nav.querySelectorAll(NATIVE_ARTIFACTS_SELECTOR);
+    let existing = null;
+    for (const cand of existingCandidates) {
+      if (cand.classList.contains("cm-ma-nav-item") || cand.closest(".cm-ma-nav-item")) continue;
+      if (isElementVisible(cand)) {
+        existing = cand;
+        break;
+      }
+    }
     if (existing) {
       if (navInjected?.isConnected) navInjected.remove();
+      navInjected = null;
       if (!existing.dataset.cmMaBound) {
         existing.dataset.cmMaBound = "1";
         existing.addEventListener("click", (e) => {
           e.preventDefault();
+          e.stopPropagation();
           navigateArtifacts(null);
-        });
+        }, true);
       }
       updateNavActiveState();
       return;
     }
 
-    if (navInjected && navInjected.isConnected) {
+    if (navInjected && navInjected.isConnected && nav.contains(navInjected)) {
       updateNavActiveState();
       return;
     }
+    if (navInjected?.isConnected) {
+      navInjected.remove();
+      navInjected = null;
+    }
 
-    const anchor = nav.querySelector('a[href="/projects"]') ||
-      nav.querySelector('a[href="/recents"]') ||
-      nav.querySelector('a[href="/chats"]') ||
-      nav.querySelector('a[href="/code"]');
+    const anchor = findNavAnchor(nav);
     if (!anchor) return;
 
     const btn = el("button", {
       type: "button",
       className: "cm-ma-nav-item",
+      dataset: { cmMaNav: "1", row: "", rowNav: "" },
       title: "Magpie Artifacts (Alt+Shift+A)",
       onClick: (e) => {
         e.preventDefault();
+        e.stopPropagation();
         navigateArtifacts(null);
       },
     }, [
-      el("span", { iconSvg: ICONS.artifacts }),
+      el("span", { className: "df-leading-slot cm-ma-nav-icon", iconSvg: ICONS.artifacts }),
       el("span", { className: "cm-ma-nav-label", text: "Artifacts" }),
     ]);
 
-    const row = anchor.closest("li") || anchor.parentElement;
-    if (row && row.tagName === "LI") {
-      const li = el("li", { className: row.className }, [btn]);
-      row.insertAdjacentElement("afterend", li);
+    const { node: insertAfter, asListItem } = findInsertionTarget(anchor, nav);
+    if (asListItem) {
+      const li = el("li", { className: insertAfter.className, dataset: { cmMaNavWrap: "1" } }, [btn]);
+      insertAfter.insertAdjacentElement("afterend", li);
       navInjected = li;
-    } else if (anchor.parentElement) {
-      anchor.insertAdjacentElement("afterend", btn);
+    } else if (insertAfter.parentElement) {
+      insertAfter.insertAdjacentElement("afterend", btn);
       navInjected = btn;
     }
     updateNavActiveState();
+  }
+
+  function ensureMounted() {
+    if (document.head && !document.querySelector(`link[href="${STYLESHEET_HREF}"]`)) {
+      const nonce = document.querySelector("script[nonce], link[nonce]")?.nonce ||
+        document.querySelector("script[nonce], link[nonce]")?.getAttribute("nonce") ||
+        undefined;
+      document.head.append(el("link", { rel: "stylesheet", href: STYLESHEET_HREF, nonce }));
+    }
+    if (rootEl && !rootEl.isConnected && document.body) {
+      document.body.append(rootEl);
+    }
+    ensureSidebarEntry();
+    updateSidebarOffset();
   }
 
   // ── 会话中自动识别 Magpie Artifact 链接并加快捷预览按钮 ──────
@@ -1049,10 +1207,29 @@
     if (chatScanTimer) return;
     chatScanTimer = setTimeout(() => {
       chatScanTimer = null;
-      ensureSidebarEntry();
+      ensureMounted();
       scanConversationLinks();
     }, 250);
   }
+
+  // 点击侧边栏其他导航项/会话行或顶部模式切换标签时，自动退出 Artifacts 覆盖层，避免与原页面路由状态脱节
+  document.addEventListener("click", (event) => {
+    if (!state.active) return;
+    const target = event.target instanceof Element ? event.target : null;
+    if (!target) return;
+    if (target.closest(".cm-ma-root, .cm-ma-drawer, .cm-ma-dialog, .cm-ma-nav-item")) return;
+    if (target.closest(NATIVE_ARTIFACTS_SELECTOR)) return;
+
+    const inSidebar = target.closest(".dframe-sidebar, [data-app-frame-sidebar], nav, aside, [data-testid*='sidebar']");
+    const inModeBar = target.closest('.df-titlebar, [data-chrome-switcher], [role="tablist"], [role="radiogroup"]');
+    const isNavClick = Boolean(
+      (inSidebar && target.closest("[data-nav-item], [data-row], [data-row-main-button], a[href]")) ||
+      (inModeBar && target.closest('[role="tab"], [role="radio"], [aria-pressed], a[href]')),
+    );
+    if (isNavClick) {
+      leaveArtifacts({ restoreRoute: false });
+    }
+  }, true);
 
   // ── 拦截 SPA 历史变更 ─────────────────────────────────────────
 
@@ -1073,7 +1250,7 @@
   window.addEventListener("keydown", (event) => {
     if (event.altKey && event.shiftKey && event.code === "KeyA") {
       event.preventDefault();
-      if (state.active) leaveArtifacts();
+      if (state.active) leaveArtifacts({ restoreRoute: true });
       else navigateArtifacts(null);
       return;
     }
@@ -1093,8 +1270,9 @@
     const observer = new MutationObserver(scheduleDomSync);
     observer.observe(document.body, { childList: true, subtree: true });
     window.addEventListener("resize", updateSidebarOffset);
+    setInterval(ensureMounted, 1000);
 
-    ensureSidebarEntry();
+    ensureMounted();
     parseRoute();
     scanConversationLinks();
   }
