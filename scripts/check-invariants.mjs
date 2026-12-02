@@ -137,10 +137,10 @@ export const PERSONAL_INVARIANTS = [
   },
   {
     id: "INV-CUSTOM-08",
-    title: "独立目录自动软链共享 CLI 资产及 CLI 优先 settings.json 合并与代理劫持拦截",
+    title: "独立目录自动软链共享 CLI 资产/会话目录及 CLI 优先 settings.json 合并与代理劫持拦截",
     file: "crates/claude-local/src/backend.rs",
-    mustContain: ["fn sync_cli_shared_assets", "fn merge_code_settings", "fn sync_host_code_settings", "TARGET_CODE_SETTINGS_FORBIDDEN_ENV_KEYS"],
-    fix: "检查 crates/claude-local/src/backend.rs 的 sync_cli_shared_assets / merge_code_settings / sync_host_code_settings 及其在 launch 中的调用。",
+    mustContain: ["CLI_MERGED_SESSION_DIRS", "fn merge_session_dir_into_cli", "fn sync_cli_shared_assets", "fn merge_code_settings", "fn sync_host_code_settings", "TARGET_CODE_SETTINGS_FORBIDDEN_ENV_KEYS"],
+    fix: "检查 crates/claude-local/src/backend.rs 的 CLI_MERGED_SESSION_DIRS / merge_session_dir_into_cli / sync_cli_shared_assets / merge_code_settings / sync_host_code_settings 及其在 launch 中的调用。",
   },
   {
     id: "INV-FORK-01",
