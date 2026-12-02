@@ -1,0 +1,9 @@
+{
+  "id": "magpie-artifacts",
+  "name": "Magpie Artifacts",
+  "version": "1.0.0",
+  "author": "ClaudeMom",
+  "description": "将本机 Magpie Artifacts 接入 Claude Desktop 的 Artifacts 页面，支持原版画廊卡片、页内多版本实时预览、一键团队分享与会话内快速预览抽屉（Alt+Shift+A 打开）。",
+  "scripts": ["magpie-artifacts.js"],
+  "styles": ["magpie-artifacts.css"]
+}

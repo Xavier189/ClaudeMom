@@ -103,6 +103,10 @@ const ASSETS: &[(&str, &[u8])] = &[
         include_bytes!("../runtime/memory.mjs"),
     ),
     (
+        "magpie-artifacts.mjs",
+        include_bytes!("../runtime/magpie-artifacts.mjs"),
+    ),
+    (
         "demo/index.html",
         include_bytes!("../runtime/demo/index.html"),
     ),
