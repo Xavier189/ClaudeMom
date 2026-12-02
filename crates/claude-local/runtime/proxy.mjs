@@ -31,6 +31,7 @@ import { isPatchedStartupAsset, startupAssets } from "./scripts/patch-dictation-
 import { createGatewayStreamParser, createStateStore, gatewayBody, gatewayHttpError, gatewayModel, gatewayTarget, isLocalNetworkHost, isPrivateFile, mergePoolModels, modelList, modelSelectors, modelWindow, normalizeCurrentUserAccess, opencodeSessionHeaders, planProfile, requestSessionId, runtimeConfig, sanitizeJsonValue } from "./runtime.mjs";
 import { createOfficialAssets, loadCoworkSystemPrompt } from "./official-assets.mjs";
 import { EXTENSION_PREFIX, createExtensions } from "./extensions.mjs";
+import { handleMagpieArtifactsRequest } from "./magpie-artifacts.mjs";
 import { DIRECTORY_MARKETPLACE, installablePlugin, installedDirectoryRecord, libraryItem, pluginRecord, pluginRepository, zipSubtree } from "./plugins.mjs";
 import { createBlobStore, createProjectApi, withProjectContext, withProjectMessages } from "./projects.mjs";
 import { createMemoryApi, createMemoryStore, withMemoryContext } from "./memory.mjs";
@@ -3284,6 +3285,9 @@ function handle(req, res, hostHeader) {
       (isMainClaudeHost || hostName === "api.anthropic.com") &&
       /^\/api\/(?:organizations\/[^/]+\/)?model_selector\/[^/]+\/?$/.test(url.pathname)) {
     return mockApi(req, res, url);
+  }
+  if (runtime.managed && isMainClaudeHost && handleMagpieArtifactsRequest(req, res, url)) {
+    return;
   }
   if (runtime.managed && isMainClaudeHost && url.pathname.startsWith("/__codex_plus/")) {
     const asset = extensions && ["GET", "HEAD"].includes(req.method) && url.pathname.startsWith(EXTENSION_PREFIX)

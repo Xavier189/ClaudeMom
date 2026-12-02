@@ -1,0 +1,1072 @@
+/* Magpie Artifacts — Claude Desktop 原生质感页面扩展样式
+ *
+ * 遵循 Claude Desktop (v2) 设计语言与现代 CSS 实践：
+ * - 自动继承 Claude Desktop 的 light/dark 表面、文字、边框和衬线字体令牌，并提供原生回退；
+ * - 无全局 * 重置，全部样式作用域收口到 .cm-ma-* 组件前缀；
+ * - 原生 <dialog> 显式声明 dialog:modal 与 dialog::backdrop 的滚动隔离，不无条件覆盖 display。
+ */
+
+.cm-ma-root,
+.cm-ma-drawer,
+.cm-ma-dialog,
+.cm-ma-toast-host {
+  --cm-ma-bg-light: #faf9f5;
+  --cm-ma-bg-dark: #262624;
+  --cm-ma-surface-light: #ffffff;
+  --cm-ma-surface-dark: #30302e;
+  --cm-ma-subtle-light: #f0eee6;
+  --cm-ma-subtle-dark: #1f1e1d;
+  --cm-ma-hover-light: rgba(20, 20, 19, 0.055);
+  --cm-ma-hover-dark: rgba(250, 249, 245, 0.075);
+  --cm-ma-text-light: #141413;
+  --cm-ma-text-dark: #faf9f5;
+  --cm-ma-muted-light: #6b6a65;
+  --cm-ma-muted-dark: #a3a29c;
+  --cm-ma-border-light: rgba(20, 20, 19, 0.11);
+  --cm-ma-border-dark: rgba(250, 249, 245, 0.12);
+  --cm-ma-border-strong-light: rgba(20, 20, 19, 0.2);
+  --cm-ma-border-strong-dark: rgba(250, 249, 245, 0.22);
+  --cm-ma-accent-light: #c96442;
+  --cm-ma-accent-dark: #d97757;
+  --cm-ma-accent-soft-light: rgba(201, 100, 66, 0.11);
+  --cm-ma-accent-soft-dark: rgba(217, 119, 87, 0.16);
+  --cm-ma-green-light: #1f7a4c;
+  --cm-ma-green-dark: #4cc38a;
+  --cm-ma-green-soft-light: rgba(31, 122, 76, 0.1);
+  --cm-ma-green-soft-dark: rgba(76, 195, 138, 0.14);
+  --cm-ma-danger-light: #c53b32;
+  --cm-ma-danger-dark: #ef6b63;
+  --cm-ma-danger-soft-light: rgba(197, 59, 50, 0.1);
+  --cm-ma-danger-soft-dark: rgba(239, 107, 99, 0.15);
+
+  --cm-ma-bg: var(--cm-ma-bg-light);
+  --cm-ma-surface: var(--cm-ma-surface-light);
+  --cm-ma-subtle: var(--cm-ma-subtle-light);
+  --cm-ma-hover: var(--cm-ma-hover-light);
+  --cm-ma-text: var(--cm-ma-text-light);
+  --cm-ma-muted: var(--cm-ma-muted-light);
+  --cm-ma-border: var(--cm-ma-border-light);
+  --cm-ma-border-strong: var(--cm-ma-border-strong-light);
+  --cm-ma-accent: var(--cm-ma-accent-light);
+  --cm-ma-accent-soft: var(--cm-ma-accent-soft-light);
+  --cm-ma-green: var(--cm-ma-green-light);
+  --cm-ma-green-soft: var(--cm-ma-green-soft-light);
+  --cm-ma-danger: var(--cm-ma-danger-light);
+  --cm-ma-danger-soft: var(--cm-ma-danger-soft-light);
+  --cm-ma-serif: var(--font-serif, "anthropic-serif", Georgia, "Songti SC", serif);
+  --cm-ma-sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", sans-serif;
+  --cm-ma-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.04), 0 4px 12px rgba(0, 0, 0, 0.03);
+  --cm-ma-shadow-card-hover: 0 4px 16px rgba(0, 0, 0, 0.08), 0 1px 3px rgba(0, 0, 0, 0.05);
+  --cm-ma-radius-sm: 8px;
+  --cm-ma-radius-md: 12px;
+  --cm-ma-radius-lg: 16px;
+
+  color-scheme: light dark;
+  font-family: var(--cm-ma-sans);
+  color: var(--cm-ma-text);
+  box-sizing: border-box;
+}
+
+@media (prefers-color-scheme: dark) {
+  .cm-ma-root,
+  .cm-ma-drawer,
+  .cm-ma-dialog,
+  .cm-ma-toast-host {
+    --cm-ma-bg: var(--cm-ma-bg-dark);
+    --cm-ma-surface: var(--cm-ma-surface-dark);
+    --cm-ma-subtle: var(--cm-ma-subtle-dark);
+    --cm-ma-hover: var(--cm-ma-hover-dark);
+    --cm-ma-text: var(--cm-ma-text-dark);
+    --cm-ma-muted: var(--cm-ma-muted-dark);
+    --cm-ma-border: var(--cm-ma-border-dark);
+    --cm-ma-border-strong: var(--cm-ma-border-strong-dark);
+    --cm-ma-accent: var(--cm-ma-accent-dark);
+    --cm-ma-accent-soft: var(--cm-ma-accent-soft-dark);
+    --cm-ma-green: var(--cm-ma-green-dark);
+    --cm-ma-green-soft: var(--cm-ma-green-soft-dark);
+    --cm-ma-danger: var(--cm-ma-danger-dark);
+    --cm-ma-danger-soft: var(--cm-ma-danger-soft-dark);
+    --cm-ma-shadow-card: 0 1px 3px rgba(0, 0, 0, 0.28);
+    --cm-ma-shadow-card-hover: 0 8px 24px rgba(0, 0, 0, 0.4);
+  }
+}
+
+@supports (color: light-dark(white, black)) {
+  .cm-ma-root,
+  .cm-ma-drawer,
+  .cm-ma-dialog,
+  .cm-ma-toast-host {
+    --cm-ma-bg: light-dark(var(--cm-ma-bg-light), var(--cm-ma-bg-dark));
+    --cm-ma-surface: light-dark(var(--cm-ma-surface-light), var(--cm-ma-surface-dark));
+    --cm-ma-subtle: light-dark(var(--cm-ma-subtle-light), var(--cm-ma-subtle-dark));
+    --cm-ma-hover: light-dark(var(--cm-ma-hover-light), var(--cm-ma-hover-dark));
+    --cm-ma-text: light-dark(var(--cm-ma-text-light), var(--cm-ma-text-dark));
+    --cm-ma-muted: light-dark(var(--cm-ma-muted-light), var(--cm-ma-muted-dark));
+    --cm-ma-border: light-dark(var(--cm-ma-border-light), var(--cm-ma-border-dark));
+    --cm-ma-border-strong: light-dark(var(--cm-ma-border-strong-light), var(--cm-ma-border-strong-dark));
+    --cm-ma-accent: light-dark(var(--cm-ma-accent-light), var(--cm-ma-accent-dark));
+    --cm-ma-accent-soft: light-dark(var(--cm-ma-accent-soft-light), var(--cm-ma-accent-soft-dark));
+    --cm-ma-green: light-dark(var(--cm-ma-green-light), var(--cm-ma-green-dark));
+    --cm-ma-green-soft: light-dark(var(--cm-ma-green-soft-light), var(--cm-ma-green-soft-dark));
+    --cm-ma-danger: light-dark(var(--cm-ma-danger-light), var(--cm-ma-danger-dark));
+    --cm-ma-danger-soft: light-dark(var(--cm-ma-danger-soft-light), var(--cm-ma-danger-soft-dark));
+  }
+}
+
+/* 严格跟随 Claude Desktop 显式切换的主题模式（data-mode="light" / "dark"） */
+html[data-mode="light"] :is(.cm-ma-root, .cm-ma-drawer, .cm-ma-dialog, .cm-ma-toast-host) {
+  color-scheme: light;
+}
+
+html[data-mode="dark"] :is(.cm-ma-root, .cm-ma-drawer, .cm-ma-dialog, .cm-ma-toast-host) {
+  color-scheme: dark;
+}
+
+/* ── 主工作区（覆盖 /artifacts 右侧内容区，保留 Claude 原生左侧栏完整可交互） ── */
+
+.cm-ma-root {
+  position: fixed;
+  inset-block-start: var(--cm-ma-top-offset, 0px);
+  inset-block-end: 0;
+  inset-inline-start: var(--cm-ma-sidebar-w, 0px);
+  inset-inline-end: 0;
+  z-index: 40;
+  background: var(--cm-ma-bg);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  transition: inset-inline-start 160ms ease;
+}
+
+.cm-ma-root[hidden] {
+  display: none;
+}
+
+.cm-ma-gallery-scroll {
+  flex: 1 1 auto;
+  overflow-y: auto;
+  padding-block: 28px 56px;
+  padding-inline: clamp(20px, 4vw, 48px);
+}
+
+.cm-ma-container {
+  max-width: 1180px;
+  margin-inline: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+/* ── 顶部标题与控制栏 ── */
+
+.cm-ma-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.cm-ma-title-group {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.cm-ma-title {
+  margin: 0;
+  font-family: var(--cm-ma-serif);
+  font-size: 30px;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  line-height: 1.15;
+  color: var(--cm-ma-text);
+}
+
+.cm-ma-count {
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  color: var(--cm-ma-muted);
+  background: var(--cm-ma-subtle);
+  border: 1px solid var(--cm-ma-border);
+  border-radius: 999px;
+  padding-block: 2px;
+  padding-inline: 10px;
+}
+
+.cm-ma-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--cm-ma-muted);
+  padding-block: 3px;
+  padding-inline: 10px;
+  border-radius: 999px;
+  background: var(--cm-ma-surface);
+  border: 1px solid var(--cm-ma-border);
+}
+
+.cm-ma-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--cm-ma-muted);
+}
+
+.cm-ma-status-pill[data-online="true"] .cm-ma-status-dot {
+  background: var(--cm-ma-green);
+}
+
+.cm-ma-status-pill[data-online="false"] .cm-ma-status-dot {
+  background: var(--cm-ma-danger);
+}
+
+.cm-ma-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cm-ma-search-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.cm-ma-search-icon {
+  position: absolute;
+  inset-inline-start: 11px;
+  width: 15px;
+  height: 15px;
+  color: var(--cm-ma-muted);
+  pointer-events: none;
+}
+
+.cm-ma-search {
+  width: clamp(190px, 24vw, 280px);
+  height: 36px;
+  padding-inline: 34px 12px;
+  border-radius: var(--cm-ma-radius-sm);
+  border: 1px solid var(--cm-ma-border);
+  background: var(--cm-ma-surface);
+  color: var(--cm-ma-text);
+  font-size: 13.5px;
+  font-family: inherit;
+  outline: none;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.cm-ma-search:focus {
+  border-color: var(--cm-ma-accent);
+  box-shadow: 0 0 0 2px var(--cm-ma-accent-soft);
+}
+
+.cm-ma-search::placeholder {
+  color: var(--cm-ma-muted);
+}
+
+/* ── 按钮与控件 ── */
+
+.cm-ma-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 34px;
+  padding-inline: 12px;
+  border-radius: var(--cm-ma-radius-sm);
+  border: 1px solid var(--cm-ma-border);
+  background: var(--cm-ma-surface);
+  color: var(--cm-ma-text);
+  font-size: 13px;
+  font-weight: 500;
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.cm-ma-btn:hover:not(:disabled) {
+  background: var(--cm-ma-hover);
+  border-color: var(--cm-ma-border-strong);
+}
+
+.cm-ma-btn:focus-visible {
+  outline: 2px solid var(--cm-ma-accent);
+  outline-offset: 1px;
+}
+
+.cm-ma-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.cm-ma-btn-icon {
+  width: 34px;
+  padding-inline: 0;
+}
+
+.cm-ma-btn-sm {
+  height: 28px;
+  padding-inline: 9px;
+  font-size: 12px;
+  border-radius: 7px;
+}
+
+.cm-ma-btn-primary {
+  background: var(--cm-ma-accent);
+  border-color: var(--cm-ma-accent);
+  color: #ffffff;
+}
+
+.cm-ma-btn-primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--cm-ma-accent) 88%, black);
+  border-color: color-mix(in srgb, var(--cm-ma-accent) 88%, black);
+}
+
+.cm-ma-btn-danger {
+  color: var(--cm-ma-danger);
+}
+
+.cm-ma-btn-danger:hover:not(:disabled) {
+  background: var(--cm-ma-danger-soft);
+  border-color: color-mix(in srgb, var(--cm-ma-danger) 40%, transparent);
+}
+
+.cm-ma-btn-danger-solid {
+  background: var(--cm-ma-danger);
+  border-color: var(--cm-ma-danger);
+  color: #ffffff;
+}
+
+.cm-ma-btn-danger-solid:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--cm-ma-danger) 88%, black);
+  border-color: color-mix(in srgb, var(--cm-ma-danger) 88%, black);
+}
+
+.cm-ma-btn svg {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+}
+
+.cm-ma-btn-sm svg {
+  width: 13px;
+  height: 13px;
+}
+
+.cm-ma-segmented {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px;
+  border-radius: 9px;
+  background: var(--cm-ma-subtle);
+  border: 1px solid var(--cm-ma-border);
+  gap: 2px;
+}
+
+.cm-ma-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding-inline: 10px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--cm-ma-muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  font-family: inherit;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.cm-ma-seg-btn:hover:not([aria-pressed="true"]) {
+  color: var(--cm-ma-text);
+}
+
+.cm-ma-seg-btn[aria-pressed="true"] {
+  background: var(--cm-ma-surface);
+  color: var(--cm-ma-text);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+.cm-ma-seg-btn svg {
+  width: 14px;
+  height: 14px;
+}
+
+/* ── 筛选与排序条 ── */
+
+.cm-ma-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid var(--cm-ma-border);
+}
+
+.cm-ma-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cm-ma-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  padding-inline: 12px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--cm-ma-muted);
+  font-size: 13px;
+  font-weight: 500;
+  font-family: inherit;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+}
+
+.cm-ma-tab:hover:not([aria-selected="true"]) {
+  background: var(--cm-ma-hover);
+  color: var(--cm-ma-text);
+}
+
+.cm-ma-tab[aria-selected="true"] {
+  background: var(--cm-ma-surface);
+  border-color: var(--cm-ma-border-strong);
+  color: var(--cm-ma-text);
+}
+
+.cm-ma-tab-count {
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.72;
+}
+
+.cm-ma-select {
+  height: 32px;
+  padding-inline: 10px 26px;
+  border-radius: var(--cm-ma-radius-sm);
+  border: 1px solid var(--cm-ma-border);
+  background: var(--cm-ma-surface);
+  color: var(--cm-ma-text);
+  font-size: 12.5px;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+/* ── 画廊卡片网格（复刻官方 16:10 实时缩略预览卡片） ── */
+
+.cm-ma-grid {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+  gap: 18px;
+}
+
+.cm-ma-card {
+  display: flex;
+  flex-direction: column;
+  border-radius: var(--cm-ma-radius-md);
+  corner-shape: squircle;
+  border: 1px solid var(--cm-ma-border);
+  background: var(--cm-ma-surface);
+  box-shadow: var(--cm-ma-shadow-card);
+  overflow: hidden;
+  transition: transform 160ms ease, box-shadow 160ms ease, border-color 160ms ease;
+}
+
+.cm-ma-card:hover {
+  transform: translateY(-2px);
+  box-shadow: var(--cm-ma-shadow-card-hover);
+  border-color: var(--cm-ma-border-strong);
+}
+
+.cm-ma-thumb {
+  position: relative;
+  aspect-ratio: 16 / 10;
+  width: 100%;
+  background: var(--cm-ma-subtle);
+  border-bottom: 1px solid var(--cm-ma-border);
+  overflow: hidden;
+  cursor: pointer;
+}
+
+.cm-ma-thumb-frame {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 1280px;
+  height: 800px;
+  border: 0;
+  transform-origin: 0 0;
+  pointer-events: none;
+  background: #ffffff;
+}
+
+.cm-ma-thumb-placeholder {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--cm-ma-muted);
+  font-size: 12.5px;
+  background: linear-gradient(135deg, var(--cm-ma-subtle), var(--cm-ma-bg));
+}
+
+.cm-ma-thumb-badges {
+  position: absolute;
+  inset-block-start: 10px;
+  inset-inline: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.cm-ma-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding-block: 3px;
+  padding-inline: 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  backdrop-filter: blur(8px);
+  background: color-mix(in srgb, var(--cm-ma-surface) 88%, transparent);
+  border: 1px solid var(--cm-ma-border);
+  color: var(--cm-ma-text);
+}
+
+.cm-ma-badge-shared {
+  background: color-mix(in srgb, var(--cm-ma-green-soft) 92%, var(--cm-ma-surface));
+  border-color: color-mix(in srgb, var(--cm-ma-green) 35%, transparent);
+  color: var(--cm-ma-green);
+}
+
+.cm-ma-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 15px 13px;
+  flex: 1 1 auto;
+}
+
+.cm-ma-card-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--cm-ma-text);
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cm-ma-card-title:hover {
+  color: var(--cm-ma-accent);
+}
+
+.cm-ma-card-desc {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.48;
+  color: var(--cm-ma-muted);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  min-height: 1.48em;
+}
+
+.cm-ma-card-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 6px;
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--cm-ma-muted);
+}
+
+.cm-ma-agent-tag {
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding-block: 1px;
+  padding-inline: 7px;
+  border-radius: 5px;
+  background: var(--cm-ma-subtle);
+}
+
+.cm-ma-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--cm-ma-border);
+}
+
+.cm-ma-card-actions .cm-ma-spacer {
+  flex: 1 1 auto;
+}
+
+/* ── 列表视图 ── */
+
+.cm-ma-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border: 1px solid var(--cm-ma-border);
+  border-radius: var(--cm-ma-radius-md);
+  background: var(--cm-ma-surface);
+  overflow: hidden;
+}
+
+.cm-ma-list-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 13px 16px;
+  transition: background-color 120ms ease;
+}
+
+.cm-ma-list-row:not(:last-child) {
+  border-bottom: 1px solid var(--cm-ma-border);
+}
+
+.cm-ma-list-row:hover {
+  background: var(--cm-ma-hover);
+}
+
+.cm-ma-list-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 9px;
+  background: var(--cm-ma-subtle);
+  border: 1px solid var(--cm-ma-border);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--cm-ma-accent);
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+.cm-ma-list-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  cursor: pointer;
+}
+
+.cm-ma-list-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cm-ma-list-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--cm-ma-muted);
+  flex-shrink: 0;
+}
+
+/* ── 空状态 / 离线提示 ── */
+
+.cm-ma-empty {
+  margin-block: 36px;
+  padding: 44px 28px;
+  border-radius: var(--cm-ma-radius-lg);
+  border: 1px dashed var(--cm-ma-border-strong);
+  background: var(--cm-ma-surface);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+
+.cm-ma-empty-icon {
+  width: 52px;
+  height: 52px;
+  border-radius: 14px;
+  background: var(--cm-ma-accent-soft);
+  color: var(--cm-ma-accent);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.cm-ma-empty h2 {
+  margin: 0;
+  font-family: var(--cm-ma-serif);
+  font-size: 21px;
+  font-weight: 500;
+}
+
+.cm-ma-empty p {
+  margin: 0;
+  max-width: 520px;
+  font-size: 13.5px;
+  line-height: 1.6;
+  color: var(--cm-ma-muted);
+}
+
+.cm-ma-prompt-chips {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.cm-ma-prompt-chip {
+  padding-block: 7px;
+  padding-inline: 13px;
+  border-radius: 999px;
+  border: 1px solid var(--cm-ma-border);
+  background: var(--cm-ma-bg);
+  color: var(--cm-ma-text);
+  font-size: 12.5px;
+  font-family: inherit;
+  cursor: pointer;
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+
+.cm-ma-prompt-chip:hover {
+  border-color: var(--cm-ma-accent);
+  background: var(--cm-ma-accent-soft);
+}
+
+/* ── 页内全屏详情预览工作台 ── */
+
+.cm-ma-viewer {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  width: 100%;
+  background: var(--cm-ma-bg);
+}
+
+.cm-ma-viewer-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 54px;
+  padding-block: 8px;
+  padding-inline: 16px;
+  border-bottom: 1px solid var(--cm-ma-border);
+  background: var(--cm-ma-surface);
+  flex-wrap: wrap;
+}
+
+.cm-ma-viewer-left,
+.cm-ma-viewer-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.cm-ma-viewer-left {
+  flex: 1 1 260px;
+}
+
+.cm-ma-viewer-title-wrap {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.cm-ma-viewer-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--cm-ma-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cm-ma-viewer-sub {
+  font-size: 11.5px;
+  color: var(--cm-ma-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cm-ma-stage {
+  flex: 1 1 auto;
+  display: flex;
+  justify-content: center;
+  align-items: stretch;
+  background: var(--cm-ma-subtle);
+  overflow: auto;
+  padding: 0;
+  transition: padding 160ms ease;
+}
+
+.cm-ma-stage[data-viewport="tablet"],
+.cm-ma-stage[data-viewport="mobile"] {
+  padding: 20px;
+}
+
+.cm-ma-stage-frame {
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: #ffffff;
+  transition: width 180ms ease, border-radius 180ms ease, box-shadow 180ms ease;
+}
+
+.cm-ma-stage[data-viewport="tablet"] .cm-ma-stage-frame {
+  width: min(768px, 100%);
+  border-radius: var(--cm-ma-radius-md);
+  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.14);
+}
+
+.cm-ma-stage[data-viewport="mobile"] .cm-ma-stage-frame {
+  width: min(390px, 100%);
+  border-radius: 22px;
+  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.16);
+}
+
+/* ── 会话内右侧滑出预览抽屉 ── */
+
+.cm-ma-drawer {
+  position: fixed;
+  inset-block-start: var(--cm-ma-top-offset, 0px);
+  inset-block-end: 0;
+  inset-inline-end: 0;
+  width: min(52vw, 760px);
+  min-width: 360px;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  background: var(--cm-ma-surface);
+  border-inline-start: 1px solid var(--cm-ma-border-strong);
+  box-shadow: -12px 0 36px rgba(0, 0, 0, 0.16);
+}
+
+.cm-ma-drawer[hidden] {
+  display: none;
+}
+
+/* ── 会话消息中的快捷预览胶囊 ── */
+
+.cm-ma-chat-chip-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-inline-start: 8px;
+  vertical-align: middle;
+}
+
+.cm-ma-chat-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding-inline: 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(201, 100, 66, 0.35);
+  background: rgba(201, 100, 66, 0.1);
+  color: #c96442;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  line-height: 1;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+html[data-mode="dark"] .cm-ma-chat-chip {
+  color: #e48c6f;
+  background: rgba(217, 119, 87, 0.16);
+  border-color: rgba(217, 119, 87, 0.4);
+}
+
+.cm-ma-chat-chip:hover {
+  background: rgba(201, 100, 66, 0.18);
+  border-color: rgba(201, 100, 66, 0.6);
+}
+
+/* ── 左侧导航栏兜底注入的原生质感 Artifacts 入口 ── */
+
+.cm-ma-nav-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 34px;
+  padding-block: 6px;
+  padding-inline: 10px;
+  border-radius: 8px;
+  text-decoration: none;
+  color: inherit;
+  font-size: 14px;
+  font-weight: 450;
+  cursor: pointer;
+  border: none;
+  background: transparent;
+  box-sizing: border-box;
+  transition: background-color 120ms ease;
+}
+
+.cm-ma-nav-item:hover {
+  background: rgba(128, 128, 128, 0.12);
+}
+
+.cm-ma-nav-item[aria-current="page"] {
+  background: rgba(128, 128, 128, 0.16);
+  font-weight: 550;
+}
+
+.cm-ma-nav-item svg {
+  width: 17px;
+  height: 17px;
+  flex-shrink: 0;
+  opacity: 0.85;
+}
+
+.cm-ma-nav-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* ── 原生 <dialog>（分享 / 删除确认） ── */
+
+.cm-ma-dialog {
+  padding: 0;
+  border: 1px solid var(--cm-ma-border-strong);
+  border-radius: var(--cm-ma-radius-lg);
+  corner-shape: squircle;
+  background: var(--cm-ma-surface);
+  color: var(--cm-ma-text);
+  width: min(460px, calc(100vw - 32px));
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.25);
+  overflow: hidden;
+}
+
+.cm-ma-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+.cm-ma-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(3px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.cm-ma-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.cm-ma-dialog-body {
+  padding: 22px 22px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.cm-ma-dialog-title {
+  margin: 0;
+  font-family: var(--cm-ma-serif);
+  font-size: 20px;
+  font-weight: 500;
+}
+
+.cm-ma-dialog-text {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--cm-ma-muted);
+}
+
+.cm-ma-share-box {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: var(--cm-ma-radius-sm);
+  border: 1px solid var(--cm-ma-border-strong);
+  background: var(--cm-ma-subtle);
+}
+
+.cm-ma-share-url {
+  flex: 1 1 auto;
+  min-width: 0;
+  border: 0;
+  background: transparent;
+  color: var(--cm-ma-text);
+  font-size: 12.5px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  outline: none;
+}
+
+.cm-ma-dialog-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 14px 22px;
+  border-top: 1px solid var(--cm-ma-border);
+  background: var(--cm-ma-bg);
+}
+
+.cm-ma-dialog-footer .cm-ma-spacer {
+  flex: 1 1 auto;
+}
+
+/* ── 轻提示 Toast ── */
+
+.cm-ma-toast-host {
+  position: fixed;
+  inset-block-end: 20px;
+  inset-inline-end: 24px;
+  z-index: 90;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.cm-ma-toast {
+  padding: 9px 14px;
+  border-radius: var(--cm-ma-radius-sm);
+  border: 1px solid var(--cm-ma-border-strong);
+  background: var(--cm-ma-surface);
+  color: var(--cm-ma-text);
+  font-size: 13px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16);
+  pointer-events: auto;
+}

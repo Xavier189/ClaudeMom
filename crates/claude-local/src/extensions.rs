@@ -33,6 +33,18 @@ pub(crate) const BUILTIN: &[(&str, &[u8])] = &[
         include_bytes!("../assets/extensions/desk-pet/desk-pet.js"),
     ),
     (
+        "extensions-builtin/magpie-artifacts/manifest.json",
+        include_bytes!("../assets/extensions/magpie-artifacts/manifest.json"),
+    ),
+    (
+        "extensions-builtin/magpie-artifacts/magpie-artifacts.css",
+        include_bytes!("../assets/extensions/magpie-artifacts/magpie-artifacts.css"),
+    ),
+    (
+        "extensions-builtin/magpie-artifacts/magpie-artifacts.js",
+        include_bytes!("../assets/extensions/magpie-artifacts/magpie-artifacts.js"),
+    ),
+    (
         "extensions-builtin/wide-chat/manifest.json",
         include_bytes!("../assets/extensions/wide-chat/manifest.json"),
     ),
@@ -482,7 +494,10 @@ mod tests {
     #[test]
     fn builtin_extensions_are_valid_and_complete() {
         let builtin = builtin_manifests();
-        assert_eq!(builtin.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["desk-pet", "wide-chat"]);
+        assert_eq!(
+            builtin.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+            ["desk-pet", "magpie-artifacts", "wide-chat"]
+        );
         for manifest in &builtin {
             for file in manifest.scripts.iter().chain(&manifest.styles) {
                 let path = format!("extensions-builtin/{}/{file}", manifest.id);
@@ -509,7 +524,7 @@ mod tests {
 
         let list = list_in(root.path());
         assert_eq!(list.iter().map(|item| (item.id.as_str(), item.builtin)).collect::<Vec<_>>(),
-            [("desk-pet", true), ("wide-chat", true), ("theme", false)]);
+            [("desk-pet", true), ("magpie-artifacts", true), ("wide-chat", true), ("theme", false)]);
         assert!(list.iter().all(|item| !item.enabled));
 
         let list = set_enabled_in(root.path(), "theme", true).unwrap();

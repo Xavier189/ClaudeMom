@@ -143,6 +143,20 @@ export const PERSONAL_INVARIANTS = [
     fix: "检查 crates/claude-local/src/backend.rs 的 CLI_MERGED_SESSION_DIRS / merge_session_dir_into_cli / sync_cli_shared_assets / merge_code_settings / sync_host_code_settings 及其在 launch 中的调用。",
   },
   {
+    id: "INV-CUSTOM-09",
+    title: "内置 Magpie Artifacts 页面扩展与本地同源桥接",
+    file: "crates/claude-local/runtime/proxy.mjs",
+    mustContain: ['from "./magpie-artifacts.mjs"', "handleMagpieArtifactsRequest(req, res, url)"],
+    fix: "检查 crates/claude-local/runtime/proxy.mjs、magpie-artifacts.mjs、backend.rs ASSETS 与 extensions.rs BUILTIN 中的 magpie-artifacts 桥接及内置扩展。",
+  },
+  {
+    id: "INV-CUSTOM-09B",
+    title: "内置 Magpie Artifacts 扩展随二进制打包注册",
+    file: "crates/claude-local/src/extensions.rs",
+    mustContain: ["extensions-builtin/magpie-artifacts/manifest.json", "extensions-builtin/magpie-artifacts/magpie-artifacts.js", "extensions-builtin/magpie-artifacts/magpie-artifacts.css"],
+    fix: "检查 crates/claude-local/src/extensions.rs 的 BUILTIN 列表是否保留 magpie-artifacts 三件套。",
+  },
+  {
     id: "INV-FORK-01",
     title: "发版脚本具备个人 Fork 防误触保护",
     file: "scripts/release.mjs",
