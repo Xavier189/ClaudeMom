@@ -2255,6 +2255,22 @@ const CLI_SHARED_SUBPATHS: &[&str] = &[
     "CLAUDE.md",
 ];
 
+/// 独立目录模式下（`codeShareHome = false`）需与本机 CLI 双向互通的会话状态目录（位于 `~/.claude/<name>`）：
+/// 建立软链前先把内置目录已有记录无损合并进 `~/.claude/<name>`，让桌面端 Code 会话可在终端 `claude -r`
+/// 实时查看与接管，并共享 `/rewind` 文件快照与任务状态。
+///
+/// 注意：不软链 `history.jsonl`（Claude Code 以 `O_NOFOLLOW` 打开，软链会报 `ELOOP`）与 `settings.json`
+/// （必须保持隔离并由 `merge_code_settings` 过滤代理路由键后同步）。
+#[cfg(unix)]
+const CLI_MERGED_SESSION_DIRS: &[&str] = &[
+    "projects",
+    "file-history",
+    "sessions",
+    "session-env",
+    "tasks",
+    "todos",
+];
+
 /// 按键逐项合并的二级对象段（既避免整块覆盖冲突，也便于 CLI 底座与宿主/Magpie 覆盖层精确叠加）。
 const MERGED_OBJECT_SECTIONS: &[&str] = &[
     "env",
@@ -2614,12 +2630,89 @@ fn merge_model_settings_section(
     }
 }
 
+/// 把内置目录已有会话状态目录（如 `projects/`、`file-history/`）无损合并进 `~/.claude/<name>`：
+/// - 目标缺失的文件直接复制（尽量保留原 mtime）；
+/// - 同名文件冲突时，`.jsonl`（追加写对话记录）以字节数更大者为准，其余文件以修改时间更新者为准；
+///   被覆盖的 `~/.claude` 旧副本先备份进 `overwritten_backup`，绝不丢数据。
+#[cfg(unix)]
+fn merge_session_dir_into_cli(
+    from: &Path,
+    to: &Path,
+    overwritten_backup: &Path,
+) -> Result<()> {
+    fs::create_dir_all(to).with_context(|| format!("创建 CLI 会话目录失败：{}", to.display()))?;
+    for entry in fs::read_dir(from).with_context(|| format!("读取内置会话目录失败：{}", from.display()))? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let name = entry.file_name();
+        let src = entry.path();
+        let dst = to.join(&name);
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            merge_session_dir_into_cli(&src, &dst, &overwritten_backup.join(&name))?;
+            continue;
+        }
+        if !file_type.is_file() {
+            continue;
+        }
+        let copy_preserving_mtime = |src_file: &Path, dst_file: &Path| -> Result<()> {
+            let mtime = fs::metadata(src_file).ok().and_then(|m| m.modified().ok());
+            fs::copy(src_file, dst_file).with_context(|| {
+                format!("合并会话文件失败：{} -> {}", src_file.display(), dst_file.display())
+            })?;
+            if let Some(mtime) = mtime {
+                let _ = fs::File::options()
+                    .write(true)
+                    .open(dst_file)
+                    .and_then(|file| file.set_modified(mtime));
+            }
+            Ok(())
+        };
+        if !dst.exists() {
+            copy_preserving_mtime(&src, &dst)?;
+            continue;
+        }
+        let Ok(src_meta) = fs::metadata(&src) else { continue };
+        let Ok(dst_meta) = fs::metadata(&dst) else { continue };
+        if !dst_meta.is_file() {
+            continue;
+        }
+        let is_jsonl = src
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("jsonl"));
+        let should_replace = if is_jsonl {
+            src_meta.len() > dst_meta.len()
+        } else {
+            match (src_meta.modified().ok(), dst_meta.modified().ok()) {
+                (Some(s), Some(d)) => s > d,
+                _ => false,
+            }
+        };
+        if should_replace {
+            let bak = overwritten_backup.join(&name);
+            if let Some(parent) = bak.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            fs::copy(&dst, &bak).with_context(|| {
+                format!("备份被合并覆盖的 CLI 会话文件失败：{} -> {}", dst.display(), bak.display())
+            })?;
+            copy_preserving_mtime(&src, &dst)?;
+        }
+    }
+    Ok(())
+}
+
 /// 独立目录模式下（`codeShareHome = false`），自动将本机 CLI 的 `skills` / `plugins` / `agents` /
-/// `commands` / `hooks` / `rules` / `CLAUDE.md` 与 `~/.claude.json` 以软链共享到内置目录。
+/// `commands` / `hooks` / `rules` / `CLAUDE.md`、`~/.claude.json` 以及会话状态目录
+/// （`projects` / `file-history` / `sessions` / `session-env` / `tasks` / `todos`）软链共享到内置目录。
 ///
 /// - 全部路径基于当前用户的 `home` 动态拼接，不硬编码机器用户名，换机打包即生效。
-/// - 若源路径不存在则跳过（不建悬空软链）；若目标位置已有真实文件/目录（如首启生成的空 `plugins/`），
-///   先归档备份到 `code_dir/backups/pre-symlink-<epoch>/` 再建软链；若已有旧软链指向失效/其它路径则自动修正。
+/// - 会话目录在建软链前先把内置目录中独有或更新的记录无损合并回 `~/.claude/<name>`，确保 `claude -r`
+///   与桌面端双向实时互通、零会话丢失。
+/// - 被替换的旧文件/目录均先归档备份到 `code_dir/backups/pre-symlink-<epoch>/`，过期软链自动修正。
 #[cfg(unix)]
 fn sync_cli_shared_assets(home: &Path, code_dir: &Path) -> Result<()> {
     let cli_dir = home.join(".claude");
@@ -2628,13 +2721,26 @@ fn sync_cli_shared_assets(home: &Path, code_dir: &Path) -> Result<()> {
     }
     private_dir(code_dir)?;
 
+    let mut backup_dir: Option<PathBuf> = None;
+    let mut ensure_backup_dir = || -> Result<PathBuf> {
+        if let Some(dir) = &backup_dir {
+            return Ok(dir.clone());
+        }
+        let epoch = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let candidate = code_dir.join("backups").join(format!("pre-symlink-{epoch}"));
+        fs::create_dir_all(&candidate)?;
+        backup_dir = Some(candidate.clone());
+        Ok(candidate)
+    };
+
     let mut pairs: Vec<(&str, PathBuf)> = CLI_SHARED_SUBPATHS
         .iter()
         .map(|name| (*name, cli_dir.join(name)))
         .collect();
     pairs.push((".claude.json", home.join(".claude.json")));
-
-    let mut backup_dir: Option<PathBuf> = None;
 
     for (name, source_path) in pairs {
         if !source_path.exists() {
@@ -2651,19 +2757,7 @@ fn sync_cli_shared_assets(home: &Path, code_dir: &Path) -> Result<()> {
                 })?;
             }
             Ok(_) => {
-                let dir = match &backup_dir {
-                    Some(dir) => dir.clone(),
-                    None => {
-                        let epoch = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map(|d| d.as_secs())
-                            .unwrap_or(0);
-                        let candidate = code_dir.join("backups").join(format!("pre-symlink-{epoch}"));
-                        fs::create_dir_all(&candidate)?;
-                        backup_dir = Some(candidate.clone());
-                        candidate
-                    }
-                };
+                let dir = ensure_backup_dir()?;
                 let mut target_bak = dir.join(name);
                 if target_bak.exists() {
                     target_bak = dir.join(format!("{name}-{}", std::process::id()));
@@ -2685,6 +2779,67 @@ fn sync_cli_shared_assets(home: &Path, code_dir: &Path) -> Result<()> {
         std::os::unix::fs::symlink(&source_path, &link_path).with_context(|| {
             format!(
                 "创建 CLI 资产软链失败：{} -> {}",
+                link_path.display(),
+                source_path.display()
+            )
+        })?;
+    }
+
+    for &name in CLI_MERGED_SESSION_DIRS {
+        let source_path = cli_dir.join(name);
+        let link_path = code_dir.join(name);
+        let link_meta = match fs::symlink_metadata(&link_path) {
+            Ok(meta) => Some(meta),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("检查内置会话目录路径失败：{}", link_path.display()));
+            }
+        };
+        if name != "projects" && !source_path.exists() && link_meta.is_none() {
+            continue;
+        }
+        if source_path.exists() && !source_path.is_dir() {
+            continue;
+        }
+        if !source_path.exists() {
+            if !cli_dir.exists() {
+                private_dir(&cli_dir)?;
+            }
+            private_dir(&source_path)?;
+        }
+        match link_meta {
+            Some(meta) if meta.file_type().is_symlink() => {
+                if fs::read_link(&link_path).ok().as_deref() == Some(source_path.as_path()) {
+                    continue;
+                }
+                fs::remove_file(&link_path).with_context(|| {
+                    format!("清理过期会话软链失败：{}", link_path.display())
+                })?;
+            }
+            Some(meta) => {
+                let dir = ensure_backup_dir()?;
+                if meta.is_dir() {
+                    let overwritten_bak = dir.join("overwritten-cli").join(name);
+                    merge_session_dir_into_cli(&link_path, &source_path, &overwritten_bak)?;
+                }
+                let mut target_bak = dir.join(name);
+                if target_bak.exists() {
+                    target_bak = dir.join(format!("{name}-{}", std::process::id()));
+                }
+                fs::rename(&link_path, &target_bak).with_context(|| {
+                    format!(
+                        "备份内置目录旧会话目录失败：{} -> {}",
+                        link_path.display(),
+                        target_bak.display()
+                    )
+                })?;
+            }
+            None => {}
+        }
+        std::os::unix::fs::symlink(&source_path, &link_path).with_context(|| {
+            format!(
+                "创建 CLI 会话目录软链失败：{} -> {}",
                 link_path.display(),
                 source_path.display()
             )
@@ -3352,6 +3507,11 @@ pub fn perform(action: &str) -> Result<ClaudeLocalResult> {
                 claude_processes()?.is_empty(),
                 "Claude 正在运行，请先完全退出，再从这里启动以应用本地模式"
             );
+            // 独立目录模式下先完成 CLI 资产/会话目录合并软链与 settings.json 合并，
+            // 让紧随其后的 session_sync 与 cli_import 立即基于统一的 `~/.claude/projects` 工作。
+            if config.enabled {
+                sync_host_code_settings(&root, &config)?;
+            }
             if config.session_sync {
                 let sets = profile_sets();
                 let main = sets.first().context("无法定位 Claude 的 profile 目录")?;
@@ -3410,7 +3570,6 @@ pub fn perform(action: &str) -> Result<ClaudeLocalResult> {
                     prepare_dictation(&root, &node)?;
                 }
                 let upstream = host().prepare_upstream(&config)?;
-                sync_host_code_settings(&root, &config)?;
                 sync_model_compact_windows(&root, &config, &upstream);
                 let port = start_backend(&root, &node, &config, &upstream, None)?;
                 if let Err(error) = launch_original(
@@ -3964,6 +4123,91 @@ mod tests {
         assert!(backup_dirs[0].join(".claude.json").is_file());
 
         // 二次调用应完全幂等，不产生多余备份
+        sync_cli_shared_assets(&home, &code_dir).unwrap();
+        assert_eq!(fs::read_dir(&backups_root).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_shared_assets_merges_desktop_sessions_into_cli_before_symlinking() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home-user");
+        let cli_dir = home.join(".claude");
+        let code_dir = home.join(".claude-desktop-local/claude-code");
+
+        // CLI 侧已有会话、较旧的同名会话、以及更长的同名会话
+        fs::create_dir_all(cli_dir.join("projects/-work-proj")).unwrap();
+        fs::write(cli_dir.join("projects/-work-proj/cli-only.jsonl"), "{\"line\":1}\n").unwrap();
+        fs::write(cli_dir.join("projects/-work-proj/shared-desktop-newer.jsonl"), "{\"line\":1}\n").unwrap();
+        fs::write(
+            cli_dir.join("projects/-work-proj/shared-cli-longer.jsonl"),
+            "{\"line\":1}\n{\"line\":2}\n{\"line\":3}\n",
+        )
+        .unwrap();
+        fs::write(cli_dir.join("history.jsonl"), "{\"display\":\"cli\"}\n").unwrap();
+
+        // 桌面端独立目录有新会话、更长的续聊记录、更短的旧副本，以及 file-history 与 sessions
+        fs::create_dir_all(code_dir.join("projects/-work-proj")).unwrap();
+        fs::write(code_dir.join("projects/-work-proj/desktop-only.jsonl"), "{\"line\":1}\n{\"line\":2}\n").unwrap();
+        fs::write(
+            code_dir.join("projects/-work-proj/shared-desktop-newer.jsonl"),
+            "{\"line\":1}\n{\"line\":2}\n{\"from\":\"desktop\"}\n",
+        )
+        .unwrap();
+        fs::write(code_dir.join("projects/-work-proj/shared-cli-longer.jsonl"), "{\"line\":1}\n").unwrap();
+        fs::create_dir_all(code_dir.join("file-history/snap-1")).unwrap();
+        fs::write(code_dir.join("file-history/snap-1/a.txt"), "snapshot").unwrap();
+        fs::create_dir_all(code_dir.join("sessions")).unwrap();
+        fs::write(code_dir.join("sessions/active.json"), "{\"pid\":1}").unwrap();
+
+        sync_cli_shared_assets(&home, &code_dir).unwrap();
+
+        // 会话目录已软链到 ~/.claude/*，且 history.jsonl 绝不被软链（防 O_NOFOLLOW ELOOP）
+        assert_eq!(fs::read_link(code_dir.join("projects")).unwrap(), cli_dir.join("projects"));
+        assert_eq!(fs::read_link(code_dir.join("file-history")).unwrap(), cli_dir.join("file-history"));
+        assert_eq!(fs::read_link(code_dir.join("sessions")).unwrap(), cli_dir.join("sessions"));
+        assert!(fs::symlink_metadata(code_dir.join("history.jsonl")).is_err());
+
+        // 桌面端独有会话与快照已并入 ~/.claude，claude -r 可直接看到
+        assert_eq!(
+            fs::read_to_string(cli_dir.join("projects/-work-proj/desktop-only.jsonl")).unwrap(),
+            "{\"line\":1}\n{\"line\":2}\n"
+        );
+        assert_eq!(
+            fs::read_to_string(cli_dir.join("file-history/snap-1/a.txt")).unwrap(),
+            "snapshot"
+        );
+        assert_eq!(fs::read_to_string(cli_dir.join("sessions/active.json")).unwrap(), "{\"pid\":1}");
+        // CLI 原有会话完整保留，更长的 CLI 版本不被短副本覆盖
+        assert_eq!(
+            fs::read_to_string(cli_dir.join("projects/-work-proj/cli-only.jsonl")).unwrap(),
+            "{\"line\":1}\n"
+        );
+        assert_eq!(
+            fs::read_to_string(cli_dir.join("projects/-work-proj/shared-cli-longer.jsonl")).unwrap(),
+            "{\"line\":1}\n{\"line\":2}\n{\"line\":3}\n"
+        );
+        // 桌面端更长的续聊版本更新进 CLI，同时旧 CLI 副本被备份在 overwritten-cli 下
+        assert_eq!(
+            fs::read_to_string(cli_dir.join("projects/-work-proj/shared-desktop-newer.jsonl")).unwrap(),
+            "{\"line\":1}\n{\"line\":2}\n{\"from\":\"desktop\"}\n"
+        );
+        let backups_root = code_dir.join("backups");
+        let backup_dirs: Vec<_> = fs::read_dir(&backups_root)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .collect();
+        assert_eq!(backup_dirs.len(), 1);
+        assert_eq!(
+            fs::read_to_string(
+                backup_dirs[0].join("overwritten-cli/projects/-work-proj/shared-desktop-newer.jsonl")
+            )
+            .unwrap(),
+            "{\"line\":1}\n"
+        );
+        assert!(backup_dirs[0].join("projects/-work-proj/desktop-only.jsonl").is_file());
+
+        // 二次调用完全幂等
         sync_cli_shared_assets(&home, &code_dir).unwrap();
         assert_eq!(fs::read_dir(&backups_root).unwrap().count(), 1);
     }
