@@ -307,3 +307,22 @@ test("handleMagpieArtifactsRequest proxies HTML/assets and serves CLI management
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("magpie-artifacts extension script supports Claude Desktop v6 dframe sidebar and hydration recovery", () => {
+  const extDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../assets/extensions/magpie-artifacts");
+  const script = fs.readFileSync(path.join(extDir, "magpie-artifacts.js"), "utf8");
+  const styles = fs.readFileSync(path.join(extDir, "magpie-artifacts.css"), "utf8");
+
+  for (const token of [
+    ".dframe-sidebar",
+    "[data-nav-list]",
+    '[data-nav-item="customize"]',
+    "[data-row-nav]",
+    "/epitaxy/apps",
+    "ensureMounted",
+    "setInterval(ensureMounted",
+  ]) {
+    assert.ok(script.includes(token), `magpie-artifacts.js should contain ${token}`);
+  }
+  assert.ok(styles.includes("--df-row-h"), "magpie-artifacts.css should adopt dframe sidebar row tokens");
+});
