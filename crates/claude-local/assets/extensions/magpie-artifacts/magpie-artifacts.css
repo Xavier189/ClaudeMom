@@ -129,13 +129,13 @@ html[data-mode="dark"] :is(.cm-ma-root, .cm-ma-drawer, .cm-ma-dialog, .cm-ma-toa
   inset-block-start: var(--cm-ma-top-offset, 0px);
   inset-block-end: 0;
   inset-inline-start: var(--cm-ma-sidebar-w, 0px);
-  inset-inline-end: 0;
+  inset-inline-end: var(--cm-ma-right-pane-w, 0px);
   z-index: 40;
   background: var(--cm-ma-bg);
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  transition: inset-inline-start 160ms ease;
+  transition: inset-inline-start 160ms ease, inset-inline-end 160ms ease;
 }
 
 .cm-ma-root[hidden] {
@@ -880,15 +880,30 @@ html[data-mode="dark"] :is(.cm-ma-root, .cm-ma-drawer, .cm-ma-dialog, .cm-ma-toa
   position: fixed;
   inset-block-start: var(--cm-ma-top-offset, 0px);
   inset-block-end: 0;
-  inset-inline-end: 0;
-  width: min(52vw, 760px);
-  min-width: 360px;
+  inset-inline-end: var(--cm-ma-right-pane-w, 0px);
+  width: min(52vw, 760px, max(240px, calc(100vw - var(--cm-ma-sidebar-w, 0px) - var(--cm-ma-right-pane-w, 0px))));
+  min-width: min(320px, max(240px, calc(100vw - var(--cm-ma-sidebar-w, 0px) - var(--cm-ma-right-pane-w, 0px))));
   z-index: 60;
   display: flex;
   flex-direction: column;
   background: var(--cm-ma-surface);
   border-inline-start: 1px solid var(--cm-ma-border-strong);
+  border-inline-end: 1px solid var(--cm-ma-border-strong);
   box-shadow: -12px 0 36px rgba(0, 0, 0, 0.16);
+  transition: inset-inline-end 160ms ease, width 160ms ease;
+}
+
+.cm-ma-drawer .cm-ma-viewer-bar {
+  flex-wrap: nowrap;
+}
+
+.cm-ma-drawer .cm-ma-viewer-left {
+  flex: 1 1 120px;
+}
+
+.cm-ma-drawer .cm-ma-viewer-right {
+  flex-shrink: 0;
+  flex-wrap: nowrap;
 }
 
 .cm-ma-drawer[hidden] {
