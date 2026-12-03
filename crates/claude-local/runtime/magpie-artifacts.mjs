@@ -15,6 +15,7 @@
  *   - 严格校验 artifact id / version 格式，拒绝路径穿越。
  */
 import http from "node:http";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -27,13 +28,19 @@ const ARTIFACT_ID_RE = /^[a-z0-9]{8,64}$/;
 const ARTIFACT_REF_RE = /^[a-z0-9]{8,64}(?:@[1-9]\d{0,5})?$/;
 const BLOB_PATH_RE = /^\/_blob\/[A-Za-z0-9._-]{4,128}$/;
 const DIRECT_A_PATH_RE = /^\/a\/([a-z0-9]{8,64}(?:@[1-9]\d{0,5})?)(?:\/|$)/;
+const WS_PROXIED_LIVE_RE = /^\/__codex_plus\/magpie-artifacts\/a\/([a-z0-9]{8,64}(?:@[1-9]\d{0,5})?)\/_api\/live$/;
+const WS_DIRECT_LIVE_RE = /^\/a\/([a-z0-9]{8,64}(?:@[1-9]\d{0,5})?)\/_api\/live$/;
 const DEFAULT_MAGPIE_ADDR = "127.0.0.1:3425";
 const MAX_JSON_BODY = 64 * 1024;
 const CLI_TIMEOUT_MS = 15_000;
 const LIST_CACHE_TTL_MS = 4_000;
+const MAX_WS_CONNECTIONS = 16;
+const MAX_WS_HEAD_BYTES = 64 * 1024;
+const WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const SHARE_URL_RE = /https:\/\/usemagpie\.ai\/a\/[A-Za-z0-9_-]+(?:\/[^\s"'<>]*)?/;
 const listCache = new Map();
 const listInFlight = new Map();
+let activeWsConnections = 0;
 
 function invalidateListCache(cacheKey) {
   if (cacheKey) {
@@ -257,13 +264,34 @@ function readJsonBody(req) {
   });
 }
 
-function rewriteProxiedHtml(html, origin) {
-  const escaped = origin.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+function escapeRegex(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function rewriteProxiedHtml(html, origin, publicOrigin = "", { isShell = false } = {}) {
+  const escaped = escapeRegex(origin);
   const exactOriginA = new RegExp(`${escaped}/a/`, "gi");
   const localhostA = new RegExp(`http://(?:127\\.0\\.0\\.1|localhost):\\d+/a/`, "gi");
-  return html
+  let out = html
     .replace(exactOriginA, MAGPIE_A_PREFIX)
-    .replace(localhostA, MAGPIE_A_PREFIX);
+    .replace(localhostA, MAGPIE_A_PREFIX)
+    // 让 Magpie 原生壳与页面运行时把 _api / src / home 全部留在同源反代命名空间下，不依赖 Referer
+    .replace(/"(api|src|home)":"\/a\//g, `"$1":"${MAGPIE_A_PREFIX}`);
+
+  // 将页面运行时的 C.origin 改写为宿主页 origin（如 https://claude.ai），打通壳与内层沙箱页的 postMessage 握手
+  if (typeof publicOrigin === "string" && /^https?:\/\/[^"\\<>\s]+$/i.test(publicOrigin)) {
+    const exactOriginProp = new RegExp(`,"origin":"${escaped}"`, "gi");
+    out = out.replace(exactOriginProp, `,"origin":${JSON.stringify(publicOrigin)}`);
+  }
+
+  // 原生 Viewer Shell：禁用 PWA Service Worker 注册与 Install as App，防止在 claude.ai 下残留 SW
+  if (isShell || out.includes("// The viewer shell")) {
+    out = out
+      .replace(/,"app":"[^"]*"/g, `,"app":""`)
+      .replace(/<link\s+rel="manifest"\s+href="[^"]*">/gi, "")
+      .replace(/<link\s+rel="icon"\s+href="\/a\//gi, `<link rel="icon" href="${MAGPIE_A_PREFIX}`);
+  }
+  return out;
 }
 
 function sanitizeProxyCsp(csp) {
@@ -275,7 +303,7 @@ function sanitizeProxyCsp(csp) {
     .join("; ");
 }
 
-function proxyToMagpie(req, res, upstreamPath, target) {
+function proxyToMagpie(req, res, upstreamPath, target, { forceShell = false, rawHtmlMode = false, publicOrigin = "" } = {}) {
   const headers = { ...req.headers };
   delete headers.host;
   delete headers.origin;
@@ -283,14 +311,23 @@ function proxyToMagpie(req, res, upstreamPath, target) {
   delete headers["accept-encoding"];
   headers.host = `${target.host}:${target.port}`;
   headers["accept-encoding"] = "identity";
+  if (forceShell) {
+    headers["sec-fetch-dest"] = "document";
+    headers["sec-fetch-mode"] = "navigate";
+    headers.accept = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
+  } else if (rawHtmlMode) {
+    headers["sec-fetch-dest"] = "empty";
+    headers["sec-fetch-mode"] = "cors";
+  }
 
+  const isSsePath = /\/_api\/(?:events|shell)$/.test(upstreamPath.split("?")[0]);
   const upstreamReq = http.request({
     host: target.host,
     port: target.port,
     path: upstreamPath,
     method: req.method,
     headers,
-    timeout: 30_000,
+    ...(isSsePath ? { agent: false, timeout: 0 } : { timeout: 30_000 }),
   }, (upstreamRes) => {
     const status = upstreamRes.statusCode || 502;
     const contentType = String(upstreamRes.headers["content-type"] || "");
@@ -317,8 +354,18 @@ function proxyToMagpie(req, res, upstreamPath, target) {
       outHeaders[k] = v;
     }
 
+    const isSse = /^text\/event-stream\b/i.test(contentType);
+    if (isSse) {
+      upstreamReq.setTimeout(0);
+      delete outHeaders["content-length"];
+      res.writeHead(status, outHeaders);
+      res.flushHeaders?.();
+      upstreamRes.pipe(res);
+      return;
+    }
+
     const isHtml = /^text\/html\b/i.test(contentType) && req.method !== "HEAD";
-    if (!isHtml) {
+    if (!isHtml || rawHtmlMode) {
       res.writeHead(status, outHeaders);
       upstreamRes.pipe(res);
       return;
@@ -328,7 +375,10 @@ function proxyToMagpie(req, res, upstreamPath, target) {
     upstreamRes.on("data", (chunk) => chunks.push(chunk));
     upstreamRes.on("end", () => {
       const rawHtml = Buffer.concat(chunks).toString("utf8");
-      const rewritten = Buffer.from(rewriteProxiedHtml(rawHtml, target.origin), "utf8");
+      const rewritten = Buffer.from(
+        rewriteProxiedHtml(rawHtml, target.origin, publicOrigin, { isShell: forceShell }),
+        "utf8",
+      );
       delete outHeaders["content-length"];
       delete outHeaders["content-encoding"];
       outHeaders["content-length"] = rewritten.length;
@@ -392,7 +442,7 @@ export function handleMagpieArtifactsRequest(req, res, url, opts = {}) {
       isBlobAsset ||
       (DIRECT_A_PATH_RE.test(pathname) && String(req.headers.origin || "").toLowerCase() === "null");
     if (isProxiedSubPath) {
-      proxyToMagpie(req, res, `${pathname}${url.search}`, target);
+      proxyToMagpie(req, res, `${pathname}${url.search}`, target, { publicOrigin: url.origin });
       return true;
     }
   }
@@ -413,7 +463,19 @@ export function handleMagpieArtifactsRequest(req, res, url, opts = {}) {
       sendJson(res, 400, { ok: false, error: "无效的 Artifact 地址" });
       return true;
     }
-    proxyToMagpie(req, res, `/a/${ref}${tail}${url.search}`, target);
+    const forwardedParams = new URLSearchParams(url.search);
+    const wantShell = forwardedParams.get("__cm_shell") === "1";
+    const wantRaw = forwardedParams.get("__cm_raw") === "1";
+    forwardedParams.delete("__cm_shell");
+    forwardedParams.delete("__cm_raw");
+    const forwardedSearch = forwardedParams.toString() ? `?${forwardedParams.toString()}` : "";
+    const forceShell = wantShell && !wantRaw && req.method === "GET" && (tail === "/" || tail === "");
+    const rawHtmlMode = wantRaw && req.method === "GET" && (tail === "/" || tail === "");
+    proxyToMagpie(req, res, `/a/${ref}${tail}${forwardedSearch}`, target, {
+      forceShell,
+      rawHtmlMode,
+      publicOrigin: url.origin,
+    });
     return true;
   }
 
@@ -541,5 +603,182 @@ export function handleMagpieArtifactsRequest(req, res, url, opts = {}) {
   }
 
   sendJson(res, 404, { ok: false, error: "Not found" });
+  return true;
+}
+
+function rejectWsUpgrade(socket, statusLine, message) {
+  const body = Buffer.from(message, "utf8");
+  if (!socket.destroyed && socket.writable) {
+    socket.write(
+      `HTTP/1.1 ${statusLine}\r\n` +
+      "Content-Type: text/plain; charset=utf-8\r\n" +
+      `Content-Length: ${body.length}\r\n` +
+      "Connection: close\r\n\r\n",
+    );
+    socket.end(body, () => {
+      if (!socket.destroyed) socket.destroy();
+    });
+  } else if (!socket.destroyed) {
+    socket.destroy();
+  }
+}
+
+function validWsKey(key) {
+  if (typeof key !== "string") return false;
+  const decoded = Buffer.from(key, "base64");
+  return decoded.length === 16 && decoded.toString("base64") === key;
+}
+
+function expectedWsAccept(key) {
+  return crypto.createHash("sha1").update(key + WS_MAGIC_GUID).digest("base64");
+}
+
+function formatUpgradeResponse(response) {
+  let raw = `HTTP/${response.httpVersion} ${response.statusCode} ${response.statusMessage || ""}\r\n`;
+  for (let i = 0; i < response.rawHeaders.length; i += 2) {
+    raw += `${response.rawHeaders[i]}: ${response.rawHeaders[i + 1]}\r\n`;
+  }
+  return `${raw}\r\n`;
+}
+
+/**
+ * 转发 Magpie Artifact 实时协作房间（`claude.use("room")`）的 WebSocket 连接至本机回环 Magpie。
+ * 返回 true 表示已接管该 upgrade 请求；false 表示与本模块无关。
+ */
+export function handleMagpieArtifactsUpgrade(req, clientSocket, head, url, opts = {}) {
+  const pathname = url.pathname;
+  let match = pathname.match(WS_PROXIED_LIVE_RE);
+  if (!match && String(req.headers.origin || "").toLowerCase() === "null") {
+    match = pathname.match(WS_DIRECT_LIVE_RE);
+  }
+  if (!match) return false;
+
+  const ref = match[1];
+  const originHeader = typeof req.headers.origin === "string" ? req.headers.origin.trim() : "";
+  if (originHeader && originHeader.toLowerCase() !== "null" && opts.allowedOrigins instanceof Set) {
+    if (!opts.allowedOrigins.has(originHeader)) {
+      rejectWsUpgrade(clientSocket, "403 Forbidden", "forbidden");
+      return true;
+    }
+  }
+
+  const connection = String(req.headers.connection || "").toLowerCase().split(",").map((part) => part.trim());
+  const key = req.headers["sec-websocket-key"];
+  if (
+    req.method !== "GET" ||
+    String(req.headers.upgrade || "").toLowerCase() !== "websocket" ||
+    !connection.includes("upgrade") ||
+    req.headers["sec-websocket-version"] !== "13" ||
+    !validWsKey(key) ||
+    (head && head.length > MAX_WS_HEAD_BYTES)
+  ) {
+    rejectWsUpgrade(clientSocket, "400 Bad Request", "invalid websocket request");
+    return true;
+  }
+
+  if (activeWsConnections >= MAX_WS_CONNECTIONS) {
+    rejectWsUpgrade(clientSocket, "503 Service Unavailable", "too many magpie room connections");
+    return true;
+  }
+
+  const target = resolveMagpieAddr(opts.env, opts.home);
+  activeWsConnections += 1;
+  let finished = false;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    activeWsConnections = Math.max(0, activeWsConnections - 1);
+  };
+
+  const upstreamHeaders = {
+    host: `${target.host}:${target.port}`,
+    connection: "Upgrade",
+    upgrade: "websocket",
+    "sec-websocket-key": key,
+    "sec-websocket-version": "13",
+  };
+  if (typeof req.headers["sec-websocket-protocol"] === "string") {
+    upstreamHeaders["sec-websocket-protocol"] = req.headers["sec-websocket-protocol"];
+  }
+
+  const upstreamReq = http.request({
+    hostname: target.host,
+    port: target.port,
+    method: "GET",
+    path: `/a/${ref}/_api/live${url.search}`,
+    agent: false,
+    headers: upstreamHeaders,
+  });
+
+  clientSocket.pause();
+  clientSocket.once("close", () => {
+    finish();
+    upstreamReq.destroy();
+  });
+
+  const fail = (statusLine = "502 Bad Gateway", msg = "magpie live service unavailable") => {
+    finish();
+    if (!clientSocket.destroyed) rejectWsUpgrade(clientSocket, statusLine, msg);
+  };
+
+  upstreamReq.setTimeout(10_000, () => upstreamReq.destroy());
+  upstreamReq.on("upgrade", (response, upstreamSocket, upstreamHead) => {
+    upstreamReq.setTimeout(0);
+    if (
+      response.statusCode !== 101 ||
+      String(response.headers.upgrade || "").toLowerCase() !== "websocket" ||
+      response.headers["sec-websocket-accept"] !== expectedWsAccept(key)
+    ) {
+      upstreamSocket.destroy();
+      return fail("502 Bad Gateway", "invalid magpie upgrade response");
+    }
+
+    const closeNow = () => {
+      finish();
+      if (!clientSocket.destroyed) clientSocket.destroy();
+      if (!upstreamSocket.destroyed) upstreamSocket.destroy();
+    };
+    clientSocket.on("error", closeNow);
+    upstreamSocket.on("error", closeNow);
+    clientSocket.once("end", closeNow);
+    clientSocket.once("close", closeNow);
+    clientSocket.once("finish", closeNow);
+    upstreamSocket.once("end", closeNow);
+    upstreamSocket.once("close", closeNow);
+
+    clientSocket.write(formatUpgradeResponse(response));
+    if (upstreamHead?.length) clientSocket.write(upstreamHead);
+    if (head?.length) upstreamSocket.write(head);
+    clientSocket.pipe(upstreamSocket);
+    upstreamSocket.pipe(clientSocket);
+    clientSocket.resume();
+  });
+
+  upstreamReq.on("response", (response) => {
+    const chunks = [];
+    response.on("data", (c) => chunks.push(c));
+    response.on("end", () => {
+      finish();
+      const body = Buffer.concat(chunks);
+      const status = response.statusCode || 502;
+      const msg = response.statusMessage || "Bad Gateway";
+      const ct = response.headers["content-type"] || "text/plain; charset=utf-8";
+      if (!clientSocket.destroyed && clientSocket.writable) {
+        clientSocket.write(
+          `HTTP/1.1 ${status} ${msg}\r\n` +
+          `Content-Type: ${ct}\r\n` +
+          `Content-Length: ${body.length}\r\n` +
+          "Connection: close\r\n\r\n",
+        );
+        clientSocket.end(body, () => {
+          if (!clientSocket.destroyed) clientSocket.destroy();
+        });
+      } else if (!clientSocket.destroyed) {
+        clientSocket.destroy();
+      }
+    });
+  });
+  upstreamReq.on("error", () => fail());
+  upstreamReq.end();
   return true;
 }

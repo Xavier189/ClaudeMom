@@ -31,7 +31,7 @@ import { isPatchedStartupAsset, startupAssets } from "./scripts/patch-dictation-
 import { createGatewayStreamParser, createStateStore, gatewayBody, gatewayHttpError, gatewayModel, gatewayTarget, isLocalNetworkHost, isPrivateFile, mergePoolModels, modelList, modelSelectors, modelWindow, normalizeCurrentUserAccess, opencodeSessionHeaders, planProfile, requestSessionId, runtimeConfig, sanitizeJsonValue } from "./runtime.mjs";
 import { createOfficialAssets, loadCoworkSystemPrompt } from "./official-assets.mjs";
 import { EXTENSION_PREFIX, createExtensions } from "./extensions.mjs";
-import { handleMagpieArtifactsRequest } from "./magpie-artifacts.mjs";
+import { handleMagpieArtifactsRequest, handleMagpieArtifactsUpgrade } from "./magpie-artifacts.mjs";
 import { handleSessionHandoffRequest, startLiveSessionSync } from "./session-handoff.mjs";
 import { DIRECTORY_MARKETPLACE, installablePlugin, installedDirectoryRecord, libraryItem, pluginRecord, pluginRepository, zipSubtree } from "./plugins.mjs";
 import { createBlobStore, createProjectApi, withProjectContext, withProjectMessages } from "./projects.mjs";
@@ -4021,7 +4021,16 @@ function handleDictationUpgrade(req, clientSocket, head) {
   request.end();
 }
 
-inner.on("upgrade", handleDictationUpgrade);
+inner.on("upgrade", (req, clientSocket, head) => {
+  if (runtime.managed && isClaudeHostname(req.headers.host)) {
+    const url = new URL(req.url || "/", `https://${req.headers.host || "claude.ai"}`);
+    if (handleMagpieArtifactsUpgrade(req, clientSocket, head, url, { allowedOrigins: DESKTOP_WEB_ORIGINS })) {
+      noteClient();
+      return;
+    }
+  }
+  handleDictationUpgrade(req, clientSocket, head);
+});
 
 // 外层 HTTP server：CONNECT 做 TLS 终止；普通 HTTP（桌面 CLI 的 ANTHROPIC_BASE_URL 流量）
 // 剥掉桌面端多发、上游网关不认的字段后转给本地 magpie。

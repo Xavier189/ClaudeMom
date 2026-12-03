@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
@@ -7,10 +8,12 @@ import path from "node:path";
 import {
   MAGPIE_ARTIFACTS_PREFIX,
   handleMagpieArtifactsRequest,
+  handleMagpieArtifactsUpgrade,
   isLoopbackHost,
   normalizeArtifactEntry,
   parseLoopbackAddr,
   resolveMagpieAddr,
+  rewriteProxiedHtml,
 } from "./magpie-artifacts.mjs";
 
 function listen(server) {
@@ -23,7 +26,10 @@ function listen(server) {
 }
 
 function close(server) {
-  return new Promise((resolve) => server.close(resolve));
+  return new Promise((resolve) => {
+    server.close(resolve);
+    server.closeAllConnections?.();
+  });
 }
 
 function makeFakeMagpieCli(dir, stateFile) {
@@ -308,6 +314,198 @@ test("handleMagpieArtifactsRequest proxies HTML/assets and serves CLI management
   }
 });
 
+test("rewriteProxiedHtml rewrites runtime/shell config to proxy namespace and disables PWA install", () => {
+  const shellHtml = `<!doctype html><html><head><link rel="icon" href="/a/abc12345/_api/app-icon.png"><link rel="manifest" href="/a/abc12345/_api/app.webmanifest"></head><body><script>// The viewer shell\n({"api":"/a/abc12345/_api","src":"/a/abc12345/","origin":"http://127.0.0.1:3425","app":"/a/abc12345/_api"});</script></body></html>`;
+  const rewrittenShell = rewriteProxiedHtml(shellHtml, "http://127.0.0.1:3425", "https://claude.ai", { isShell: true });
+  assert.ok(rewrittenShell.includes(`"api":"${MAGPIE_ARTIFACTS_PREFIX}a/abc12345/_api"`));
+  assert.ok(rewrittenShell.includes(`"src":"${MAGPIE_ARTIFACTS_PREFIX}a/abc12345/"`));
+  assert.ok(rewrittenShell.includes(`,"origin":"https://claude.ai"`));
+  assert.ok(rewrittenShell.includes(`,"app":""`), "should blank C.app to avoid SW registration & Install as App");
+  assert.ok(!rewrittenShell.includes(`rel="manifest"`), "should strip PWA manifest link in shell");
+  assert.ok(rewrittenShell.includes(`href="${MAGPIE_ARTIFACTS_PREFIX}a/abc12345/_api/app-icon.png"`));
+
+  const pageHtml = `<!doctype html><html><head><script>// The page runtime\n({"api":"/a/abc12345/_api","home":"/a/abc12345/","origin":"http://127.0.0.1:3425"});</script></head><body>ok</body></html>`;
+  const rewrittenPage = rewriteProxiedHtml(pageHtml, "http://127.0.0.1:3425", "https://claude.ai");
+  assert.ok(rewrittenPage.includes(`"api":"${MAGPIE_ARTIFACTS_PREFIX}a/abc12345/_api"`));
+  assert.ok(rewrittenPage.includes(`"home":"${MAGPIE_ARTIFACTS_PREFIX}a/abc12345/"`));
+  assert.ok(rewrittenPage.includes(`,"origin":"https://claude.ai"`));
+});
+
+test("handleMagpieArtifactsRequest supports native viewer shell, raw source mode, SSE, and WebSocket room relay", async () => {
+  const artifactId = "inv3yl7tpxe5fx5edsyo63nn6a";
+  const seenHeaders = [];
+  const magpieServer = http.createServer((req, res) => {
+    seenHeaders.push({ url: req.url, dest: req.headers["sec-fetch-dest"], mode: req.headers["sec-fetch-mode"] });
+    if (req.url === `/a/${artifactId}/?tab=diff` || req.url === `/a/${artifactId}/`) {
+      const isDoc = req.headers["sec-fetch-dest"] === "document";
+      const origin = `http://127.0.0.1:${magpieServer.address().port}`;
+      if (isDoc) {
+        res.writeHead(200, {
+          "content-type": "text/html; charset=utf-8",
+          "content-security-policy": "default-src 'none'; frame-src 'self'; frame-ancestors 'none'",
+        });
+        return res.end(`<!doctype html><html><head><link rel="manifest" href="/a/${artifactId}/_api/app.webmanifest"></head><body><script>// The viewer shell\n({"api":"/a/${artifactId}/_api","src":"${req.url}","origin":"${origin}","app":"/a/${artifactId}/_api"});</script></body></html>`);
+      }
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      return res.end(`<!doctype html><html><head><script>// The page runtime\nObject.defineProperty(window, "claude", {});({"api":"/a/${artifactId}/_api","origin":"${origin}"});</script></head><body><h1>Clean Source</h1></body></html>`);
+    }
+    if (req.url === `/a/${artifactId}/_api/shell?t=tok`) {
+      res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+      res.write(`data: {"version":2}\n\n`);
+      return res.end();
+    }
+    res.writeHead(404);
+    res.end("not found");
+  });
+
+  magpieServer.on("upgrade", (req, socket) => {
+    if (req.url === `/a/${artifactId}/_api/live?t=denied`) {
+      const body = JSON.stringify({ error: { code: "not_granted" } });
+      socket.end(`HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n${body}`);
+      return;
+    }
+    const key = req.headers["sec-websocket-key"];
+    const accept = crypto.createHash("sha1").update(`${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+    socket.write(
+      "HTTP/1.1 101 Switching Protocols\r\n" +
+      "Upgrade: websocket\r\n" +
+      "Connection: Upgrade\r\n" +
+      `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    );
+    socket.on("data", (chunk) => socket.write(chunk));
+    socket.once("end", () => socket.destroy());
+  });
+
+  const magpie = await listen(magpieServer);
+  const env = { ...process.env, CLAUDE_LOCAL_MAGPIE_ADDR: `127.0.0.1:${magpie.port}` };
+  const allowedOrigins = new Set(["https://claude.ai"]);
+
+  const bridgeServer = http.createServer((req, res) => {
+    const url = new URL(req.url, "https://claude.ai");
+    if (handleMagpieArtifactsRequest(req, res, url, { env })) return;
+    res.writeHead(404);
+    res.end();
+  });
+  bridgeServer.on("upgrade", (req, socket, head) => {
+    const url = new URL(req.url, "https://claude.ai");
+    if (handleMagpieArtifactsUpgrade(req, socket, head, url, { env, allowedOrigins })) return;
+    socket.end("HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nnot found");
+  });
+  const bridge = await listen(bridgeServer);
+
+  try {
+    // 1. __cm_shell=1 forwards Sec-Fetch-Dest: document, strips __cm_shell, preserves tab=diff, disables SW/manifest
+    const shellRes = await fetch(`${bridge.origin}${MAGPIE_ARTIFACTS_PREFIX}a/${artifactId}/?__cm_shell=1&tab=diff`);
+    assert.equal(shellRes.status, 200);
+    assert.equal(shellRes.headers.get("content-security-policy"), "default-src 'none'; frame-src 'self'");
+    const shellHtml = await shellRes.text();
+    assert.ok(shellHtml.includes(`"api":"${MAGPIE_ARTIFACTS_PREFIX}a/${artifactId}/_api"`));
+    assert.ok(shellHtml.includes(`"src":"${MAGPIE_ARTIFACTS_PREFIX}a/${artifactId}/?tab=diff"`));
+    assert.ok(shellHtml.includes(`,"origin":"https://claude.ai"`));
+    assert.ok(shellHtml.includes(`,"app":""`));
+    assert.ok(!shellHtml.includes(`rel="manifest"`));
+    assert.equal(seenHeaders[0].url, `/a/${artifactId}/?tab=diff`);
+    assert.equal(seenHeaders[0].dest, "document");
+
+    // 2. __cm_raw=1 returns untouched raw page HTML (for source view & clean download)
+    const rawRes = await fetch(`${bridge.origin}${MAGPIE_ARTIFACTS_PREFIX}a/${artifactId}/?__cm_raw=1`);
+    assert.equal(rawRes.status, 200);
+    const rawHtml = await rawRes.text();
+    assert.ok(rawHtml.includes(`"origin":"${magpie.origin}"`), "raw mode should not rewrite authored HTML");
+    assert.equal(seenHeaders[1].dest, "empty");
+
+    // 3. SSE stream /_api/shell proxies cleanly
+    const sseRes = await fetch(`${bridge.origin}${MAGPIE_ARTIFACTS_PREFIX}a/${artifactId}/_api/shell?t=tok`);
+    assert.equal(sseRes.status, 200);
+    assert.match(sseRes.headers.get("content-type") || "", /^text\/event-stream/i);
+    assert.ok((await sseRes.text()).includes(`"version":2`));
+
+    // 4. WebSocket upgrade relay (Origin: null from sandboxed iframe -> 101 + echo)
+    const wsKey = crypto.randomBytes(16).toString("base64");
+    const echoed = await new Promise((resolve, reject) => {
+      const req = http.request({
+        host: "127.0.0.1",
+        port: bridge.port,
+        agent: false,
+        path: `${MAGPIE_ARTIFACTS_PREFIX}a/${artifactId}/_api/live?t=ok`,
+        headers: {
+          Host: "claude.ai",
+          Origin: "null",
+          Connection: "Upgrade",
+          Upgrade: "websocket",
+          "Sec-WebSocket-Key": wsKey,
+          "Sec-WebSocket-Version": "13",
+        },
+      });
+      req.on("upgrade", (res, sock) => {
+        assert.equal(res.statusCode, 101);
+        sock.once("data", (buf) => {
+          sock.destroy();
+          resolve(buf.toString("utf8"));
+        });
+        sock.write("ping-room");
+      });
+      req.on("response", (res) => reject(new Error(`expected 101, got ${res.statusCode}`)));
+      req.on("error", reject);
+      req.end();
+    });
+    assert.equal(echoed, "ping-room");
+
+    // 5. Upstream 403 non-upgrade response passes through cleanly
+    const deniedStatus = await new Promise((resolve, reject) => {
+      const req = http.request({
+        host: "127.0.0.1",
+        port: bridge.port,
+        agent: false,
+        path: `${MAGPIE_ARTIFACTS_PREFIX}a/${artifactId}/_api/live?t=denied`,
+        headers: {
+          Host: "claude.ai",
+          Origin: "null",
+          Connection: "Upgrade",
+          Upgrade: "websocket",
+          "Sec-WebSocket-Key": crypto.randomBytes(16).toString("base64"),
+          "Sec-WebSocket-Version": "13",
+        },
+      });
+      req.on("response", (res) => {
+        res.resume();
+        res.on("end", () => resolve(res.statusCode));
+      });
+      req.on("error", reject);
+      req.end();
+    });
+    assert.equal(deniedStatus, 403);
+
+    // 6. Third-party Origin is rejected with 403
+    const evilStatus = await new Promise((resolve, reject) => {
+      const req = http.request({
+        host: "127.0.0.1",
+        port: bridge.port,
+        agent: false,
+        path: `${MAGPIE_ARTIFACTS_PREFIX}a/${artifactId}/_api/live?t=ok`,
+        headers: {
+          Host: "claude.ai",
+          Origin: "https://evil.example",
+          Connection: "Upgrade",
+          Upgrade: "websocket",
+          "Sec-WebSocket-Key": crypto.randomBytes(16).toString("base64"),
+          "Sec-WebSocket-Version": "13",
+        },
+      });
+      req.on("response", (res) => {
+        res.resume();
+        res.on("end", () => resolve(res.statusCode));
+      });
+      req.on("error", reject);
+      req.end();
+    });
+    assert.equal(evilStatus, 403);
+  } finally {
+    await close(bridge.server);
+    await close(magpie.server);
+  }
+});
+
 test("magpie-artifacts extension script supports Claude Desktop v6 dframe sidebar and hydration recovery", () => {
   const extDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../assets/extensions/magpie-artifacts");
   const script = fs.readFileSync(path.join(extDir, "magpie-artifacts.js"), "utf8");
@@ -327,6 +525,12 @@ test("magpie-artifacts extension script supports Claude Desktop v6 dframe sideba
     "[data-preview-focus-sentinel]",
     "--cm-ma-right-pane-w",
     "safeHash",
+    "__cm_shell",
+    "__cm_raw",
+    "stripMagpieRuntime",
+    "downloadArtifactHtml",
+    "AUTO_PREVIEW_KEY",
+    "IFRAME_ALLOW",
   ]) {
     assert.ok(script.includes(token), `magpie-artifacts.js should contain ${token}`);
   }
@@ -335,4 +539,5 @@ test("magpie-artifacts extension script supports Claude Desktop v6 dframe sideba
     styles.includes("inset-inline-end: var(--cm-ma-right-pane-w, 0px)"),
     "magpie-artifacts.css should offset drawer/workspace from right side pane",
   );
+  assert.ok(styles.includes(".cm-ma-code-panel"), "magpie-artifacts.css should style source code viewer");
 });
