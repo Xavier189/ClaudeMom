@@ -324,6 +324,17 @@ html[data-mode="dark"] :is(.cm-ma-root, .cm-ma-drawer, .cm-ma-dialog, .cm-ma-toa
   border-radius: 7px;
 }
 
+.cm-ma-btn-sm.cm-ma-btn-icon {
+  width: 28px;
+  padding-inline: 0;
+}
+
+.cm-ma-auto-btn[aria-pressed="true"] {
+  background: var(--cm-ma-accent-soft);
+  border-color: color-mix(in srgb, var(--cm-ma-accent) 45%, transparent);
+  color: var(--cm-ma-accent);
+}
+
 .cm-ma-btn-primary {
   background: var(--cm-ma-accent);
   border-color: var(--cm-ma-accent);
@@ -862,6 +873,75 @@ html[data-mode="dark"] :is(.cm-ma-root, .cm-ma-drawer, .cm-ma-dialog, .cm-ma-toa
   transition: width 180ms ease, border-radius 180ms ease, box-shadow 180ms ease;
 }
 
+.cm-ma-stage-frame[hidden] {
+  display: none;
+}
+
+.cm-ma-stage[data-mode="code"] {
+  padding: 0;
+}
+
+.cm-ma-code-panel {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  background: var(--cm-ma-bg);
+}
+
+.cm-ma-code-panel[hidden] {
+  display: none;
+}
+
+.cm-ma-code-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--cm-ma-border);
+  background: var(--cm-ma-subtle);
+  flex-shrink: 0;
+}
+
+.cm-ma-code-meta {
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--cm-ma-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.cm-ma-code-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.cm-ma-code-pre {
+  margin: 0;
+  flex: 1 1 auto;
+  overflow: auto;
+  padding: 16px 18px 28px;
+  background: var(--cm-ma-bg);
+  color: var(--cm-ma-text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 1.6;
+  tab-size: 2;
+  user-select: text;
+}
+
+.cm-ma-code-text {
+  display: block;
+  white-space: pre;
+}
+
 .cm-ma-stage[data-viewport="tablet"] .cm-ma-stage-frame {
   width: min(768px, 100%);
   border-radius: var(--cm-ma-radius-md);
@@ -904,6 +984,17 @@ html[data-mode="dark"] :is(.cm-ma-root, .cm-ma-drawer, .cm-ma-dialog, .cm-ma-toa
 .cm-ma-drawer .cm-ma-viewer-right {
   flex-shrink: 0;
   flex-wrap: nowrap;
+  gap: 6px;
+}
+
+.cm-ma-drawer .cm-ma-segmented {
+  padding: 2px;
+  border-radius: 7px;
+}
+
+.cm-ma-drawer .cm-ma-seg-btn {
+  height: 24px;
+  padding-inline: 7px;
 }
 
 .cm-ma-drawer[hidden] {

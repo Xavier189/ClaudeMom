@@ -16,6 +16,9 @@
   const STYLESHEET_HREF = "/__codex_plus/ext/magpie-artifacts/magpie-artifacts.css";
   const VIEW_KEY = "claude-mom-ext:magpie-artifacts:view";
   const SORT_KEY = "claude-mom-ext:magpie-artifacts:sort";
+  const AUTO_PREVIEW_KEY = "claude-mom-ext:magpie-artifacts:auto-preview";
+  const IFRAME_ALLOW = "autoplay; clipboard-write; fullscreen; microphone";
+  const ROUTE_SETTLE_MS = 1800;
   const LOCAL_ARTIFACT_URL_RE = /https?:\/\/(?:127\.0\.0\.1|localhost):\d+\/a\/([a-z0-9]{8,64})(?:@([1-9]\d*))?\/?(\?[^\s"'<>#)]*)?(#[^\s"'<>)]*)?/i;
   const LOCAL_ARTIFACT_EXACT_RE = /^https?:\/\/(?:127\.0\.0\.1|localhost):\d+\/a\/([a-z0-9]{8,64})(?:@([1-9]\d*))?\/?(\?[^\s"'<>#)]*)?(#[^\s"'<>)]*)?$/i;
   const SHARE_ARTIFACT_URL_RE = /https:\/\/usemagpie\.ai\/a\/[A-Za-z0-9_-]+/i;
@@ -32,6 +35,7 @@
     query: "",
     view: localStorage.getItem(VIEW_KEY) === "list" ? "list" : "grid",
     sort: localStorage.getItem(SORT_KEY) || "updated", // updated | versions | title
+    autoPreview: localStorage.getItem(AUTO_PREVIEW_KEY) !== "0",
     selectedId: null,
     selectedVersion: null,
     viewport: "desktop", // desktop | tablet | mobile
@@ -43,6 +47,7 @@
 
   let rootEl = null;
   let drawerEl = null;
+  let drawerTitleEl = null;
   let toastHost = null;
   let deleteDialog = null;
   let shareDialog = null;
@@ -55,6 +60,10 @@
   let pendingDeleteArtifact = null;
   let pendingShareArtifact = null;
   let chatScanTimer = null;
+  let lastRouteChangeAt = Date.now();
+  const sourceCache = new Map();
+  const seenArtifactRefs = new Set();
+  const dismissedAutoRefs = new Set();
 
   // ── SVG 图标 ─────────────────────────────────────────────────
 
@@ -74,6 +83,10 @@
     mobile: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="2.5" width="9" height="15" rx="1.8"/><path d="M9.5 14.5h1"/></svg>`,
     close: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 5 10 10M15 5 5 15"/></svg>`,
     expand: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12.5 3.5h4v4M7.5 16.5h-4v-4M16.5 3.5l-5 5M3.5 16.5l5-5"/></svg>`,
+    eye: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 10s2.8-5 7.5-5 7.5 5 7.5 5-2.8 5-7.5 5-7.5-5-7.5-5Z"/><circle cx="10" cy="10" r="2.2"/></svg>`,
+    code: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6.5 6.5-3.5 3.5 3.5 3.5M13.5 6.5 17 10l-3.5 3.5M11.5 4.5l-3 11"/></svg>`,
+    download: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 3.5v9M6.5 9.5 10 13l3.5-3.5M4 15.5h12"/></svg>`,
+    sparkle: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 2.5 11.7 7.8 17 9.5l-5.3 1.7L10 16.5l-1.7-5.3L3 9.5l5.3-1.7L10 2.5Z"/></svg>`,
   };
 
   function el(tag, attrs = {}, children = []) {
@@ -164,8 +177,145 @@
       state.error = `无法访问本地桥接服务：${err.message}`;
     } finally {
       state.loading = false;
+      if (state.drawer && drawerTitleEl?.isConnected) {
+        const matched = state.artifacts.find((a) => a.id === state.drawer.id);
+        if (matched?.title) {
+          drawerTitleEl.textContent = matched.title;
+        }
+      }
       render();
     }
+  }
+
+  function artifactRefKey(id, version = null) {
+    return version ? `${id}@${version}` : id;
+  }
+
+  function buildShellSrc(id, version = null, search = "", hash = "", bust = false) {
+    const base = `${A_PREFIX}${artifactRefKey(id, version)}/`;
+    const params = new URLSearchParams(typeof search === "string" && search.startsWith("?") ? search.slice(1) : "");
+    params.set("__cm_shell", "1");
+    if (bust) params.set("_r", String(Date.now()));
+    const safeHash = typeof hash === "string" && hash.startsWith("#") ? hash : "";
+    return `${base}?${params.toString()}${safeHash}`;
+  }
+
+  function buildRawSrc(id, version = null) {
+    return `${A_PREFIX}${artifactRefKey(id, version)}/?__cm_raw=1`;
+  }
+
+  function stripMagpieRuntime(html) {
+    if (typeof html !== "string") return "";
+    return html
+      .replace(/<script>\s*\/\/ The page runtime[\s\S]*?Object\.defineProperty\(window,\s*"claude"[\s\S]*?<\/script>/, "")
+      .trim();
+  }
+
+  function formatByteSize(bytes) {
+    if (!Number.isFinite(bytes) || bytes < 1024) return `${Math.max(0, Math.round(bytes || 0))} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  }
+
+  async function loadArtifactSource(id, version = null, { force = false } = {}) {
+    const key = artifactRefKey(id, version);
+    if (!force && sourceCache.has(key)) return sourceCache.get(key);
+    const res = await fetch(buildRawSrc(id, version), { cache: "no-store" });
+    if (!res.ok) throw new Error(`读取源码失败 (${res.status})`);
+    const raw = await res.text();
+    const html = stripMagpieRuntime(raw);
+    const entry = {
+      html,
+      lines: html ? html.split(/\r?\n/).length : 0,
+      bytes: new TextEncoder().encode(html).length,
+    };
+    sourceCache.set(key, entry);
+    return entry;
+  }
+
+  function sanitizeDownloadName(title, id, version = null) {
+    const base = String(title || id || "artifact")
+      .replace(/^https?:\/\/\S+$/i, id || "artifact")
+      .replace(/[\\/:*?"<>|\u0000-\u001f]+/g, "-")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 72) || id || "artifact";
+    return `${base}${version ? `-v${version}` : ""}.html`;
+  }
+
+  async function downloadArtifactHtml(id, version = null, title = null) {
+    try {
+      const { html } = await loadArtifactSource(id, version);
+      const filename = sanitizeDownloadName(title, id, version);
+      const blob = new Blob([html], { type: "text/html;charset=utf-8" });
+      const href = URL.createObjectURL(blob);
+      const a = el("a", { href, download: filename });
+      document.body.append(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(href), 1500);
+      showToast(`已下载「${filename}」`);
+    } catch (err) {
+      showToast(`下载失败：${err.message}`);
+    }
+  }
+
+  function createSourcePanel(id, version = null, title = null) {
+    const metaEl = el("span", { className: "cm-ma-code-meta", text: "点击切换到源码时按需加载…" });
+    const codeEl = el("code", { className: "cm-ma-code-text" });
+    let currentHtml = "";
+    let loaded = false;
+    let loading = false;
+
+    const copyBtn = el("button", {
+      type: "button",
+      className: "cm-ma-btn cm-ma-btn-sm",
+      disabled: true,
+      onClick: () => currentHtml && copyText(currentHtml, "已复制页面 HTML 源码"),
+    }, [el("span", { iconSvg: ICONS.copy }), "复制源码"]);
+
+    const dlBtn = el("button", {
+      type: "button",
+      className: "cm-ma-btn cm-ma-btn-sm",
+      onClick: () => downloadArtifactHtml(id, version, title),
+    }, [el("span", { iconSvg: ICONS.download }), "下载 .html"]);
+
+    const panel = el("div", { className: "cm-ma-code-panel", hidden: true }, [
+      el("div", { className: "cm-ma-code-bar" }, [
+        metaEl,
+        el("div", { className: "cm-ma-code-actions" }, [copyBtn, dlBtn]),
+      ]),
+      el("pre", { className: "cm-ma-code-pre" }, [codeEl]),
+    ]);
+
+    const load = async ({ force = false } = {}) => {
+      if (loading || (loaded && !force)) return;
+      loading = true;
+      metaEl.textContent = "正在读取干净源码…";
+      copyBtn.disabled = true;
+      try {
+        const data = await loadArtifactSource(id, version, { force });
+        currentHtml = data.html;
+        codeEl.textContent = data.html;
+        metaEl.textContent = `${sanitizeDownloadName(title, id, version)} · ${data.lines} 行 · ${formatByteSize(data.bytes)}`;
+        copyBtn.disabled = !currentHtml;
+        loaded = true;
+      } catch (err) {
+        metaEl.textContent = `加载源码失败：${err.message}`;
+        codeEl.textContent = "";
+      } finally {
+        loading = false;
+      }
+    };
+
+    return { panel, load };
+  }
+
+  function toggleAutoPreview() {
+    state.autoPreview = !state.autoPreview;
+    localStorage.setItem(AUTO_PREVIEW_KEY, state.autoPreview ? "1" : "0");
+    showToast(state.autoPreview ? "已开启新发布自动预览" : "已关闭新发布自动预览");
+    return state.autoPreview;
   }
 
   async function postAction(action, payload) {
@@ -613,6 +763,13 @@
         ]),
         el("button", {
           type: "button",
+          className: "cm-ma-btn cm-ma-btn-sm cm-ma-auto-btn",
+          "aria-pressed": String(state.autoPreview),
+          title: "开启后，对话中新发布 Artifact 时自动在侧栏展开预览",
+          onClick: () => { toggleAutoPreview(); render(); },
+        }, [el("span", { iconSvg: ICONS.sparkle }), "自动预览"]),
+        el("button", {
+          type: "button",
           className: "cm-ma-btn cm-ma-btn-icon",
           title: "刷新列表",
           "aria-label": "刷新列表",
@@ -679,7 +836,9 @@
   function renderViewer(artifact) {
     const activeVer = state.selectedVersion ?? artifact.latestVersion;
     const isLatest = activeVer === artifact.latestVersion;
-    const frameSrc = isLatest ? `${A_PREFIX}${artifact.id}/` : `${A_PREFIX}${artifact.id}@${activeVer}/`;
+    const targetVer = isLatest ? null : activeVer;
+    const frameSrc = buildShellSrc(artifact.id, targetVer);
+    let viewerMode = "preview"; // preview | code
 
     const versionSelect = el("select", {
       className: "cm-ma-select",
@@ -695,13 +854,41 @@
       text: `v${v.n}${v.n === artifact.latestVersion ? " (最新)" : ""}${v.at ? ` · ${formatRelativeTime(v.at)}` : ""}`,
     })));
 
-    const stage = el("div", { className: "cm-ma-stage", dataset: { viewport: state.viewport } });
+    const stage = el("div", { className: "cm-ma-stage", dataset: { viewport: state.viewport, mode: "preview" } });
     const iframe = el("iframe", {
       className: "cm-ma-stage-frame",
       src: frameSrc,
       title: artifact.title,
+      allow: IFRAME_ALLOW,
     });
-    stage.append(iframe);
+    const sourceView = createSourcePanel(artifact.id, targetVer, artifact.title);
+    stage.append(iframe, sourceView.panel);
+
+    const previewTabBtn = el("button", {
+      type: "button",
+      className: "cm-ma-seg-btn cm-ma-seg-label",
+      "aria-pressed": "true",
+      title: "实时交互预览（支持 Magpie 圈选批注与扩展能力）",
+      onClick: () => setViewerMode("preview"),
+    }, [el("span", { iconSvg: ICONS.eye }), "预览"]);
+    const codeTabBtn = el("button", {
+      type: "button",
+      className: "cm-ma-seg-btn cm-ma-seg-label",
+      "aria-pressed": "false",
+      title: "查看干净 HTML 源码",
+      onClick: () => setViewerMode("code"),
+    }, [el("span", { iconSvg: ICONS.code }), "源码"]);
+
+    const setViewerMode = (mode) => {
+      viewerMode = mode;
+      stage.dataset.mode = mode;
+      const isCode = mode === "code";
+      iframe.hidden = isCode;
+      sourceView.panel.hidden = !isCode;
+      previewTabBtn.setAttribute("aria-pressed", String(!isCode));
+      codeTabBtn.setAttribute("aria-pressed", String(isCode));
+      if (isCode) sourceView.load();
+    };
 
     const bar = el("div", { className: "cm-ma-viewer-bar" }, [
       el("div", { className: "cm-ma-viewer-left" }, [
@@ -716,6 +903,10 @@
         ]),
       ]),
       el("div", { className: "cm-ma-viewer-right" }, [
+        el("div", { className: "cm-ma-segmented", role: "group", "aria-label": "预览或源码" }, [
+          previewTabBtn,
+          codeTabBtn,
+        ]),
         versionSelect,
         (() => {
           const modes = [
@@ -746,10 +937,20 @@
         el("button", {
           type: "button",
           className: "cm-ma-btn cm-ma-btn-sm cm-ma-btn-icon",
-          title: "刷新预览",
+          title: "刷新预览与源码",
           "aria-label": "刷新预览",
-          onClick: () => { iframe.src = `${frameSrc}?_r=${Date.now()}`; },
+          onClick: () => {
+            sourceCache.delete(artifactRefKey(artifact.id, targetVer));
+            iframe.src = buildShellSrc(artifact.id, targetVer, "", "", true);
+            if (viewerMode === "code") sourceView.load({ force: true });
+          },
         }, [el("span", { iconSvg: ICONS.refresh })]),
+        el("button", {
+          type: "button",
+          className: "cm-ma-btn cm-ma-btn-sm",
+          title: "下载干净单文件 HTML",
+          onClick: () => downloadArtifactHtml(artifact.id, targetVer, artifact.title),
+        }, [el("span", { iconSvg: ICONS.download }), "下载"]),
         el("button", {
           type: "button",
           className: artifact.shared ? "cm-ma-btn cm-ma-btn-sm" : "cm-ma-btn cm-ma-btn-sm cm-ma-btn-primary",
@@ -759,7 +960,7 @@
           type: "button",
           className: "cm-ma-btn cm-ma-btn-sm",
           title: "在系统浏览器打开",
-          onClick: () => openInBrowser(artifact.id, isLatest ? null : activeVer),
+          onClick: () => openInBrowser(artifact.id, targetVer),
         }, [el("span", { iconSvg: ICONS.external }), "浏览器"]),
         el("button", {
           type: "button",
@@ -806,36 +1007,99 @@
 
   function openDrawer({ id, version = null, search = "", hash = "", title = null }) {
     state.drawer = { id, version, search, hash, title: title || id };
+    dismissedAutoRefs.delete(artifactRefKey(id, version));
     if (!drawerEl || !drawerEl.isConnected) {
       drawerEl = el("aside", { className: "cm-ma-drawer", hidden: true, "aria-label": "Magpie Artifact 预览" });
       document.body.append(drawerEl);
     }
     updateSidebarOffset();
     drawerEl.hidden = false;
-    const baseSrc = version ? `${A_PREFIX}${id}@${version}/` : `${A_PREFIX}${id}/`;
     const safeSearch = typeof search === "string" && search.startsWith("?") ? search : "";
     const safeHash = typeof hash === "string" && hash.startsWith("#") ? hash : "";
-    const src = `${baseSrc}${safeSearch}${safeHash}`;
+    const src = buildShellSrc(id, version, safeSearch, safeHash);
     const known = state.artifacts.find((a) => a.id === id);
     const displayTitle = known?.title || title || "Magpie Artifact 预览";
-    const iframe = el("iframe", { className: "cm-ma-stage-frame", src, title: displayTitle });
+    const iframe = el("iframe", {
+      className: "cm-ma-stage-frame",
+      src,
+      title: displayTitle,
+      allow: IFRAME_ALLOW,
+    });
+    const sourceView = createSourcePanel(id, version, displayTitle);
+    const stage = el("div", { className: "cm-ma-stage", dataset: { mode: "preview" } }, [iframe, sourceView.panel]);
+    let drawerMode = "preview";
 
+    const previewBtn = el("button", {
+      type: "button",
+      className: "cm-ma-seg-btn",
+      "aria-pressed": "true",
+      title: "实时预览（支持 Magpie 圈选批注与扩展能力）",
+      "aria-label": "实时预览",
+      onClick: () => setDrawerMode("preview"),
+    }, [el("span", { iconSvg: ICONS.eye })]);
+    const codeBtn = el("button", {
+      type: "button",
+      className: "cm-ma-seg-btn",
+      "aria-pressed": "false",
+      title: "查看源码",
+      "aria-label": "查看源码",
+      onClick: () => setDrawerMode("code"),
+    }, [el("span", { iconSvg: ICONS.code })]);
+
+    const setDrawerMode = (mode) => {
+      drawerMode = mode;
+      stage.dataset.mode = mode;
+      const isCode = mode === "code";
+      iframe.hidden = isCode;
+      sourceView.panel.hidden = !isCode;
+      previewBtn.setAttribute("aria-pressed", String(!isCode));
+      codeBtn.setAttribute("aria-pressed", String(isCode));
+      if (isCode) sourceView.load();
+    };
+
+    const autoBtn = el("button", {
+      type: "button",
+      className: "cm-ma-btn cm-ma-btn-sm cm-ma-btn-icon cm-ma-auto-btn",
+      "aria-pressed": String(state.autoPreview),
+      title: state.autoPreview ? "已开启新发布自动预览（点击关闭）" : "已关闭新发布自动预览（点击开启）",
+      "aria-label": "切换新发布自动预览",
+      onClick: () => {
+        const next = toggleAutoPreview();
+        autoBtn.setAttribute("aria-pressed", String(next));
+        autoBtn.title = next ? "已开启新发布自动预览（点击关闭）" : "已关闭新发布自动预览（点击开启）";
+      },
+    }, [el("span", { iconSvg: ICONS.sparkle })]);
+
+    drawerTitleEl = el("span", { className: "cm-ma-viewer-title", text: displayTitle });
     const bar = el("div", { className: "cm-ma-viewer-bar" }, [
       el("div", { className: "cm-ma-viewer-left" }, [
         el("div", { className: "cm-ma-viewer-title-wrap" }, [
-          el("span", { className: "cm-ma-viewer-title", text: displayTitle }),
+          drawerTitleEl,
           el("span", { className: "cm-ma-viewer-sub", text: `${version ? `${id} · v${version}` : id}${safeHash ? ` ${safeHash}` : ""}` }),
         ]),
       ]),
       el("div", { className: "cm-ma-viewer-right" }, [
+        el("div", { className: "cm-ma-segmented", role: "group", "aria-label": "预览或源码" }, [
+          previewBtn,
+          codeBtn,
+        ]),
         el("button", {
           type: "button",
           className: "cm-ma-btn cm-ma-btn-sm cm-ma-btn-icon",
-          title: "刷新预览",
+          title: "下载干净 HTML 文件",
+          "aria-label": "下载 HTML",
+          onClick: () => downloadArtifactHtml(id, version, drawerTitleEl?.textContent || displayTitle),
+        }, [el("span", { iconSvg: ICONS.download })]),
+        autoBtn,
+        el("button", {
+          type: "button",
+          className: "cm-ma-btn cm-ma-btn-sm cm-ma-btn-icon",
+          title: "刷新预览与源码",
           "aria-label": "刷新预览",
           onClick: () => {
-            const sep = safeSearch ? "&" : "?";
-            iframe.src = `${baseSrc}${safeSearch}${sep}_r=${Date.now()}${safeHash}`;
+            sourceCache.delete(artifactRefKey(id, version));
+            iframe.src = buildShellSrc(id, version, safeSearch, safeHash, true);
+            if (drawerMode === "code") sourceView.load({ force: true });
           },
         }, [el("span", { iconSvg: ICONS.refresh })]),
         el("button", {
@@ -846,8 +1110,9 @@
         }, [el("span", { iconSvg: ICONS.expand }), "全屏"]),
         el("button", {
           type: "button",
-          className: "cm-ma-btn cm-ma-btn-sm",
+          className: "cm-ma-btn cm-ma-btn-sm cm-ma-btn-icon",
           title: "在系统浏览器打开",
+          "aria-label": "在系统浏览器打开",
           onClick: () => openInBrowser(id, version),
         }, [el("span", { iconSvg: ICONS.external })]),
         el("button", {
@@ -860,12 +1125,16 @@
       ]),
     ]);
 
-    drawerEl.replaceChildren(bar, el("div", { className: "cm-ma-stage" }, [iframe]));
+    drawerEl.replaceChildren(bar, stage);
     if (!known) fetchArtifacts({ silent: true });
   }
 
   function closeDrawer() {
+    if (state.drawer) {
+      dismissedAutoRefs.add(artifactRefKey(state.drawer.id, state.drawer.version));
+    }
     state.drawer = null;
+    drawerTitleEl = null;
     if (drawerEl) {
       drawerEl.hidden = true;
       drawerEl.replaceChildren();
@@ -1215,9 +1484,46 @@
 
   const pendingScanRoots = new Set();
 
+  function markRouteTransition() {
+    lastRouteChangeAt = Date.now();
+  }
+
+  function maybeAutoPreview(candidate) {
+    if (!candidate || state.active) return;
+    const refKey = artifactRefKey(candidate.id, candidate.version);
+    if (seenArtifactRefs.has(refKey)) return;
+    seenArtifactRefs.add(refKey);
+
+    // 正在预览同一个 Artifact 时，若会话出现新版本或新锚点链接则直接平滑刷新抽屉
+    if (state.drawer && state.drawer.id === candidate.id) {
+      sourceCache.delete(refKey);
+      openDrawer(candidate);
+      return;
+    }
+
+    if (!state.autoPreview || dismissedAutoRefs.has(refKey)) return;
+    const rightPane = findRightSidePane(state.sidebarWidth);
+    const availableWidth = (window.innerWidth || 0) - state.sidebarWidth - rightPane.width;
+    if (availableWidth >= 380) {
+      openDrawer(candidate);
+    }
+  }
+
   function scanConversationLinks(roots = null) {
     if (state.active) return;
+    const isIncrementalLive = Boolean(roots && roots.length && Date.now() - lastRouteChangeAt >= ROUTE_SETTLE_MS);
     const targets = roots && roots.length ? roots : [document.body];
+    let liveCandidate = null;
+    const registerMatch = (id, ver, search, hash, title) => {
+      const refKey = artifactRefKey(id, ver);
+      if (!isIncrementalLive) {
+        seenArtifactRefs.add(refKey);
+        return;
+      }
+      if (!seenArtifactRefs.has(refKey)) {
+        liveCandidate = { id, version: ver, search, hash, title: title || id };
+      }
+    };
     const attachChip = (targetNode, id, ver, search, hash, title) => {
       const chipBar = el("span", { className: "cm-ma-chat-chip-bar" }, [
         el("button", {
@@ -1232,6 +1538,7 @@
         }),
       ]);
       targetNode.insertAdjacentElement("afterend", chipBar);
+      registerMatch(id, ver, search, hash, title);
     };
 
     for (const scope of targets) {
@@ -1276,6 +1583,10 @@
           localMatch[1],
         );
       }
+    }
+
+    if (liveCandidate) {
+      maybeAutoPreview(liveCandidate);
     }
   }
 
@@ -1336,9 +1647,8 @@
     chatScanTimer = schedule(flushDomSync);
   }
 
-  // 点击侧边栏其他导航项/会话行或顶部模式切换标签时，自动退出 Artifacts 覆盖层，避免与原页面路由状态脱节
+  // 点击侧边栏其他导航项/会话行或顶部模式切换标签时，记录会话切换时间窗，并在 Artifacts 覆盖层打开时自动退出
   document.addEventListener("click", (event) => {
-    if (!state.active) return;
     const target = event.target instanceof Element ? event.target : null;
     if (!target) return;
     if (target.closest(".cm-ma-root, .cm-ma-drawer, .cm-ma-dialog, .cm-ma-nav-item")) return;
@@ -1351,7 +1661,8 @@
       (inModeBar && target.closest('[role="tab"], [role="radio"], [aria-pressed], a[href]')),
     );
     if (isNavClick) {
-      leaveArtifacts({ restoreRoute: false });
+      markRouteTransition();
+      if (state.active) leaveArtifacts({ restoreRoute: false });
     }
   }, true);
 
@@ -1360,16 +1671,21 @@
   const origPushState = history.pushState.bind(history);
   const origReplaceState = history.replaceState.bind(history);
   history.pushState = function (...args) {
+    markRouteTransition();
     const out = origPushState(...args);
     queueMicrotask(parseRoute);
     return out;
   };
   history.replaceState = function (...args) {
+    markRouteTransition();
     const out = origReplaceState(...args);
     queueMicrotask(parseRoute);
     return out;
   };
-  window.addEventListener("popstate", parseRoute);
+  window.addEventListener("popstate", () => {
+    markRouteTransition();
+    parseRoute();
+  });
 
   window.addEventListener("keydown", (event) => {
     if (event.altKey && event.shiftKey && event.code === "KeyA") {

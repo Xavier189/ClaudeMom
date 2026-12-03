@@ -146,7 +146,7 @@ export const PERSONAL_INVARIANTS = [
     id: "INV-CUSTOM-09",
     title: "内置 Magpie Artifacts 页面扩展与本地同源桥接",
     file: "crates/claude-local/runtime/proxy.mjs",
-    mustContain: ['from "./magpie-artifacts.mjs"', "handleMagpieArtifactsRequest(req, res, url)"],
+    mustContain: ['from "./magpie-artifacts.mjs"', "handleMagpieArtifactsRequest(req, res, url)", "handleMagpieArtifactsUpgrade("],
     fix: "检查 crates/claude-local/runtime/proxy.mjs、magpie-artifacts.mjs、backend.rs ASSETS 与 extensions.rs BUILTIN 中的 magpie-artifacts 桥接及内置扩展。",
   },
   {
