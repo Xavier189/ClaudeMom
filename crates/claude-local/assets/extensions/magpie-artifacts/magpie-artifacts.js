@@ -144,13 +144,14 @@
 
   // ── API 通信 ──────────────────────────────────────────────────
 
-  async function fetchArtifacts({ silent = false } = {}) {
+  async function fetchArtifacts({ silent = false, force = false } = {}) {
     if (!silent) {
       state.loading = true;
       render();
     }
     try {
-      const res = await fetch(`${API_BASE}/api/list`, { cache: "no-store" });
+      const suffix = force ? "?refresh=1" : "";
+      const res = await fetch(`${API_BASE}/api/list${suffix}`, { cache: "no-store" });
       const data = await res.json();
       state.magpieInstalled = data.magpieInstalled !== false;
       state.magpieRunning = Boolean(data.magpieRunning);
@@ -614,7 +615,7 @@
           title: "刷新列表",
           "aria-label": "刷新列表",
           disabled: state.loading,
-          onClick: () => fetchArtifacts(),
+          onClick: () => fetchArtifacts({ force: true }),
         }, [el("span", { iconSvg: ICONS.refresh })]),
       ]),
     ]);
@@ -1160,10 +1161,13 @@
     updateSidebarOffset();
   }
 
-  // ── 会话中自动识别 Magpie Artifact 链接并加快捷预览按钮 ──────
+  // ── 会话中自动识别 Magpie Artifact 链接并加快捷预览按钮（增量扫描，避免流式输出全树遍历） ──
 
-  function scanConversationLinks() {
+  const pendingScanRoots = new Set();
+
+  function scanConversationLinks(roots = null) {
     if (state.active) return;
+    const targets = roots && roots.length ? roots : [document.body];
     const attachChip = (targetNode, id, ver, title) => {
       const chipBar = el("span", { className: "cm-ma-chat-chip-bar" }, [
         el("button", {
@@ -1180,36 +1184,74 @@
       targetNode.insertAdjacentElement("afterend", chipBar);
     };
 
-    const links = document.querySelectorAll('a[href*="/a/"]');
-    for (const a of links) {
-      if (a.dataset.cmMaEnhanced || a.closest(".cm-ma-root, .cm-ma-drawer, .cm-ma-dialog")) continue;
-      const href = a.getAttribute("href") || "";
-      const localMatch = href.match(LOCAL_ARTIFACT_URL_RE);
-      const shareMatch = href.match(SHARE_ARTIFACT_URL_RE);
-      if (!localMatch && !shareMatch) continue;
-      a.dataset.cmMaEnhanced = "1";
-      if (!localMatch) continue;
-      attachChip(a, localMatch[1], localMatch[2] ? Number(localMatch[2]) : null, a.textContent?.trim());
-    }
+    for (const scope of targets) {
+      if (!scope || !scope.isConnected) continue;
+      const links = scope.matches?.('a[href*="/a/"]')
+        ? [scope]
+        : scope.querySelectorAll?.('a[href*="/a/"]') || [];
+      for (const a of links) {
+        if (a.dataset.cmMaEnhanced || a.closest(".cm-ma-root, .cm-ma-drawer, .cm-ma-dialog")) continue;
+        const href = a.getAttribute("href") || "";
+        const localMatch = href.match(LOCAL_ARTIFACT_URL_RE);
+        const shareMatch = href.match(SHARE_ARTIFACT_URL_RE);
+        if (!localMatch && !shareMatch) continue;
+        a.dataset.cmMaEnhanced = "1";
+        if (!localMatch) continue;
+        attachChip(a, localMatch[1], localMatch[2] ? Number(localMatch[2]) : null, a.textContent?.trim());
+      }
 
-    const codes = document.querySelectorAll("code");
-    for (const code of codes) {
-      if (code.dataset.cmMaEnhanced || code.closest("pre, a, .cm-ma-root, .cm-ma-drawer, .cm-ma-dialog")) continue;
-      const text = (code.textContent || "").trim();
-      const localMatch = text.match(LOCAL_ARTIFACT_EXACT_RE);
-      if (!localMatch) continue;
-      code.dataset.cmMaEnhanced = "1";
-      attachChip(code, localMatch[1], localMatch[2] ? Number(localMatch[2]) : null, localMatch[1]);
+      const codes = scope.matches?.("code")
+        ? [scope]
+        : scope.querySelectorAll?.("code") || [];
+      for (const code of codes) {
+        if (code.dataset.cmMaEnhanced || code.closest("pre, a, .cm-ma-root, .cm-ma-drawer, .cm-ma-dialog")) continue;
+        const text = (code.textContent || "").trim();
+        if (!text.includes("/a/")) continue;
+        const localMatch = text.match(LOCAL_ARTIFACT_EXACT_RE);
+        if (!localMatch) continue;
+        code.dataset.cmMaEnhanced = "1";
+        attachChip(code, localMatch[1], localMatch[2] ? Number(localMatch[2]) : null, localMatch[1]);
+      }
     }
   }
 
-  function scheduleDomSync() {
-    if (chatScanTimer) return;
-    chatScanTimer = setTimeout(() => {
-      chatScanTimer = null;
+  function flushDomSync() {
+    chatScanTimer = null;
+    if (!navInjected?.isConnected || !rootEl?.isConnected) {
       ensureMounted();
-      scanConversationLinks();
-    }, 250);
+    }
+    if (pendingScanRoots.size > 0) {
+      const batch = [...pendingScanRoots];
+      pendingScanRoots.clear();
+      scanConversationLinks(batch);
+    }
+  }
+
+  function scheduleDomSync(mutations) {
+    if (Array.isArray(mutations)) {
+      let needsSidebar = !navInjected?.isConnected;
+      for (const m of mutations) {
+        if (m.target instanceof Element && m.target.closest(".cm-ma-root, .cm-ma-drawer, .cm-ma-dialog")) continue;
+        if (!needsSidebar && m.target instanceof Element && m.target.closest(".dframe-sidebar, [data-app-frame-sidebar], nav")) {
+          needsSidebar = true;
+        }
+        for (const node of m.addedNodes) {
+          if (!(node instanceof Element)) continue;
+          if (node.closest(".cm-ma-root, .cm-ma-drawer, .cm-ma-dialog")) continue;
+          if (pendingScanRoots.size < 40) pendingScanRoots.add(node);
+          if (!needsSidebar && (node.matches(".dframe-sidebar, [data-nav-list]") || node.querySelector?.("[data-nav-item]"))) {
+            needsSidebar = true;
+          }
+        }
+      }
+      if (needsSidebar) ensureSidebarEntry();
+      if (pendingScanRoots.size === 0) return;
+    }
+    if (chatScanTimer) return;
+    const schedule = typeof window.requestIdleCallback === "function"
+      ? (cb) => window.requestIdleCallback(cb, { timeout: 350 })
+      : (cb) => setTimeout(cb, 250);
+    chatScanTimer = schedule(flushDomSync);
   }
 
   // 点击侧边栏其他导航项/会话行或顶部模式切换标签时，自动退出 Artifacts 覆盖层，避免与原页面路由状态脱节

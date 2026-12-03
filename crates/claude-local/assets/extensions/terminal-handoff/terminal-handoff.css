@@ -1,0 +1,397 @@
+/* Terminal Handoff — Claude Desktop Code 会话一键交接至终端 CLI
+ *
+ * 遵循 Claude Desktop v2/dframe 设计令牌与现代 CSS 实践：
+ * - 无全局 * 重置，样式完全收口至 .cm-th-* 前缀；
+ * - light-dark() + prefers-color-scheme 回退并同步 html[data-mode]；
+ * - 原生 <dialog> 仅在 dialog[open] 设定 flex 布局，并声明 :modal 与 ::backdrop 滚动隔离。
+ */
+
+.cm-th-fab,
+.cm-th-dialog,
+.cm-th-toast-host {
+  --cm-th-bg-light: #faf9f5;
+  --cm-th-bg-dark: #262624;
+  --cm-th-surface-light: #ffffff;
+  --cm-th-surface-dark: #30302e;
+  --cm-th-subtle-light: #f0eee6;
+  --cm-th-subtle-dark: #1f1e1d;
+  --cm-th-hover-light: rgba(20, 20, 19, 0.06);
+  --cm-th-hover-dark: rgba(250, 249, 245, 0.08);
+  --cm-th-text-light: #141413;
+  --cm-th-text-dark: #faf9f5;
+  --cm-th-muted-light: #6b6a65;
+  --cm-th-muted-dark: #a3a29c;
+  --cm-th-border-light: rgba(20, 20, 19, 0.12);
+  --cm-th-border-dark: rgba(250, 249, 245, 0.14);
+  --cm-th-accent-light: #c96442;
+  --cm-th-accent-dark: #d97757;
+  --cm-th-green-light: #1f7a4c;
+  --cm-th-green-dark: #4cc38a;
+  --cm-th-warn-light: #a66200;
+  --cm-th-warn-dark: #f0b44c;
+
+  --cm-th-bg: var(--cm-th-bg-light);
+  --cm-th-surface: var(--cm-th-surface-light);
+  --cm-th-subtle: var(--cm-th-subtle-light);
+  --cm-th-hover: var(--cm-th-hover-light);
+  --cm-th-text: var(--cm-th-text-light);
+  --cm-th-muted: var(--cm-th-muted-light);
+  --cm-th-border: var(--cm-th-border-light);
+  --cm-th-accent: var(--cm-th-accent-light);
+  --cm-th-green: var(--cm-th-green-light);
+  --cm-th-warn: var(--cm-th-warn-light);
+
+  color-scheme: light dark;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+  color: var(--cm-th-text);
+  box-sizing: border-box;
+}
+
+@media (prefers-color-scheme: dark) {
+  .cm-th-fab,
+  .cm-th-dialog,
+  .cm-th-toast-host {
+    --cm-th-bg: var(--cm-th-bg-dark);
+    --cm-th-surface: var(--cm-th-surface-dark);
+    --cm-th-subtle: var(--cm-th-subtle-dark);
+    --cm-th-hover: var(--cm-th-hover-dark);
+    --cm-th-text: var(--cm-th-text-dark);
+    --cm-th-muted: var(--cm-th-muted-dark);
+    --cm-th-border: var(--cm-th-border-dark);
+    --cm-th-accent: var(--cm-th-accent-dark);
+    --cm-th-green: var(--cm-th-green-dark);
+    --cm-th-warn: var(--cm-th-warn-dark);
+  }
+}
+
+@supports (color: light-dark(white, black)) {
+  .cm-th-fab,
+  .cm-th-dialog,
+  .cm-th-toast-host {
+    --cm-th-bg: light-dark(var(--cm-th-bg-light), var(--cm-th-bg-dark));
+    --cm-th-surface: light-dark(var(--cm-th-surface-light), var(--cm-th-surface-dark));
+    --cm-th-subtle: light-dark(var(--cm-th-subtle-light), var(--cm-th-subtle-dark));
+    --cm-th-hover: light-dark(var(--cm-th-hover-light), var(--cm-th-hover-dark));
+    --cm-th-text: light-dark(var(--cm-th-text-light), var(--cm-th-text-dark));
+    --cm-th-muted: light-dark(var(--cm-th-muted-light), var(--cm-th-muted-dark));
+    --cm-th-border: light-dark(var(--cm-th-border-light), var(--cm-th-border-dark));
+    --cm-th-accent: light-dark(var(--cm-th-accent-light), var(--cm-th-accent-dark));
+    --cm-th-green: light-dark(var(--cm-th-green-light), var(--cm-th-green-dark));
+    --cm-th-warn: light-dark(var(--cm-th-warn-light), var(--cm-th-warn-dark));
+  }
+}
+
+html[data-mode="light"] :is(.cm-th-fab, .cm-th-dialog, .cm-th-toast-host) {
+  color-scheme: light;
+}
+
+html[data-mode="dark"] :is(.cm-th-fab, .cm-th-dialog, .cm-th-toast-host) {
+  color-scheme: dark;
+}
+
+/* ── Code 会话页悬浮轻量交接胶囊（避免覆盖原生顶栏控件） ── */
+
+.cm-th-fab {
+  position: fixed;
+  inset-block-end: 18px;
+  inset-inline-end: 20px;
+  z-index: 35;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 999px;
+  border: 1px solid var(--cm-th-border);
+  background: color-mix(in srgb, var(--cm-th-surface) 92%, transparent);
+  backdrop-filter: blur(10px);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.1);
+  -webkit-app-region: no-drag;
+}
+
+.cm-th-fab[hidden] {
+  display: none;
+}
+
+.cm-th-fab-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding-inline: 11px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--cm-th-text);
+  font-size: 12.5px;
+  font-weight: 500;
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.cm-th-fab-btn:hover:not(:disabled) {
+  background: var(--cm-th-hover);
+  color: var(--cm-th-accent);
+}
+
+.cm-th-fab-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.cm-th-fab-icon-btn {
+  width: 30px;
+  padding-inline: 0;
+  justify-content: center;
+  color: var(--cm-th-muted);
+}
+
+.cm-th-fab svg {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+}
+
+/* ── 全量会话交接面板（原生 <dialog>） ── */
+
+.cm-th-dialog {
+  padding: 0;
+  border: 1px solid var(--cm-th-border);
+  border-radius: 16px;
+  corner-shape: squircle;
+  background: var(--cm-th-surface);
+  color: var(--cm-th-text);
+  width: min(680px, calc(100vw - 32px));
+  max-height: min(80vh, 720px);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.28);
+  overflow: hidden;
+}
+
+.cm-th-dialog:modal {
+  overscroll-behavior: contain;
+}
+
+.cm-th-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(3px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+.cm-th-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.cm-th-dialog-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 20px 12px;
+  border-bottom: 1px solid var(--cm-th-border);
+}
+
+.cm-th-dialog-title {
+  margin: 0;
+  font-family: var(--font-serif, "anthropic-serif", Georgia, serif);
+  font-size: 20px;
+  font-weight: 500;
+}
+
+.cm-th-dialog-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cm-th-search-bar {
+  padding: 12px 20px;
+  border-bottom: 1px solid var(--cm-th-border);
+  background: var(--cm-th-bg);
+}
+
+.cm-th-search {
+  width: 100%;
+  height: 36px;
+  padding-inline: 12px;
+  border-radius: 8px;
+  border: 1px solid var(--cm-th-border);
+  background: var(--cm-th-surface);
+  color: var(--cm-th-text);
+  font-size: 13.5px;
+  font-family: inherit;
+  box-sizing: border-box;
+  outline: none;
+}
+
+.cm-th-search:focus {
+  border-color: var(--cm-th-accent);
+}
+
+.cm-th-list {
+  list-style: none;
+  margin: 0;
+  padding: 8px 12px;
+  overflow-y: auto;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cm-th-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid transparent;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.cm-th-row:hover {
+  background: var(--cm-th-hover);
+  border-color: var(--cm-th-border);
+}
+
+.cm-th-row-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.cm-th-row-title-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cm-th-row-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cm-th-row-sub {
+  font-size: 11.5px;
+  color: var(--cm-th-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.cm-th-badge {
+  display: inline-flex;
+  align-items: center;
+  padding-block: 1px;
+  padding-inline: 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  background: var(--cm-th-subtle);
+  border: 1px solid var(--cm-th-border);
+  color: var(--cm-th-muted);
+  flex-shrink: 0;
+}
+
+.cm-th-badge-idle {
+  color: var(--cm-th-green);
+}
+
+.cm-th-badge-busy {
+  color: var(--cm-th-warn);
+}
+
+.cm-th-row-btns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.cm-th-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 30px;
+  padding-inline: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--cm-th-border);
+  background: var(--cm-th-surface);
+  color: var(--cm-th-text);
+  font-size: 12px;
+  font-weight: 500;
+  font-family: inherit;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 120ms ease, border-color 120ms ease;
+}
+
+.cm-th-btn:hover:not(:disabled) {
+  background: var(--cm-th-hover);
+}
+
+.cm-th-btn-primary {
+  background: var(--cm-th-accent);
+  border-color: var(--cm-th-accent);
+  color: #ffffff;
+}
+
+.cm-th-btn-primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--cm-th-accent) 88%, black);
+}
+
+.cm-th-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.cm-th-empty {
+  padding: 36px 20px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--cm-th-muted);
+}
+
+.cm-th-dialog-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 20px;
+  border-top: 1px solid var(--cm-th-border);
+  background: var(--cm-th-bg);
+  font-size: 12px;
+  color: var(--cm-th-muted);
+}
+
+.cm-th-toast-host {
+  position: fixed;
+  inset-block-end: 60px;
+  inset-inline-end: 20px;
+  z-index: 95;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.cm-th-toast {
+  padding: 9px 14px;
+  border-radius: 9px;
+  border: 1px solid var(--cm-th-border);
+  background: var(--cm-th-surface);
+  color: var(--cm-th-text);
+  font-size: 12.5px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+  pointer-events: auto;
+}

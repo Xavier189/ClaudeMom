@@ -32,6 +32,7 @@ import { createGatewayStreamParser, createStateStore, gatewayBody, gatewayHttpEr
 import { createOfficialAssets, loadCoworkSystemPrompt } from "./official-assets.mjs";
 import { EXTENSION_PREFIX, createExtensions } from "./extensions.mjs";
 import { handleMagpieArtifactsRequest } from "./magpie-artifacts.mjs";
+import { handleSessionHandoffRequest, startLiveSessionSync } from "./session-handoff.mjs";
 import { DIRECTORY_MARKETPLACE, installablePlugin, installedDirectoryRecord, libraryItem, pluginRecord, pluginRepository, zipSubtree } from "./plugins.mjs";
 import { createBlobStore, createProjectApi, withProjectContext, withProjectMessages } from "./projects.mjs";
 import { createMemoryApi, createMemoryStore, withMemoryContext } from "./memory.mjs";
@@ -332,8 +333,10 @@ if (!runtime.cowork) {
 }
 
 // 读取录制到的真实 bootstrap 作为模板（capture.mjs 产出）
+// 托管模式已带 POC_MOCK/bootstrap.json 时跳过扫描 .cache 全部文件，消除启动期数千次同步读盘。
 function loadRecordedBootstrap() {
   if (dataManaged) return null;
+  if (fs.existsSync(path.join(POC_MOCK, "bootstrap.json"))) return null;
   try {
     for (const f of fs.readdirSync(READ_CACHE)) {
       if (!f.endsWith(".json")) continue;
@@ -381,9 +384,10 @@ function coworkSystemPrompts() {
 }
 
 // i18n 字典：.cache 里录制过的真实翻译文件（url 形如 claude.ai/i18n/s/zh-Hans.json?v=...）
+// 无外部录制目录的托管模式直接使用内嵌 catalogs/，跳过扫描 .cache 下数千个静态资源文件。
 const i18nMap = (() => {
   const m = new Map(); // pathname -> abs body file
-  if (dataManaged) return m;
+  if (dataManaged || (runtime.managed && !runtime.recordedDir)) return m;
   try {
     for (const f of fs.readdirSync(READ_CACHE)) {
       if (!f.endsWith(".json")) continue;
@@ -1000,7 +1004,7 @@ function localBootstrap() {
 function mockEdgeApi(req, res, url) {
   const p = url.pathname.replace(/\/+$/, "");
   if (p.includes("/edge-api/bootstrap")) {
-    return jsonWithActiveOrg(res, resolvedBootstrap());
+    return sendResolvedBootstrap(req, res);
   }
   if (p.endsWith("/edge-api/client-health/check")) return json(res, {});
   return json(res, {});
@@ -1094,6 +1098,7 @@ function enableLocalWebFeatures(result, template) {
 }
 
 let resolvedBootstrapCache;
+let resolvedBootstrapWireCache;
 // 主页问候语里带着称呼：模板里是「Local User」（脱敏时换的），按设置或个人资料里的称呼换掉。
 const TEMPLATE_DISPLAY_NAME = "Local User";
 function withDisplayName(value, activeName = savedAccountFields().preferredName || displayName) {
@@ -1104,6 +1109,25 @@ function withDisplayName(value, activeName = savedAccountFields().preferredName 
     return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, withDisplayName(item, activeName)]));
   }
   return value;
+}
+
+function sendResolvedBootstrap(req, res) {
+  const data = resolvedBootstrap();
+  if (!resolvedBootstrapWireCache || resolvedBootstrapWireCache.source !== data) {
+    const raw = Buffer.from(JSON.stringify(data), "utf8");
+    const gzipped = zlib.gzipSync(raw, { level: 1 });
+    resolvedBootstrapWireCache = { source: data, raw, gzipped };
+  }
+  const acceptGzip = /\bgzip\b/i.test(String(req.headers["accept-encoding"] || ""));
+  const body = acceptGzip ? resolvedBootstrapWireCache.gzipped : resolvedBootstrapWireCache.raw;
+  res.writeHead(200, {
+    "content-type": "application/json; charset=utf-8",
+    "content-length": body.length,
+    "cache-control": "no-store",
+    "set-cookie": activeOrgCookies(),
+    ...(acceptGzip ? { "content-encoding": "gzip", vary: "Accept-Encoding" } : {}),
+  });
+  res.end(body);
 }
 
 function resolvedBootstrap() {
@@ -1746,9 +1770,12 @@ function forcedDesktopFeature(value) {
       for (const id of ["17519066", "3990395613", "2464731750", "1310399734", "1856403889", "3868149774", "4137635339"]) {
         features[id] = forcedDesktopFeature(runtime.cowork);
       }
-      for (const id of ["4293378213", "2486083521", "36693946"]) {
+      for (const id of ["2486083521", "36693946"]) {
         features[id] = forcedDesktopFeature(runtime.computerUse);
       }
+      // 4293378213（shouldAnnounceBridgeComputerUse）仅用于云端 wss://bridge.claudeusercontent.com 设备桥接，
+      // 无官方云端账号时会每 30 秒触发 401 重连并驱逐本地 OAuth Token 缓存，托管模式显式关闭（本地 Computer Use 由 1291166712/2486083521 控制）。
+      features["4293378213"] = forcedDesktopFeature(false);
       // 托管模式本地交互与性能桌面门控：
       // - 4219913589 / 2812812313 / 1463346175：原地热回退（rewind_conversation）与未完成轮次原地撤回，避免杀 CLI 进程导致卡顿与主题/插件失效
       // - 3035426859 / 3596818853：大 transcript 分片读取与子代理记录并发读取，减轻切会话主线程阻塞
@@ -1998,11 +2025,7 @@ function forcedDesktopFeature(value) {
 
   // 当前用户访问权限（app 用它判断能否进入主界面 + 套餐判定）
   if (/\/api\/bootstrap\/[^/]+\/current_user_access$/.test(p)) {
-    let base = localUserAccess();
-    if (!dataManaged) {
-      try { base = JSON.parse(fs.readFileSync(path.join(POC_MOCK, "bootstrap.json"), "utf8")).current_user_access ?? base; } catch {}
-    }
-    base = normalizeCurrentUserAccess(base, runtime);
+    const base = resolvedBootstrap().current_user_access ?? normalizeCurrentUserAccess(localUserAccess(), runtime);
     return jsonWithActiveOrg(res, {
       ...base,
       has_access: true,
@@ -2032,13 +2055,13 @@ function forcedDesktopFeature(value) {
   }
 
   if (p === "/api/bootstrap") {
-    return jsonWithActiveOrg(res, resolvedBootstrap());
+    return sendResolvedBootstrap(req, res);
   }
   if (method === "GET" && /^\/api\/bootstrap\/[^/]+\/system_prompts$/.test(p)) {
     return json(res, resolvedBootstrap().system_prompts ?? {});
   }
   if (/^\/api\/bootstrap\/[^/]+\/app_start$/.test(p)) {
-    return jsonWithActiveOrg(res, resolvedBootstrap());
+    return sendResolvedBootstrap(req, res);
   }
   if (/^\/api\/bootstrap\/[^/]+\/cowork_sysprompt_map$/.test(p)) {
     return json(res, {});
@@ -2422,9 +2445,60 @@ function streamedResponseHeaders(headers) {
   return result;
 }
 
+function isDictationPatchedAsset(url) {
+  return url.hostname.toLowerCase() === "assets-proxy.anthropic.com" && (
+    url.pathname === "/claude-ai/v2/assets/v1/c342ae4ef-ROR3Yba4.js" ||
+    startupAssets.some((asset) => asset.pathname === url.pathname)
+  );
+}
+
+const STATIC_ASSET_LRU_MAX_BYTES = 64 * 1024 * 1024;
+const STATIC_ASSET_LRU_MAX_ENTRIES = 300;
+const STATIC_ASSET_LRU = new Map();
+let staticAssetLruBytes = 0;
+
+function readStaticAssetLru(key) {
+  const hit = STATIC_ASSET_LRU.get(key);
+  if (!hit) return null;
+  STATIC_ASSET_LRU.delete(key);
+  STATIC_ASSET_LRU.set(key, hit);
+  return hit;
+}
+
+function writeStaticAssetLru(key, entry) {
+  if (!entry?.body || entry.body.length > 8 * 1024 * 1024) return;
+  const prev = STATIC_ASSET_LRU.get(key);
+  if (prev) {
+    staticAssetLruBytes -= prev.body.length;
+    STATIC_ASSET_LRU.delete(key);
+  }
+  STATIC_ASSET_LRU.set(key, entry);
+  staticAssetLruBytes += entry.body.length;
+  while (STATIC_ASSET_LRU.size > STATIC_ASSET_LRU_MAX_ENTRIES || staticAssetLruBytes > STATIC_ASSET_LRU_MAX_BYTES) {
+    const oldestKey = STATIC_ASSET_LRU.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = STATIC_ASSET_LRU.get(oldestKey);
+    STATIC_ASSET_LRU.delete(oldestKey);
+    if (oldest?.body) staticAssetLruBytes -= oldest.body.length;
+  }
+}
+
+function staticAssetCacheControl(url) {
+  return isDictationPatchedAsset(url) ? "no-store" : "public, max-age=31536000, immutable";
+}
+
 function serveCachedStaticAsset(req, res, url) {
   if (MODE === "passthrough" || !isHashedStaticAsset(req, url)) return false;
   const cacheKey = `${url.host}${url.pathname}${url.search}`;
+  const dictationTarget = isDictationPatchedAsset(url);
+  if (!dictationTarget) {
+    const memHit = readStaticAssetLru(cacheKey);
+    if (memHit) {
+      res.writeHead(200, memHit.headers);
+      res.end(memHit.body);
+      return true;
+    }
+  }
   const cp = cachePathFor(cacheKey);
   try {
     const meta = JSON.parse(fs.readFileSync(`${cp}.json`, "utf8"));
@@ -2434,6 +2508,10 @@ function serveCachedStaticAsset(req, res, url) {
     const body = fs.readFileSync(cp);
     const headers = bufferedResponseHeaders(meta.headers, body.length);
     delete headers["set-cookie"];
+    headers["cache-control"] = staticAssetCacheControl(url);
+    if (!dictationTarget) {
+      writeStaticAssetLru(cacheKey, { headers, body });
+    }
     res.writeHead(200, headers);
     res.end(body);
     return true;
@@ -2806,7 +2884,15 @@ function proxyUpstream(req, res, url) {
         }
         // 缓存里存原文，注入只改这次返回的页面。
         const page = document && isHtmlResponse(up.statusCode, up.headers) ? addExtensions(body) : body;
-        res.writeHead(up.statusCode, bufferedResponseHeaders(up.headers, page.length));
+        const outHeaders = bufferedResponseHeaders(up.headers, page.length);
+        if (staticAsset && up.statusCode === 200) {
+          outHeaders["cache-control"] = staticAssetCacheControl(url);
+          if (!isDictationPatchedAsset(url) && !up.headers["set-cookie"] &&
+              !/\b(?:private|no-store)\b/i.test(String(up.headers["cache-control"] || ""))) {
+            writeStaticAssetLru(cacheKey, { headers: outHeaders, body: page });
+          }
+        }
+        res.writeHead(up.statusCode, outHeaders);
         res.end(page);
       });
     },
@@ -3287,6 +3373,9 @@ function handle(req, res, hostHeader) {
     return mockApi(req, res, url);
   }
   if (runtime.managed && isMainClaudeHost && handleMagpieArtifactsRequest(req, res, url)) {
+    return;
+  }
+  if (runtime.managed && isMainClaudeHost && handleSessionHandoffRequest(req, res, url, { syncEngine: liveSessionSync })) {
     return;
   }
   if (runtime.managed && isMainClaudeHost && url.pathname.startsWith("/__codex_plus/")) {
@@ -4089,6 +4178,10 @@ outer.on("connect", (req, clientSocket, head) => {
   inner.emit("connection", tlsSocket);
 });
 
+const liveSessionSync = runtime.managed && process.env.CLAUDE_LOCAL_DISABLE_LIVE_SYNC !== "1"
+  ? startLiveSessionSync()
+  : null;
+
 outer.listen(PORT, "127.0.0.1", () => {
   listeningPort = outer.address().port;
   writeReady();
@@ -4105,6 +4198,7 @@ function shutdown() {
   if (stopping) return;
   stopping = true;
   clearTimeout(readyWriteTimer);
+  liveSessionSync?.stop();
   stateStore.flush();
   directAgent.destroy();
   tunnelAgent?.destroy();

@@ -45,6 +45,18 @@ pub(crate) const BUILTIN: &[(&str, &[u8])] = &[
         include_bytes!("../assets/extensions/magpie-artifacts/magpie-artifacts.js"),
     ),
     (
+        "extensions-builtin/terminal-handoff/manifest.json",
+        include_bytes!("../assets/extensions/terminal-handoff/manifest.json"),
+    ),
+    (
+        "extensions-builtin/terminal-handoff/terminal-handoff.css",
+        include_bytes!("../assets/extensions/terminal-handoff/terminal-handoff.css"),
+    ),
+    (
+        "extensions-builtin/terminal-handoff/terminal-handoff.js",
+        include_bytes!("../assets/extensions/terminal-handoff/terminal-handoff.js"),
+    ),
+    (
         "extensions-builtin/wide-chat/manifest.json",
         include_bytes!("../assets/extensions/wide-chat/manifest.json"),
     ),
@@ -496,7 +508,7 @@ mod tests {
         let builtin = builtin_manifests();
         assert_eq!(
             builtin.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
-            ["desk-pet", "magpie-artifacts", "wide-chat"]
+            ["desk-pet", "magpie-artifacts", "terminal-handoff", "wide-chat"]
         );
         for manifest in &builtin {
             for file in manifest.scripts.iter().chain(&manifest.styles) {
@@ -524,7 +536,7 @@ mod tests {
 
         let list = list_in(root.path());
         assert_eq!(list.iter().map(|item| (item.id.as_str(), item.builtin)).collect::<Vec<_>>(),
-            [("desk-pet", true), ("magpie-artifacts", true), ("wide-chat", true), ("theme", false)]);
+            [("desk-pet", true), ("magpie-artifacts", true), ("terminal-handoff", true), ("wide-chat", true), ("theme", false)]);
         assert!(list.iter().all(|item| !item.enabled));
 
         let list = set_enabled_in(root.path(), "theme", true).unwrap();
