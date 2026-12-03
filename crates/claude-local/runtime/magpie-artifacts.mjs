@@ -30,7 +30,20 @@ const DIRECT_A_PATH_RE = /^\/a\/([a-z0-9]{8,64}(?:@[1-9]\d{0,5})?)(?:\/|$)/;
 const DEFAULT_MAGPIE_ADDR = "127.0.0.1:3425";
 const MAX_JSON_BODY = 64 * 1024;
 const CLI_TIMEOUT_MS = 15_000;
+const LIST_CACHE_TTL_MS = 4_000;
 const SHARE_URL_RE = /https:\/\/usemagpie\.ai\/a\/[A-Za-z0-9_-]+(?:\/[^\s"'<>]*)?/;
+const listCache = new Map();
+const listInFlight = new Map();
+
+function invalidateListCache(cacheKey) {
+  if (cacheKey) {
+    listCache.delete(cacheKey);
+    listInFlight.delete(cacheKey);
+  } else {
+    listCache.clear();
+    listInFlight.clear();
+  }
+}
 
 const PROXY_ENV_KEYS = [
   "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
@@ -405,21 +418,28 @@ export function handleMagpieArtifactsRequest(req, res, url, opts = {}) {
   }
 
   // 2. 管理 API：list / share / unshare / open / delete
+  const cacheKey = `${resolveMagpieBin(opts.env, opts.home)}::${target.origin}`;
   if (req.method === "GET" && sub === "api/list") {
-    (async () => {
+    const forceRefresh = url.searchParams.get("refresh") === "1";
+    const cached = !forceRefresh ? listCache.get(cacheKey) : null;
+    if (cached && Date.now() - cached.at < LIST_CACHE_TTL_MS) {
+      sendJson(res, 200, cached.payload);
+      return true;
+    }
+    const fetchList = async () => {
       const [cliRes, magpieRunning] = await Promise.all([
         runMagpieCli(["artifacts", "--json"], opts),
         probeMagpieHttp(target),
       ]);
       if (!cliRes.ok) {
-        return sendJson(res, 200, {
+        return {
           ok: false,
           magpieInstalled: !cliRes.missing,
           magpieRunning,
           origin: target.origin,
           error: cliRes.missing ? "未找到本机 Magpie 可执行文件" : cliRes.message,
           artifacts: [],
-        });
+        };
       }
       let parsed = [];
       try {
@@ -430,23 +450,36 @@ export function handleMagpieArtifactsRequest(req, res, url, opts = {}) {
             .filter(Boolean);
         }
       } catch (err) {
-        return sendJson(res, 200, {
+        return {
           ok: false,
           magpieInstalled: true,
           magpieRunning,
           origin: target.origin,
           error: `解析 Magpie Artifacts 列表失败：${err.message}`,
           artifacts: [],
-        });
+        };
       }
-      return sendJson(res, 200, {
+      return {
         ok: true,
         magpieInstalled: true,
         magpieRunning,
         origin: target.origin,
         artifacts: parsed,
+      };
+    };
+    let pending = !forceRefresh ? listInFlight.get(cacheKey) : null;
+    if (!pending) {
+      pending = fetchList().finally(() => {
+        if (listInFlight.get(cacheKey) === pending) listInFlight.delete(cacheKey);
       });
-    })();
+      listInFlight.set(cacheKey, pending);
+    }
+    pending.then((payload) => {
+      if (payload.ok) {
+        listCache.set(cacheKey, { at: Date.now(), payload });
+      }
+      sendJson(res, 200, payload);
+    });
     return true;
   }
 
@@ -475,6 +508,7 @@ export function handleMagpieArtifactsRequest(req, res, url, opts = {}) {
       if (!cliRes.ok) {
         return sendJson(res, 500, { ok: false, error: cliRes.message });
       }
+      if (action !== "open") invalidateListCache(cacheKey);
       let shareUrl = null;
       const combined = `${cliRes.stdout}\n${cliRes.stderr}`;
       const urlMatch = combined.match(SHARE_URL_RE);

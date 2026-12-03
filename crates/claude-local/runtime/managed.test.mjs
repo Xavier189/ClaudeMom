@@ -128,6 +128,7 @@ async function start(extra = {}, runtimeDir = path.join(root, "runtime")) {
       CLAUDE_LOCAL_GATEWAY_MODEL_WINDOWS: JSON.stringify(modelWindows),
       CLAUDE_LOCAL_LOCALIZATION: "1",
       CLAUDE_LOCAL_VOICE_INPUT: "0",
+      CLAUDE_LOCAL_DISABLE_LIVE_SYNC: "1",
       CLAUDE_LOCAL_COMPUTER_USE: "0",
       CLAUDE_LOCAL_BACKGROUND_MODE: "0",
       ...extra,
@@ -203,7 +204,7 @@ before(async () => {
     "audio/tone.mp3": Buffer.from([0x49, 0x44, 0x33]),
   });
   fs.mkdirSync(path.join(root, "runtime", "scripts"), { recursive: true });
-  for (const file of ["proxy.mjs", "conversation-service.mjs", "rpc.mjs", "runtime.mjs", "official-assets.mjs", "extensions.mjs", "plugins.mjs", "connectors.mjs", "projects.mjs", "memory.mjs", "magpie-artifacts.mjs", "scripts/patch-dictation-start.mjs"]) {
+  for (const file of ["proxy.mjs", "conversation-service.mjs", "rpc.mjs", "runtime.mjs", "official-assets.mjs", "extensions.mjs", "plugins.mjs", "connectors.mjs", "projects.mjs", "memory.mjs", "magpie-artifacts.mjs", "session-handoff.mjs", "scripts/patch-dictation-start.mjs"]) {
     fs.copyFileSync(path.join(here, file), path.join(root, "runtime", file));
   }
   fs.copyFileSync(
@@ -2087,7 +2088,7 @@ test("free-tier recorded templates unlock local user access features and v6 desk
     const desktop = (await request(defaultInstance, "/api/desktop/features", { host: "claude.ai" })).json.features;
     for (const id of [
       "17519066", "3990395613", "2464731750", "1310399734", "1856403889", "3868149774", "4137635339",
-      "4293378213", "2486083521", "36693946",
+      "2486083521", "36693946",
       "4219913589", "2812812313", "1463346175",
       "3035426859", "3596818853", "34744562",
       "2371478310",
@@ -2096,6 +2097,9 @@ test("free-tier recorded templates unlock local user access features and v6 desk
       assert.equal(desktop[id].on, true, id);
       assert.equal(desktop[id].value, true, id);
     }
+    // 4293378213（shouldAnnounceBridgeComputerUse）依赖云端 wss://bridge.claudeusercontent.com，无账号托管模式必须关闭防 401 重连风暴
+    assert.equal(desktop["4293378213"].on, false, "4293378213 cloud bridge disabled in managed mode");
+    assert.equal(desktop["4293378213"].value, false, "4293378213 value false in managed mode");
     assert.equal(desktop["2115990222"], undefined, "cloud Frame artifacts pane gate is not forced on");
   } finally {
     await stop(defaultInstance);

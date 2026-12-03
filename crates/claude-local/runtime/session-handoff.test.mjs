@@ -1,0 +1,255 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  SESSION_HANDOFF_PREFIX,
+  buildResumeCommand,
+  createLiveSyncEngine,
+  handleSessionHandoffRequest,
+  listUnifiedSessions,
+  shellQuote,
+} from "./session-handoff.mjs";
+
+function listen(server) {
+  return new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      resolve({ server, port: addr.port, origin: `http://127.0.0.1:${addr.port}` });
+    });
+  });
+}
+
+function close(server) {
+  return new Promise((resolve) => server.close(resolve));
+}
+
+function writeTranscript(filePath, { sessionId, cwd, prompt, assistantText = "Done.", entrypoint = "cli", customTitle = null, tsMs = Date.now() }) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true });
+  const lines = [
+    JSON.stringify({
+      type: "user",
+      sessionId,
+      cwd,
+      entrypoint,
+      timestamp: new Date(tsMs).toISOString(),
+      message: { role: "user", content: prompt },
+    }),
+    JSON.stringify({
+      type: "assistant",
+      sessionId,
+      cwd,
+      entrypoint,
+      timestamp: new Date(tsMs + 500).toISOString(),
+      message: { role: "assistant", model: "claude-opus-4-6", content: [{ type: "text", text: assistantText }] },
+    }),
+  ];
+  if (customTitle) {
+    lines.push(JSON.stringify({ type: "custom-title", sessionId, customTitle }));
+  }
+  fs.writeFileSync(filePath, `${lines.join("\n")}\n`, "utf8");
+}
+
+test("shellQuote and buildResumeCommand handle spaces, CJK, and single quotes safely", () => {
+  assert.equal(shellQuote("/tmp/my 'dir'/项目"), `'/tmp/my '\\''dir'\\''/项目'`);
+  const cmd = buildResumeCommand("/Users/example/工作/repo", "11111111-2222-3333-4444-555555555555");
+  assert.equal(cmd, `cd '/Users/example/工作/repo' && claude --resume '11111111-2222-3333-4444-555555555555'`);
+  const withModel = buildResumeCommand("/tmp/a", "11111111-2222-3333-4444-555555555555", { model: "sonnet" });
+  assert.equal(withModel, `cd '/tmp/a' && claude --resume '11111111-2222-3333-4444-555555555555' --model 'sonnet'`);
+});
+
+test("createLiveSyncEngine syncs Desktop history.jsonl deduplicated and hot-syncs CLI sessions", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "handoff-sync-"));
+  const cliDir = path.join(tmp, "cli");
+  const desktopSessionsDir = path.join(tmp, "desktop-sessions");
+  const desktopCodeDir = path.join(tmp, "desktop-code");
+  const projectsDir = path.join(cliDir, "projects", "-tmp-repo");
+  const liveSessionsDir = path.join(cliDir, "sessions");
+  fs.mkdirSync(desktopSessionsDir, { recursive: true });
+  fs.mkdirSync(liveSessionsDir, { recursive: true });
+
+  const desktopCliId = "11111111-1111-4111-8111-111111111111";
+  const cliOnlyId = "22222222-2222-4222-8222-222222222222";
+  const deletedId = "33333333-3333-4333-8333-333333333333";
+  const ts1 = 1796200000000;
+  const ts2 = 1796200050000;
+
+  // Desktop 产生的会话记录（应把用户提示合并到 ~/.claude/history.jsonl）
+  writeTranscript(path.join(projectsDir, `${desktopCliId}.jsonl`), {
+    sessionId: desktopCliId,
+    cwd: "/tmp/repo",
+    prompt: "重构网关超时逻辑",
+    entrypoint: "claude-desktop",
+    tsMs: ts1,
+  });
+  fs.writeFileSync(path.join(desktopSessionsDir, `local_${desktopCliId}.json`), JSON.stringify({
+    sessionId: `local_${desktopCliId}`,
+    cliSessionId: desktopCliId,
+    cwd: "/tmp/repo",
+    title: "重构网关超时逻辑",
+    lastActivityAt: ts1,
+  }));
+
+  // 终端 CLI 新建的会话（应热同步生成 local_<id>.json）
+  writeTranscript(path.join(projectsDir, `${cliOnlyId}.jsonl`), {
+    sessionId: cliOnlyId,
+    cwd: "/tmp/repo",
+    prompt: "排查生产内存泄漏",
+    entrypoint: "cli",
+    tsMs: ts2,
+  });
+
+  // 已在 Desktop 删除的墓碑会话（绝不复活）
+  writeTranscript(path.join(projectsDir, `${deletedId}.jsonl`), {
+    sessionId: deletedId,
+    cwd: "/tmp/repo",
+    prompt: "已删会话",
+    entrypoint: "cli",
+    tsMs: ts2,
+  });
+  fs.writeFileSync(path.join(desktopSessionsDir, `deleted_${deletedId}`), String(ts2));
+
+  try {
+    const opts = { cliDir, desktopSessionsDir, desktopCodeDir, checkAlive: () => false };
+    const engine = createLiveSyncEngine(opts);
+
+    const first = engine.syncOnce();
+    assert.equal(first.historyAdded, 1);
+    assert.equal(first.cliImported, 1);
+    assert.ok(fs.existsSync(path.join(desktopSessionsDir, `local_${cliOnlyId}.json`)));
+    assert.ok(!fs.existsSync(path.join(desktopSessionsDir, `local_${deletedId}.json`)));
+
+    // history.jsonl 含 Desktop 用户提示且重复运行绝不重复追加
+    const histLines = fs.readFileSync(path.join(cliDir, "history.jsonl"), "utf8").trim().split("\n");
+    assert.equal(histLines.length, 1);
+    assert.equal(JSON.parse(histLines[0]).display, "重构网关超时逻辑");
+
+    const second = engine.syncOnce();
+    assert.deepEqual(second, { historyAdded: 0, cliImported: 0, desktopUpdated: 0 });
+
+    // CLI 继续推进同一个会话并修改自定义标题：应热更新 local_<id>.json
+    const cliFile = path.join(projectsDir, `${cliOnlyId}.jsonl`);
+    fs.appendFileSync(cliFile, `${JSON.stringify({ type: "custom-title", sessionId: cliOnlyId, customTitle: "内存泄漏已定位" })}\n`);
+    const futureMs = Date.now() + 10_000;
+    fs.utimesSync(cliFile, futureMs / 1000, futureMs / 1000);
+
+    const third = engine.syncOnce();
+    assert.equal(third.desktopUpdated, 1);
+    const updatedMeta = JSON.parse(fs.readFileSync(path.join(desktopSessionsDir, `local_${cliOnlyId}.json`), "utf8"));
+    assert.equal(updatedMeta.title, "内存泄漏已定位");
+
+    // 统一列表按活跃时间倒序并过滤墓碑
+    const unified = listUnifiedSessions(opts);
+    assert.equal(unified.length, 2);
+    assert.equal(unified[0].cliSessionId, cliOnlyId);
+    assert.equal(unified[1].cliSessionId, desktopCliId);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("handleSessionHandoffRequest releases idle Desktop PID, protects busy PID, and launches terminal", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "handoff-api-"));
+  const cliDir = path.join(tmp, "cli");
+  const desktopSessionsDir = path.join(tmp, "desktop-sessions");
+  const desktopCodeDir = path.join(tmp, "desktop-code");
+  const liveSessionsDir = path.join(cliDir, "sessions");
+  fs.mkdirSync(desktopSessionsDir, { recursive: true });
+  fs.mkdirSync(liveSessionsDir, { recursive: true });
+
+  const localId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const cliId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  fs.writeFileSync(path.join(desktopSessionsDir, `local_${localId}.json`), JSON.stringify({
+    sessionId: `local_${localId}`,
+    cliSessionId: cliId,
+    cwd: "/Users/example/project",
+    title: "设计接口契约",
+    lastActivityAt: 1796200100000,
+  }));
+
+  const alivePids = new Set([42424]);
+  let liveStatus = "busy";
+  const writeLive = () => {
+    fs.writeFileSync(path.join(liveSessionsDir, "42424.json"), JSON.stringify({
+      pid: 42424,
+      sessionId: cliId,
+      hostSessionId: `local_${localId}`,
+      cwd: "/Users/example/project",
+      entrypoint: "claude-desktop",
+      status: liveStatus,
+      startedAt: 1796200000000,
+      updatedAt: 1796200100000,
+    }));
+  };
+  writeLive();
+
+  const killed = [];
+  const launched = [];
+  const opts = {
+    cliDir,
+    desktopSessionsDir,
+    desktopCodeDir,
+    checkAlive: (pid) => alivePids.has(pid),
+    killFn: (pid, sig) => {
+      killed.push({ pid, sig });
+      alivePids.delete(pid);
+    },
+    launchTerminal: async (command) => {
+      launched.push(command);
+      return { ok: true, terminalApp: "MockTerminal" };
+    },
+  };
+
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url, "https://claude.ai");
+    if (handleSessionHandoffRequest(req, res, url, opts)) return;
+    res.writeHead(418);
+    res.end();
+  });
+  const srv = await listen(server);
+
+  try {
+    // 1. GET api/sessions 返回会话及活进程状态
+    const listRes = await fetch(`${srv.origin}${SESSION_HANDOFF_PREFIX}api/sessions`);
+    const listJson = await listRes.json();
+    assert.equal(listJson.ok, true);
+    assert.equal(listJson.sessions.length, 1);
+    assert.equal(listJson.sessions[0].liveProcess.pid, 42424);
+    assert.equal(listJson.sessions[0].liveProcess.status, "busy");
+
+    // 2. 正在运行中（busy）时拒绝强杀，返回 409 并给回兜底命令
+    const busyRes = await fetch(`${srv.origin}${SESSION_HANDOFF_PREFIX}api/resume-in-terminal`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sessionId: `local_${localId}` }),
+    });
+    assert.equal(busyRes.status, 409);
+    const busyJson = await busyRes.json();
+    assert.equal(busyJson.busy, true);
+    assert.equal(killed.length, 0);
+    assert.ok(busyJson.command.includes(cliId));
+
+    // 3. 空闲状态（idle）安全释放 SIGTERM 并唤起终端
+    liveStatus = "idle";
+    writeLive();
+    const okRes = await fetch(`${srv.origin}${SESSION_HANDOFF_PREFIX}api/resume-in-terminal`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sessionId: `local_${localId}` }),
+    });
+    assert.equal(okRes.status, 200);
+    const okJson = await okRes.json();
+    assert.equal(okJson.ok, true);
+    assert.equal(okJson.releasedPid, 42424);
+    assert.equal(okJson.terminalLaunched, true);
+    assert.equal(okJson.terminalApp, "MockTerminal");
+    assert.deepEqual(killed, [{ pid: 42424, sig: "SIGTERM" }]);
+    assert.equal(launched.length, 1);
+    assert.ok(launched[0].includes(`cd '/Users/example/project' && claude --resume '${cliId}'`));
+  } finally {
+    await close(srv.server);
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

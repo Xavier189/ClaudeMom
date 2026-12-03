@@ -1,0 +1,9 @@
+{
+  "id": "terminal-handoff",
+  "name": "Terminal Handoff",
+  "version": "1.0.0",
+  "author": "ClaudeMom",
+  "description": "在 Claude Desktop 的 Code 会话页提供「终端继续」一键交接按钮（Alt+Shift+T 呼出全量会话面板），自动释放空闲子进程并在本机终端以 claude --resume 无缝续接。",
+  "scripts": ["terminal-handoff.js"],
+  "styles": ["terminal-handoff.css"]
+}

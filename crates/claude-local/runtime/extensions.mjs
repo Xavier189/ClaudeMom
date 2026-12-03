@@ -33,23 +33,43 @@ export function parseManifest(raw, id) {
   return { id, name: manifest.name, version: manifest.version, scripts, styles };
 }
 
-/** dirs：先内置后用户，同 id 以先找到的为准。 */
+/** dirs：先内置后用户，同 id 以先找到的为准。按文件 mtimeMs 做轻量缓存，改文件或开关即时生效且免热路径读盘。 */
 export function createExtensions({ dirs, stateFile }) {
+  let stateCache = { mtimeMs: -1, size: -1, ids: [] };
+  const manifestCache = new Map();
+  const fileCache = new Map();
+
   const enabledIds = () => {
     try {
+      const st = fs.statSync(stateFile);
+      if (st.mtimeMs === stateCache.mtimeMs && st.size === stateCache.size) {
+        return stateCache.ids;
+      }
       const enabled = JSON.parse(fs.readFileSync(stateFile, "utf8")).enabled;
-      return Array.isArray(enabled) ? [...new Set(enabled.filter((id) => typeof id === "string" && ID.test(id)))].sort() : [];
+      const ids = Array.isArray(enabled) ? [...new Set(enabled.filter((id) => typeof id === "string" && ID.test(id)))].sort() : [];
+      stateCache = { mtimeMs: st.mtimeMs, size: st.size, ids };
+      return ids;
     } catch {
+      stateCache = { mtimeMs: -1, size: -1, ids: [] };
       return [];
     }
   };
   const load = (id) => {
     for (const dir of dirs) {
       const root = path.join(dir, id);
+      const manifestPath = path.join(root, "manifest.json");
       try {
         if (!fs.lstatSync(root).isDirectory()) continue;
-        const manifest = parseManifest(fs.readFileSync(path.join(root, "manifest.json"), "utf8"), id);
-        if (manifest) return { ...manifest, root };
+        const st = fs.statSync(manifestPath);
+        const cached = manifestCache.get(manifestPath);
+        if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+          if (cached.value) return cached.value;
+          continue;
+        }
+        const manifest = parseManifest(fs.readFileSync(manifestPath, "utf8"), id);
+        const value = manifest ? { ...manifest, root } : null;
+        manifestCache.set(manifestPath, { mtimeMs: st.mtimeMs, size: st.size, value });
+        if (value) return value;
       } catch {}
     }
     return null;
@@ -79,10 +99,17 @@ export function createExtensions({ dirs, stateFile }) {
       if (!type) return null;
       try {
         const full = path.join(extension.root, file);
-        if (!fs.lstatSync(full).isFile()) return null;
+        const lstat = fs.lstatSync(full);
+        if (!lstat.isFile()) return null;
+        const cached = fileCache.get(full);
+        if (cached && cached.mtimeMs === lstat.mtimeMs && cached.size === lstat.size && cached.type === type) {
+          return { body: cached.body, type };
+        }
         const real = fs.realpathSync(full);
         if (!real.startsWith(fs.realpathSync(extension.root) + path.sep)) return null;
-        return { body: fs.readFileSync(real), type };
+        const body = fs.readFileSync(real);
+        fileCache.set(full, { mtimeMs: lstat.mtimeMs, size: lstat.size, type, body });
+        return { body, type };
       } catch {
         return null;
       }

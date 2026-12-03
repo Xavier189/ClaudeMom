@@ -107,6 +107,10 @@ const ASSETS: &[(&str, &[u8])] = &[
         include_bytes!("../runtime/magpie-artifacts.mjs"),
     ),
     (
+        "session-handoff.mjs",
+        include_bytes!("../runtime/session-handoff.mjs"),
+    ),
+    (
         "demo/index.html",
         include_bytes!("../runtime/demo/index.html"),
     ),
@@ -2199,10 +2203,9 @@ fn flag(enabled: bool) -> &'static str {
 }
 
 fn local_launch_args(_root: &Path, port: u16, localization: bool) -> Vec<String> {
-    let mut args = vec![
-        format!("--proxy-server=http://127.0.0.1:{port}"),
-        "--disable-http-cache".into(),
-    ];
+    // 不传 --disable-http-cache，保留 Chromium HTTP Cache 与 V8 字节码 Code Cache，
+    // 由本地代理按资源类型下发 Cache-Control（哈希静态资源 immutable、动态接口与听写补丁脚本 no-store）。
+    let mut args = vec![format!("--proxy-server=http://127.0.0.1:{port}")];
     if localization {
         args.push("--lang=zh-CN".into());
     }
@@ -4907,6 +4910,15 @@ server.listen(0,'127.0.0.1',()=>{
             // 手改设置文件写坏时，启动仍按默认邮箱。
             assert_eq!(config.effective_email(), "local@claude.local", "{bad:?}");
         }
+    }
+
+    #[test]
+    fn local_launch_args_preserves_http_cache_for_v8_code_cache() {
+        let root = tempfile::tempdir().unwrap();
+        let args = local_launch_args(root.path(), 53514, true);
+        assert!(args.contains(&"--proxy-server=http://127.0.0.1:53514".to_string()));
+        assert!(args.contains(&"--lang=zh-CN".to_string()));
+        assert!(!args.iter().any(|a| a == "--disable-http-cache"));
     }
 
     /// 代理端口按整词匹配：5351 不能误伤 53514、535140，行尾无空格也算。
