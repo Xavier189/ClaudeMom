@@ -16,8 +16,8 @@
   const STYLESHEET_HREF = "/__codex_plus/ext/magpie-artifacts/magpie-artifacts.css";
   const VIEW_KEY = "claude-mom-ext:magpie-artifacts:view";
   const SORT_KEY = "claude-mom-ext:magpie-artifacts:sort";
-  const LOCAL_ARTIFACT_URL_RE = /https?:\/\/(?:127\.0\.0\.1|localhost):\d+\/a\/([a-z0-9]{8,64})(?:@([1-9]\d*))?\/?/i;
-  const LOCAL_ARTIFACT_EXACT_RE = /^https?:\/\/(?:127\.0\.0\.1|localhost):\d+\/a\/([a-z0-9]{8,64})(?:@([1-9]\d*))?\/?$/i;
+  const LOCAL_ARTIFACT_URL_RE = /https?:\/\/(?:127\.0\.0\.1|localhost):\d+\/a\/([a-z0-9]{8,64})(?:@([1-9]\d*))?\/?(\?[^\s"'<>#)]*)?(#[^\s"'<>)]*)?/i;
+  const LOCAL_ARTIFACT_EXACT_RE = /^https?:\/\/(?:127\.0\.0\.1|localhost):\d+\/a\/([a-z0-9]{8,64})(?:@([1-9]\d*))?\/?(\?[^\s"'<>#)]*)?(#[^\s"'<>)]*)?$/i;
   const SHARE_ARTIFACT_URL_RE = /https:\/\/usemagpie\.ai\/a\/[A-Za-z0-9_-]+/i;
 
   const state = {
@@ -35,8 +35,9 @@
     selectedId: null,
     selectedVersion: null,
     viewport: "desktop", // desktop | tablet | mobile
-    drawer: null, // { id, version, title, url }
+    drawer: null, // { id, version, search, hash, title }
     sidebarWidth: 0,
+    rightPaneWidth: 0,
     lastNonArtifactsPath: "/new",
   };
 
@@ -49,6 +50,7 @@
   let sidebarResizeObserver = null;
   let observedSidebar = null;
   let observedMain = null;
+  let observedRightPane = null;
   let navInjected = null;
   let pendingDeleteArtifact = null;
   let pendingShareArtifact = null;
@@ -780,6 +782,7 @@
       rootEl.hidden = true;
       return;
     }
+    updateSidebarOffset();
     rootEl.hidden = false;
     const selected = state.selectedId
       ? state.artifacts.find((a) => a.id === state.selectedId) || {
@@ -801,14 +804,18 @@
 
   // ── 会话内右侧滑出预览抽屉 ────────────────────────────────────
 
-  function openDrawer({ id, version = null, title = null }) {
-    state.drawer = { id, version, title: title || id };
-    if (!drawerEl) {
-      drawerEl = el("aside", { className: "cm-ma-drawer", "aria-label": "Magpie Artifact 预览" });
+  function openDrawer({ id, version = null, search = "", hash = "", title = null }) {
+    state.drawer = { id, version, search, hash, title: title || id };
+    if (!drawerEl || !drawerEl.isConnected) {
+      drawerEl = el("aside", { className: "cm-ma-drawer", hidden: true, "aria-label": "Magpie Artifact 预览" });
       document.body.append(drawerEl);
     }
+    updateSidebarOffset();
     drawerEl.hidden = false;
-    const src = version ? `${A_PREFIX}${id}@${version}/` : `${A_PREFIX}${id}/`;
+    const baseSrc = version ? `${A_PREFIX}${id}@${version}/` : `${A_PREFIX}${id}/`;
+    const safeSearch = typeof search === "string" && search.startsWith("?") ? search : "";
+    const safeHash = typeof hash === "string" && hash.startsWith("#") ? hash : "";
+    const src = `${baseSrc}${safeSearch}${safeHash}`;
     const known = state.artifacts.find((a) => a.id === id);
     const displayTitle = known?.title || title || "Magpie Artifact 预览";
     const iframe = el("iframe", { className: "cm-ma-stage-frame", src, title: displayTitle });
@@ -817,7 +824,7 @@
       el("div", { className: "cm-ma-viewer-left" }, [
         el("div", { className: "cm-ma-viewer-title-wrap" }, [
           el("span", { className: "cm-ma-viewer-title", text: displayTitle }),
-          el("span", { className: "cm-ma-viewer-sub", text: version ? `${id} · v${version}` : id }),
+          el("span", { className: "cm-ma-viewer-sub", text: `${version ? `${id} · v${version}` : id}${safeHash ? ` ${safeHash}` : ""}` }),
         ]),
       ]),
       el("div", { className: "cm-ma-viewer-right" }, [
@@ -826,7 +833,10 @@
           className: "cm-ma-btn cm-ma-btn-sm cm-ma-btn-icon",
           title: "刷新预览",
           "aria-label": "刷新预览",
-          onClick: () => { iframe.src = `${src}?_r=${Date.now()}`; },
+          onClick: () => {
+            const sep = safeSearch ? "&" : "?";
+            iframe.src = `${baseSrc}${safeSearch}${sep}_r=${Date.now()}${safeHash}`;
+          },
         }, [el("span", { iconSvg: ICONS.refresh })]),
         el("button", {
           type: "button",
@@ -983,26 +993,60 @@
     return null;
   }
 
+  const RIGHT_SIDE_PANE_SELECTOR = '[data-side-pane-box], [data-perf-region="side_pane"], [data-drawer-tabs-frame]';
+  const BROWSER_PANE_MARKER_SELECTOR = '[data-preview-focus-sentinel], [data-browser-forward], [data-drawer-tabs-row]';
+  const SIDE_PANE_MUTATION_SELECTOR = `${RIGHT_SIDE_PANE_SELECTOR}, ${BROWSER_PANE_MARKER_SELECTOR}, .tiles-slot`;
+
+  function findRightSidePane(sidebarWidth = 0) {
+    const vw = window.innerWidth || 0;
+    if (vw < 400) return { el: null, width: 0 };
+    const candidateSet = new Set(document.querySelectorAll(RIGHT_SIDE_PANE_SELECTOR));
+    for (const marker of document.querySelectorAll(BROWSER_PANE_MARKER_SELECTOR)) {
+      const host = marker.closest('[data-side-pane-box], [data-drawer-tabs-frame], .tiles-slot, [data-pane-root]');
+      if (host) candidateSet.add(host);
+    }
+    const minLeft = Math.max(120, sidebarWidth + 120);
+    let bestEl = null;
+    let bestWidth = 0;
+    for (const node of candidateSet) {
+      if (node.closest(".cm-ma-root, .cm-ma-drawer, .cm-ma-dialog") || !isElementVisible(node)) continue;
+      const rect = node.getBoundingClientRect();
+      // 右侧分栏（内置浏览器 / 文档 / 文件预览）：贴近窗口右边缘、位于主内容区右侧，避免误命中主会话容器
+      if (rect.width >= 160 && rect.right >= vw - 24 && rect.left >= minLeft) {
+        const w = Math.max(0, Math.round(vw - rect.left));
+        if (w > bestWidth && w < vw - minLeft + 24) {
+          bestWidth = w;
+          bestEl = node;
+        }
+      }
+    }
+    return { el: bestEl, width: bestWidth };
+  }
+
   function updateSidebarOffset() {
     if (!rootEl) return;
     const nav = findSidebarNav();
     const dframeRoot = document.querySelector(".dframe-root");
-    if (nav !== observedSidebar || dframeRoot !== observedMain) {
-      sidebarResizeObserver?.disconnect();
-      observedSidebar = nav;
-      observedMain = dframeRoot;
-      if (nav || dframeRoot) {
-        sidebarResizeObserver = new ResizeObserver(updateSidebarOffset);
-        if (nav) sidebarResizeObserver.observe(nav);
-        if (dframeRoot) sidebarResizeObserver.observe(dframeRoot);
-      }
-    }
-
     const collapsed = Boolean(dframeRoot?.hasAttribute("data-collapsed") && !dframeRoot.hasAttribute("data-hovering"));
     const rect = nav && !collapsed ? nav.getBoundingClientRect() : null;
     const left = rect && rect.width > 20 && rect.left < 60 && rect.right < window.innerWidth * 0.55
       ? Math.round(rect.right)
       : 0;
+    const rightPane = findRightSidePane(left);
+
+    if (nav !== observedSidebar || dframeRoot !== observedMain || rightPane.el !== observedRightPane) {
+      sidebarResizeObserver?.disconnect();
+      observedSidebar = nav;
+      observedMain = dframeRoot;
+      observedRightPane = rightPane.el;
+      if (nav || dframeRoot || rightPane.el) {
+        sidebarResizeObserver = new ResizeObserver(updateSidebarOffset);
+        if (nav) sidebarResizeObserver.observe(nav);
+        if (dframeRoot) sidebarResizeObserver.observe(dframeRoot);
+        if (rightPane.el) sidebarResizeObserver.observe(rightPane.el);
+      }
+    }
+
     let topOffset = 0;
     if (left === 0) {
       const titlebar = document.querySelector(".df-titlebar, .dframe-header");
@@ -1014,9 +1058,15 @@
 
     const widthChanged = (state.sidebarWidth === 0) !== (left === 0);
     state.sidebarWidth = left;
+    state.rightPaneWidth = rightPane.width;
     rootEl.style.setProperty("--cm-ma-sidebar-w", `${left}px`);
     rootEl.style.setProperty("--cm-ma-top-offset", `${topOffset}px`);
-    if (drawerEl) drawerEl.style.setProperty("--cm-ma-top-offset", `${topOffset}px`);
+    rootEl.style.setProperty("--cm-ma-right-pane-w", `${rightPane.width}px`);
+    if (drawerEl) {
+      drawerEl.style.setProperty("--cm-ma-sidebar-w", `${left}px`);
+      drawerEl.style.setProperty("--cm-ma-top-offset", `${topOffset}px`);
+      drawerEl.style.setProperty("--cm-ma-right-pane-w", `${rightPane.width}px`);
+    }
     if (widthChanged && state.active && !state.selectedId) {
       queueMicrotask(render);
     }
@@ -1168,7 +1218,7 @@
   function scanConversationLinks(roots = null) {
     if (state.active) return;
     const targets = roots && roots.length ? roots : [document.body];
-    const attachChip = (targetNode, id, ver, title) => {
+    const attachChip = (targetNode, id, ver, search, hash, title) => {
       const chipBar = el("span", { className: "cm-ma-chat-chip-bar" }, [
         el("button", {
           type: "button",
@@ -1177,7 +1227,7 @@
           onClick: (e) => {
             e.preventDefault();
             e.stopPropagation();
-            openDrawer({ id, version: ver, title: title || id });
+            openDrawer({ id, version: ver, search, hash, title: title || id });
           },
         }),
       ]);
@@ -1197,7 +1247,14 @@
         if (!localMatch && !shareMatch) continue;
         a.dataset.cmMaEnhanced = "1";
         if (!localMatch) continue;
-        attachChip(a, localMatch[1], localMatch[2] ? Number(localMatch[2]) : null, a.textContent?.trim());
+        attachChip(
+          a,
+          localMatch[1],
+          localMatch[2] ? Number(localMatch[2]) : null,
+          localMatch[3] || "",
+          localMatch[4] || "",
+          a.textContent?.trim(),
+        );
       }
 
       const codes = scope.matches?.("code")
@@ -1210,7 +1267,14 @@
         const localMatch = text.match(LOCAL_ARTIFACT_EXACT_RE);
         if (!localMatch) continue;
         code.dataset.cmMaEnhanced = "1";
-        attachChip(code, localMatch[1], localMatch[2] ? Number(localMatch[2]) : null, localMatch[1]);
+        attachChip(
+          code,
+          localMatch[1],
+          localMatch[2] ? Number(localMatch[2]) : null,
+          localMatch[3] || "",
+          localMatch[4] || "",
+          localMatch[1],
+        );
       }
     }
   }
@@ -1230,10 +1294,15 @@
   function scheduleDomSync(mutations) {
     if (Array.isArray(mutations)) {
       let needsSidebar = !navInjected?.isConnected;
+      let needsLayout = false;
+      const trackSidePane = state.active || Boolean(state.drawer) || observedRightPane !== null;
       for (const m of mutations) {
         if (m.target instanceof Element && m.target.closest(".cm-ma-root, .cm-ma-drawer, .cm-ma-dialog")) continue;
         if (!needsSidebar && m.target instanceof Element && m.target.closest(".dframe-sidebar, [data-app-frame-sidebar], nav")) {
           needsSidebar = true;
+        }
+        if (trackSidePane && !needsLayout && m.target instanceof Element && m.target.closest(SIDE_PANE_MUTATION_SELECTOR)) {
+          needsLayout = true;
         }
         for (const node of m.addedNodes) {
           if (!(node instanceof Element)) continue;
@@ -1242,9 +1311,22 @@
           if (!needsSidebar && (node.matches(".dframe-sidebar, [data-nav-list]") || node.querySelector?.("[data-nav-item]"))) {
             needsSidebar = true;
           }
+          if (trackSidePane && !needsLayout && (node.matches(SIDE_PANE_MUTATION_SELECTOR) || node.querySelector?.(SIDE_PANE_MUTATION_SELECTOR))) {
+            needsLayout = true;
+          }
+        }
+        if (trackSidePane && !needsLayout) {
+          for (const node of m.removedNodes) {
+            if (!(node instanceof Element)) continue;
+            if (node === observedRightPane || node.matches(SIDE_PANE_MUTATION_SELECTOR) || node.querySelector?.(SIDE_PANE_MUTATION_SELECTOR)) {
+              needsLayout = true;
+              break;
+            }
+          }
         }
       }
       if (needsSidebar) ensureSidebarEntry();
+      else if (needsLayout) updateSidebarOffset();
       if (pendingScanRoots.size === 0) return;
     }
     if (chatScanTimer) return;

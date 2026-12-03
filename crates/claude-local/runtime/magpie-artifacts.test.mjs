@@ -321,8 +321,18 @@ test("magpie-artifacts extension script supports Claude Desktop v6 dframe sideba
     "/epitaxy/apps",
     "ensureMounted",
     "setInterval(ensureMounted",
+    "findRightSidePane",
+    "[data-side-pane-box]",
+    "[data-drawer-tabs-frame]",
+    "[data-preview-focus-sentinel]",
+    "--cm-ma-right-pane-w",
+    "safeHash",
   ]) {
     assert.ok(script.includes(token), `magpie-artifacts.js should contain ${token}`);
   }
   assert.ok(styles.includes("--df-row-h"), "magpie-artifacts.css should adopt dframe sidebar row tokens");
+  assert.ok(
+    styles.includes("inset-inline-end: var(--cm-ma-right-pane-w, 0px)"),
+    "magpie-artifacts.css should offset drawer/workspace from right side pane",
+  );
 });
