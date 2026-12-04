@@ -11,6 +11,7 @@ import {
   handleSessionHandoffRequest,
   listUnifiedSessions,
   shellQuote,
+  summarizeTranscript,
 } from "./session-handoff.mjs";
 
 function listen(server) {
@@ -269,4 +270,44 @@ test("terminal-handoff extension dialog centers safely under Tailwind margin res
   assert.ok(script.includes('closedby: "any"'), "dialog should declare closedby=any");
   assert.ok(script.includes("autofocus: true"), "search input should autofocus when dialog opens");
   assert.ok(script.includes('event.key === "ArrowDown"'), "dialog should support keyboard arrow navigation");
+});
+
+test("summarizeTranscript slices large files cleanly and falls back without dropping sessions", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "handoff-large-"));
+  const file = path.join(tmp, "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee.jsonl");
+  try {
+    const bigPad = "z".repeat(80 * 1024);
+    const lines = [
+      JSON.stringify({ type: "system", subtype: "init", blob: bigPad }),
+      JSON.stringify({
+        type: "user",
+        sessionId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+        cwd: "/Users/example/big-repo",
+        entrypoint: "cli",
+        timestamp: new Date(1796200000000).toISOString(),
+        message: { role: "user", content: "超大记录测试" },
+      }),
+      JSON.stringify({ type: "progress", data: bigPad }),
+      JSON.stringify({ type: "progress", data: bigPad }),
+      JSON.stringify({
+        type: "assistant",
+        sessionId: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+        cwd: "/Users/example/big-repo",
+        entrypoint: "cli",
+        timestamp: new Date(1796200001000).toISOString(),
+        message: { role: "assistant", model: "claude-opus-4-6", content: [{ type: "text", text: "ok" }] },
+      }),
+      JSON.stringify({ type: "custom-title", customTitle: "大文件自定义标题" }),
+    ];
+    fs.writeFileSync(file, `${lines.join("\n")}\n`, "utf8");
+    const meta1 = summarizeTranscript(file, { includeUserEntries: false });
+    assert.ok(meta1);
+    assert.equal(meta1.title, "大文件自定义标题");
+    assert.equal(meta1.cwd, "/Users/example/big-repo");
+    // 再次读取命中 mtime+size 缓存返回同一对象引用
+    const meta2 = summarizeTranscript(file, { includeUserEntries: false });
+    assert.equal(meta2, meta1);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

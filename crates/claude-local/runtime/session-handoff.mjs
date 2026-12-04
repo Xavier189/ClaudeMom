@@ -122,30 +122,50 @@ function extractPromptText(content) {
   return null;
 }
 
-export function summarizeTranscript(filePath) {
-  let stat;
-  try {
-    stat = fs.statSync(filePath);
-  } catch {
-    return null;
-  }
-  let text;
-  try {
-    text = fs.readFileSync(filePath, "utf8");
-  } catch {
-    return null;
-  }
-  let cwd = "";
-  let customTitle = null;
-  let aiTitle = null;
-  let firstPrompt = null;
-  let model = null;
-  let permissionMode = null;
-  let createdMs = null;
-  let hasAssistant = false;
-  let entrypoint = null;
-  const userEntries = [];
+const TRANSCRIPT_SUMMARY_CACHE_MAX = 512;
+const TRANSCRIPT_META_SLICE_BYTES = 64 * 1024;
+const transcriptSummaryCache = new Map();
 
+function readTranscriptSlices(filePath, size) {
+  if (size <= TRANSCRIPT_META_SLICE_BYTES * 3) {
+    return fs.readFileSync(filePath, "utf8");
+  }
+  const fd = fs.openSync(filePath, "r");
+  try {
+    const headBuf = Buffer.allocUnsafe(TRANSCRIPT_META_SLICE_BYTES);
+    const headRead = fs.readSync(fd, headBuf, 0, TRANSCRIPT_META_SLICE_BYTES, 0);
+    let head = headBuf.subarray(0, headRead).toString("utf8");
+    const lastNl = head.lastIndexOf("\n");
+    if (lastNl > 0) head = head.slice(0, lastNl);
+
+    const tailOffset = Math.max(0, size - TRANSCRIPT_META_SLICE_BYTES);
+    const tailLen = size - tailOffset;
+    const tailBuf = Buffer.allocUnsafe(tailLen);
+    const tailRead = fs.readSync(fd, tailBuf, 0, tailLen, tailOffset);
+    let tail = tailBuf.subarray(0, tailRead).toString("utf8");
+    const firstNl = tail.indexOf("\n");
+    if (firstNl >= 0) tail = tail.slice(firstNl + 1);
+
+    return `${head}\n${tail}`;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function readTranscriptRange(filePath, startOffset, endOffset) {
+  const len = Math.max(0, endOffset - startOffset);
+  if (!len) return "";
+  const fd = fs.openSync(filePath, "r");
+  try {
+    const buf = Buffer.allocUnsafe(len);
+    const read = fs.readSync(fd, buf, 0, len, startOffset);
+    return buf.subarray(0, read).toString("utf8");
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function parseTranscriptText(text, state, { collectUserEntries = true } = {}) {
   for (const line of text.split("\n")) {
     if (!line) continue;
     const isUser = line.includes('"type":"user"');
@@ -159,51 +179,96 @@ export function summarizeTranscript(filePath) {
     } catch {
       continue;
     }
-    if (!entrypoint && typeof obj.entrypoint === "string") entrypoint = obj.entrypoint;
+    if (!state.entrypoint && typeof obj.entrypoint === "string") state.entrypoint = obj.entrypoint;
     if (isUser) {
       if (obj.isSidechain === true || obj.isMeta === true) continue;
-      if (!cwd && typeof obj.cwd === "string" && obj.cwd.trim()) cwd = obj.cwd.trim();
+      if (!state.cwd && typeof obj.cwd === "string" && obj.cwd.trim()) state.cwd = obj.cwd.trim();
       const ts = typeof obj.timestamp === "string" ? Date.parse(obj.timestamp) : Number(obj.timestamp);
-      if (createdMs === null && Number.isFinite(ts) && ts > 0) createdMs = Math.round(ts);
-      if (typeof obj.permissionMode === "string") permissionMode = obj.permissionMode;
+      if (state.createdMs === null && Number.isFinite(ts) && ts > 0) state.createdMs = Math.round(ts);
+      if (typeof obj.permissionMode === "string") state.permissionMode = obj.permissionMode;
       const prompt = extractPromptText(obj.message?.content);
       if (prompt) {
-        if (!firstPrompt) firstPrompt = prompt;
-        if (Number.isFinite(ts) && ts > 0) {
-          userEntries.push({
+        if (!state.firstPrompt) state.firstPrompt = prompt;
+        if (collectUserEntries && Number.isFinite(ts) && ts > 0) {
+          state.userEntries.push({
             display: prompt,
             timestamp: Math.round(ts),
-            project: (typeof obj.cwd === "string" && obj.cwd.trim()) || cwd,
+            project: (typeof obj.cwd === "string" && obj.cwd.trim()) || state.cwd,
           });
         }
       }
     } else if (isAssistant) {
-      hasAssistant = true;
+      state.hasAssistant = true;
       const m = obj.message?.model;
-      if (typeof m === "string" && m && !m.startsWith("<")) model = m;
+      if (typeof m === "string" && m && !m.startsWith("<")) state.model = m;
     } else if (isCustomTitle && typeof obj.customTitle === "string" && obj.customTitle.trim()) {
-      customTitle = obj.customTitle.trim();
+      state.customTitle = obj.customTitle.trim();
     } else if (isAiTitle && typeof obj.aiTitle === "string" && obj.aiTitle.trim()) {
-      aiTitle = obj.aiTitle.trim();
+      state.aiTitle = obj.aiTitle.trim();
     }
   }
-
-  if (!hasAssistant || !cwd || !firstPrompt) return null;
-  const title = (customTitle || aiTitle || firstPrompt).trim().slice(0, 120) || "命令行会话";
-  return {
-    cwd,
-    title,
-    customTitle,
-    aiTitle,
-    firstPrompt,
-    model,
-    permissionMode,
-    createdMs: createdMs ?? Math.round(stat.mtimeMs),
-    modifiedMs: Math.round(stat.mtimeMs),
-    entrypoint,
-    userEntries,
-  };
 }
+
+export function summarizeTranscript(filePath, { includeUserEntries = true } = {}) {
+  let stat;
+  try {
+    stat = fs.statSync(filePath);
+  } catch {
+    return null;
+  }
+  const cacheKey = `${filePath}\0${includeUserEntries ? "full" : "meta"}`;
+  const cached = transcriptSummaryCache.get(cacheKey);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    return cached.value;
+  }
+  const state = {
+    cwd: "",
+    customTitle: null,
+    aiTitle: null,
+    firstPrompt: null,
+    model: null,
+    permissionMode: null,
+    createdMs: null,
+    hasAssistant: false,
+    entrypoint: null,
+    userEntries: [],
+  };
+  const usedSlice = !includeUserEntries && stat.size > TRANSCRIPT_META_SLICE_BYTES * 3;
+  try {
+    const text = usedSlice
+      ? readTranscriptSlices(filePath, stat.size)
+      : fs.readFileSync(filePath, "utf8");
+    parseTranscriptText(text, state, { collectUserEntries: includeUserEntries });
+    // 首行若含超长粘贴/内联图片导致 64KB 切片未覆盖首条 user/assistant，回退全量读取确保零漏检（结果随后按 mtime+size 缓存）。
+    if (usedSlice && (!state.hasAssistant || !state.cwd || !state.firstPrompt)) {
+      parseTranscriptText(fs.readFileSync(filePath, "utf8"), state, { collectUserEntries: false });
+    }
+  } catch {
+    return null;
+  }
+
+  const value = (!state.hasAssistant || !state.cwd || !state.firstPrompt) ? null : {
+    cwd: state.cwd,
+    title: (state.customTitle || state.aiTitle || state.firstPrompt).trim().slice(0, 120) || "命令行会话",
+    customTitle: state.customTitle,
+    aiTitle: state.aiTitle,
+    firstPrompt: state.firstPrompt,
+    model: state.model,
+    permissionMode: state.permissionMode,
+    createdMs: state.createdMs ?? Math.round(stat.mtimeMs),
+    modifiedMs: Math.round(stat.mtimeMs),
+    entrypoint: state.entrypoint,
+    userEntries: state.userEntries,
+  };
+  if (transcriptSummaryCache.size >= TRANSCRIPT_SUMMARY_CACHE_MAX) {
+    const oldestKey = transcriptSummaryCache.keys().next().value;
+    if (oldestKey !== undefined) transcriptSummaryCache.delete(oldestKey);
+  }
+  transcriptSummaryCache.set(cacheKey, { mtimeMs: stat.mtimeMs, size: stat.size, value });
+  return value;
+}
+
+const desktopMetadataCache = new Map();
 
 function readDesktopMetadata(desktopSessionsDir) {
   const byCliId = new Map();
@@ -225,27 +290,36 @@ function readDesktopMetadata(desktopSessionsDir) {
     if (!localMatch) continue;
     const filePath = path.join(desktopSessionsDir, name);
     try {
-      const raw = JSON.parse(fs.readFileSync(filePath, "utf8"));
-      const sessionId = typeof raw.sessionId === "string" ? raw.sessionId : `local_${localMatch[1]}`;
-      const cliSessionId = typeof raw.cliSessionId === "string" ? raw.cliSessionId : localMatch[1];
-      const rec = {
-        filePath,
-        sessionId,
-        cliSessionId,
-        cwd: typeof raw.cwd === "string" ? raw.cwd : (typeof raw.originCwd === "string" ? raw.originCwd : ""),
-        title: typeof raw.title === "string" ? raw.title : "",
-        model: typeof raw.model === "string" ? raw.model : null,
-        lastActivityAt: Number(raw.lastActivityAt) || Math.round(fs.statSync(filePath).mtimeMs),
-        isArchived: raw.isArchived === true,
-        raw,
-      };
-      bySessionId.set(sessionId.toLowerCase(), rec);
-      bySessionId.set(localMatch[1].toLowerCase(), rec);
-      if (UUID_RE.test(cliSessionId)) {
-        byCliId.set(cliSessionId.toLowerCase(), rec);
+      const st = fs.statSync(filePath);
+      const cached = desktopMetadataCache.get(filePath);
+      let rec;
+      if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
+        rec = cached.rec;
+      } else {
+        const raw = JSON.parse(fs.readFileSync(filePath, "utf8"));
+        const sessionId = typeof raw.sessionId === "string" ? raw.sessionId : `local_${localMatch[1]}`;
+        const cliSessionId = typeof raw.cliSessionId === "string" ? raw.cliSessionId : localMatch[1];
+        rec = {
+          filePath,
+          sessionId,
+          cliSessionId,
+          cwd: typeof raw.cwd === "string" ? raw.cwd : (typeof raw.originCwd === "string" ? raw.originCwd : ""),
+          title: typeof raw.title === "string" ? raw.title : "",
+          model: typeof raw.model === "string" ? raw.model : null,
+          lastActivityAt: Number(raw.lastActivityAt) || Math.round(st.mtimeMs),
+          isArchived: raw.isArchived === true,
+          raw,
+        };
+        if (desktopMetadataCache.size >= 1024) desktopMetadataCache.clear();
+        desktopMetadataCache.set(filePath, { mtimeMs: st.mtimeMs, size: st.size, rec });
       }
-      if (Array.isArray(raw.priorCliSessionIds)) {
-        for (const prior of raw.priorCliSessionIds) {
+      bySessionId.set(rec.sessionId.toLowerCase(), rec);
+      bySessionId.set(localMatch[1].toLowerCase(), rec);
+      if (UUID_RE.test(rec.cliSessionId)) {
+        byCliId.set(rec.cliSessionId.toLowerCase(), rec);
+      }
+      if (Array.isArray(rec.raw.priorCliSessionIds)) {
+        for (const prior of rec.raw.priorCliSessionIds) {
           if (typeof prior === "string" && UUID_RE.test(prior)) {
             byCliId.set(prior.toLowerCase(), rec);
           }
@@ -324,7 +398,7 @@ export function listUnifiedSessions(opts = {}) {
         }
         continue;
       }
-      const summary = summarizeTranscript(filePath);
+      const summary = summarizeTranscript(filePath, { includeUserEntries: false });
       if (!summary) continue;
       const live = liveByCli.get(cliKey) || null;
       sessions.set(cliKey, {
@@ -516,11 +590,46 @@ export function createLiveSyncEngine(opts = {}) {
         } catch {
           continue;
         }
-        const prevMtime = processedTranscripts.get(filePath);
-        if (prevMtime === stat.mtimeMs) continue;
-        processedTranscripts.set(filePath, stat.mtimeMs);
+        const prev = processedTranscripts.get(filePath);
+        if (prev && prev.mtimeMs === stat.mtimeMs && prev.size === stat.size) continue;
 
-        const summary = summarizeTranscript(filePath);
+        let summary;
+        if (prev && stat.size > prev.size && prev.summary) {
+          // 增量只读新增尾部字节，避免活跃的 15MB+ 会话每 8 秒全量重读。
+          const deltaText = readTranscriptRange(filePath, prev.size, stat.size);
+          const deltaState = {
+            cwd: prev.summary.cwd,
+            customTitle: prev.summary.customTitle,
+            aiTitle: prev.summary.aiTitle,
+            firstPrompt: prev.summary.firstPrompt,
+            model: prev.summary.model,
+            permissionMode: prev.summary.permissionMode,
+            createdMs: prev.summary.createdMs,
+            hasAssistant: true,
+            entrypoint: prev.summary.entrypoint,
+            userEntries: [],
+          };
+          parseTranscriptText(deltaText, deltaState, { collectUserEntries: true });
+          summary = {
+            ...prev.summary,
+            cwd: deltaState.cwd,
+            title: (deltaState.customTitle || deltaState.aiTitle || deltaState.firstPrompt).trim().slice(0, 120) || prev.summary.title,
+            customTitle: deltaState.customTitle,
+            aiTitle: deltaState.aiTitle,
+            model: deltaState.model,
+            permissionMode: deltaState.permissionMode,
+            modifiedMs: Math.round(stat.mtimeMs),
+            entrypoint: deltaState.entrypoint,
+            userEntries: deltaState.userEntries,
+          };
+        } else {
+          summary = summarizeTranscript(filePath, { includeUserEntries: true });
+        }
+        processedTranscripts.set(filePath, {
+          mtimeMs: stat.mtimeMs,
+          size: stat.size,
+          summary: summary ? { ...summary, userEntries: [] } : null,
+        });
         if (!summary) continue;
 
         // 1. Desktop 产生的对话记录同步进 ~/.claude/history.jsonl

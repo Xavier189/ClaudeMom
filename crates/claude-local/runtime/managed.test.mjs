@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import { after, before, test } from "node:test";
 import { all, asBool, asInt, asMsg, asStr, decode, frame, get, ld, vi } from "./rpc.mjs";
 import { createOfficialAssets, loadCoworkSystemPrompt } from "./official-assets.mjs";
-import { createGatewayStreamParser, createStateStore, dropUnroutedModels, gatewayBody, gatewayHttpError, isLocalNetworkHost, isPrivateFile, gatewayModel, gatewayTarget, mergePoolModels, modelLabel, modelSelectors, modelWindow, normalizeCurrentUserAccess, opencodeSessionHeaders, planProfile, requestSessionId, runtimeConfig } from "./runtime.mjs";
+import { createGatewayStreamParser, createStateStore, dropUnroutedModels, gatewayBody, gatewayHttpError, isLocalNetworkHost, isPrivateFile, gatewayModel, gatewayTarget, mergePoolModels, modelLabel, modelSelectors, modelWindow, normalizeCurrentUserAccess, opencodeSessionHeaders, planProfile, requestSessionId, runtimeConfig, withConversationCache } from "./runtime.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const testCaDir = process.env.CLAUDE_LOCAL_TEST_CA_DIR || path.join(here, "ca");
@@ -1463,7 +1463,7 @@ test("REST completions show the upstream's error in the reply and end the stream
   assert.equal(await completion(crypto.randomUUID(), "case:json"), "whole json reply");
   const conv = crypto.randomUUID();
   assert.equal(await completion(conv, "case:crlf"), "换行 ok");
-  assert.equal(received.at(-1).body.max_tokens, 4096);
+  assert.equal(received.at(-1).body.max_tokens, 16384);
   // 会话详情带上消息和叶子节点（#16）
   const detail = await request(service, `/api/organizations/local/chat_conversations/${conv}`, { host: "claude.ai" });
   assert.deepEqual(detail.json.chat_messages.map((m) => [m.sender, m.text]), [["human", "case:crlf"], ["assistant", "换行 ok"]]);
@@ -2091,6 +2091,9 @@ test("free-tier recorded templates unlock local user access features and v6 desk
       "2486083521", "36693946", "2461748452",
       "4219913589", "2812812313", "1463346175",
       "3035426859", "3596818853", "34744562",
+      "613003975", "3584135426",
+      "714014285", "66187241", "1412563253",
+      "1129419822", "478602036", "1192160640", "2487484738",
       "2371478310",
       "162211072", "2120747855", "3531779070",
     ]) {
@@ -2986,4 +2989,50 @@ test("Claude 18.35363 compat: serves monaco-workers, acks session_deletions, and
     await stop(instance);
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("gatewayBody zero-copy fast path, withConversationCache breakpoints, and modelSelectors effort tiers", () => {
+  const cfg = runtimeConfig({
+    CLAUDE_LOCAL_MANAGED: "1",
+    CLAUDE_LOCAL_GATEWAY_URL: "http://127.0.0.1:3425",
+    CLAUDE_LOCAL_GATEWAY_KEY: "test-key",
+    CLAUDE_LOCAL_GATEWAY_MODEL: "alpha/claude-opus-4-6",
+    CLAUDE_LOCAL_GATEWAY_MODELS: JSON.stringify(["alpha/claude-opus-4-6"]),
+  });
+  assert.equal(cfg.chatMaxTokens, 16384);
+
+  // 1. 无需改写且不含 diagnostics 时，原样零拷贝返回输入 Buffer
+  const cleanBuf = Buffer.from(JSON.stringify({ model: "alpha/claude-opus-4-6", messages: [{ role: "user", content: "hi" }] }));
+  assert.equal(gatewayBody(cfg, cleanBuf), cleanBuf);
+  const dirtyBuf = Buffer.from(JSON.stringify({ model: "alpha/claude-opus-4-6", diagnostics: { a: 1 }, messages: [] }));
+  const cleaned = JSON.parse(gatewayBody(cfg, dirtyBuf).toString("utf8"));
+  assert.equal(cleaned.diagnostics, undefined);
+
+  // 2. withConversationCache：短历史不改动，长多轮历史在倒数第二条加 ephemeral 缓存断点
+  const shortPayload = {
+    messages: [
+      { role: "user", content: "hello" },
+      { role: "assistant", content: "hi" },
+      { role: "user", content: "next" },
+    ],
+  };
+  assert.equal(withConversationCache(shortPayload), shortPayload);
+  const longText = "x".repeat(1200);
+  const longPayload = {
+    messages: [
+      { role: "user", content: longText },
+      { role: "assistant", content: "detailed answer" },
+      { role: "user", content: "follow up" },
+    ],
+  };
+  const cached = withConversationCache(longPayload);
+  assert.deepEqual(cached.messages[1].content, [
+    { type: "text", text: "detailed answer", cache_control: { type: "ephemeral" } },
+  ]);
+  assert.equal(cached.messages[2].content, "follow up");
+
+  // 3. modelSelectors 暴露完整 effort 挡位（low / medium / high / xhigh / max）
+  const sel = modelSelectors(cfg);
+  const effortIds = sel.model_selector_config[0].models[0].thinking.effort_options.map((o) => o.id);
+  assert.deepEqual(effortIds, ["low", "medium", "high", "xhigh", "max"]);
 });
