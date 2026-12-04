@@ -1105,6 +1105,9 @@ html[data-mode="dark"] .cm-ma-chat-chip {
 /* ── 原生 <dialog>（分享 / 删除确认） ── */
 
 .cm-ma-dialog {
+  position: fixed;
+  inset: 0;
+  margin: auto;
   padding: 0;
   border: 1px solid var(--cm-ma-border-strong);
   border-radius: var(--cm-ma-radius-lg);
@@ -1112,24 +1115,75 @@ html[data-mode="dark"] .cm-ma-chat-chip {
   background: var(--cm-ma-surface);
   color: var(--cm-ma-text);
   width: min(460px, calc(100vw - 32px));
-  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.25);
+  max-width: calc(100vw - 32px);
+  height: fit-content;
+  max-height: calc(100vh - 32px);
+  box-shadow: 0 24px 64px -12px rgba(20, 20, 19, 0.28), 0 8px 20px -8px rgba(20, 20, 19, 0.14);
   overflow: hidden;
+  opacity: 0;
+  transition-property: opacity, transform, display, overlay;
+  transition-duration: 0.18s;
+  transition-timing-function: cubic-bezier(0.2, 0.8, 0.2, 1);
+  transition-behavior: allow-discrete;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .cm-ma-dialog {
+    transform: translateY(6px) scale(0.98);
+  }
 }
 
 .cm-ma-dialog:modal {
+  position: fixed;
+  inset: 0;
+  margin: auto;
   overscroll-behavior: contain;
 }
 
 .cm-ma-dialog::backdrop {
-  background: rgba(0, 0, 0, 0.45);
-  backdrop-filter: blur(3px);
+  background-color: rgba(20, 20, 19, 0);
+  backdrop-filter: blur(0px);
   overflow: hidden;
   overscroll-behavior: contain;
+  transition-property: background-color, backdrop-filter, display, overlay;
+  transition-duration: 0.18s;
+  transition-timing-function: ease-out;
+  transition-behavior: allow-discrete;
 }
 
 .cm-ma-dialog[open] {
   display: flex;
   flex-direction: column;
+  opacity: 1;
+
+  @starting-style {
+    opacity: 0;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    transform: translateY(0) scale(1);
+
+    @starting-style {
+      transform: translateY(6px) scale(0.98);
+    }
+  }
+}
+
+.cm-ma-dialog[open]::backdrop {
+  background-color: rgba(20, 20, 19, 0.42);
+  backdrop-filter: blur(5px);
+
+  @starting-style {
+    background-color: rgba(20, 20, 19, 0);
+    backdrop-filter: blur(0px);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cm-ma-dialog,
+  .cm-ma-dialog::backdrop {
+    transition-duration: 0.1s;
+  }
 }
 
 .cm-ma-dialog-body {

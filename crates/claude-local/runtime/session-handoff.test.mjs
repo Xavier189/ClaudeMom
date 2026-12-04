@@ -253,3 +253,20 @@ test("handleSessionHandoffRequest releases idle Desktop PID, protects busy PID, 
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("terminal-handoff extension dialog centers safely under Tailwind margin reset and animates top-layer transitions", () => {
+  const extDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../assets/extensions/terminal-handoff");
+  const script = fs.readFileSync(path.join(extDir, "terminal-handoff.js"), "utf8");
+  const styles = fs.readFileSync(path.join(extDir, "terminal-handoff.css"), "utf8");
+
+  assert.match(styles, /\.cm-th-dialog\s*\{[^}]*position:\s*fixed;[^}]*inset:\s*0;[^}]*margin:\s*auto;/s);
+  assert.match(styles, /\.cm-th-dialog:modal\s*\{[^}]*margin:\s*auto;[^}]*overscroll-behavior:\s*contain;/s);
+  assert.ok(styles.includes("transition-behavior: allow-discrete;"), "dialog should allow discrete top-layer transition");
+  assert.ok(styles.includes("transition-property: opacity, transform, display, overlay;"), "dialog should transition overlay");
+  assert.ok(styles.includes("@starting-style"), "dialog should define @starting-style entry state");
+  assert.ok(styles.includes("prefers-reduced-motion: no-preference"), "transforms should guard behind no-preference");
+  assert.ok(styles.includes("prefers-reduced-motion: reduce"), "reduced motion should shorten fade duration");
+  assert.ok(script.includes('closedby: "any"'), "dialog should declare closedby=any");
+  assert.ok(script.includes("autofocus: true"), "search input should autofocus when dialog opens");
+  assert.ok(script.includes('event.key === "ArrowDown"'), "dialog should support keyboard arrow navigation");
+});
