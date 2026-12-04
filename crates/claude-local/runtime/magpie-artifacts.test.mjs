@@ -540,4 +540,11 @@ test("magpie-artifacts extension script supports Claude Desktop v6 dframe sideba
     "magpie-artifacts.css should offset drawer/workspace from right side pane",
   );
   assert.ok(styles.includes(".cm-ma-code-panel"), "magpie-artifacts.css should style source code viewer");
+  assert.match(
+    styles,
+    /\.cm-ma-dialog\s*\{[^}]*position:\s*fixed;[^}]*inset:\s*0;[^}]*margin:\s*auto;/s,
+    "magpie-artifacts.css dialog should explicitly center under Tailwind margin reset",
+  );
+  assert.ok(styles.includes("transition-behavior: allow-discrete;"), "magpie-artifacts dialog should transition top layer");
+  assert.ok(styles.includes("@starting-style"), "magpie-artifacts dialog should define @starting-style");
 });

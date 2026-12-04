@@ -2,7 +2,7 @@
 //
 // 能力：
 // 1. 在 Claude Desktop 的 Code 会话页右下角提供轻量「>_ 终端继续」胶囊，点击自动释放空闲 Desktop 子进程并在本机终端以 claude --resume 续接；
-// 2. 支持 Alt+Shift+T（或点击列表图标）呼出全量会话交接面板（原生 <dialog closedby="any">），跨目录检索 App + CLI 全部会话、一键终端接管、复制命令与手动触发增量同步；
+// 2. 支持 Alt+Shift+T（或点击列表图标）呼出命令面板式会话交接弹窗（原生 <dialog closedby="any">），支持实时检索、键盘 ↑↓/↵ 导航、一键终端接管、复制命令与手动增量同步；
 // 3. 严格保留两边独立的 API 地址与模型配置，自动适应浅/深色主题与 React hydration 自愈。
 (() => {
   if (window.__claudeMomTerminalHandoffLoaded) return;
@@ -13,8 +13,14 @@
   const SESSION_PATH_RE = /^\/(?:epitaxy|code)\/((?:local_)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\/|$)/i;
 
   const ICONS = {
-    terminal: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4.5 6.5 4 3.5-4 3.5"/><path d="M10.5 14h5"/></svg>`,
-    list: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 5.5h9.5M7 10h9.5M7 14.5h9.5M3.5 5.5h.01M3.5 10h.01M3.5 14.5h.01"/></svg>`,
+    terminal: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4.5 6.5 4 3.5-4 3.5"/><path d="M10.5 14h5"/></svg>`,
+    list: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 5.5h9.5M7 10h9.5M7 14.5h9.5M3.5 5.5h.01M3.5 10h.01M3.5 14.5h.01"/></svg>`,
+    search: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8.75" cy="8.75" r="5.25"/><path d="m16.5 16.5-3.6-3.6"/></svg>`,
+    sync: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16.25 10a6.25 6.25 0 0 1-10.7 4.4M3.75 10a6.25 6.25 0 0 1 10.7-4.4"/><path d="M14.5 3.25v2.6h-2.6M5.5 16.75v-2.6h2.6"/></svg>`,
+    close: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5.5 5.5 9 9m0-9-9 9"/></svg>`,
+    copy: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="7.25" y="7.25" width="8.75" height="9.25" rx="1.75"/><path d="M4.5 12.75h-.75a1.5 1.5 0 0 1-1.5-1.5V4.5a1.5 1.5 0 0 1 1.5-1.5h6.75a1.5 1.5 0 0 1 1.5 1.5v.75"/></svg>`,
+    check: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m4.5 10.5 3.6 3.5 7.4-7.8"/></svg>`,
+    folder: `<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6.25A1.75 1.75 0 0 1 4.75 4.5h3.1l1.7 1.75h5.7A1.75 1.75 0 0 1 17 8v6.25A1.75 1.75 0 0 1 15.25 16H4.75A1.75 1.75 0 0 1 3 14.25V6.25Z"/></svg>`,
   };
 
   let fabEl = null;
@@ -22,7 +28,10 @@
   let dialogEl = null;
   let toastHost = null;
   let sessions = [];
+  let visibleSessions = [];
   let searchQuery = "";
+  let selectedIndex = 0;
+  let loadingSessions = false;
   let busyResume = false;
 
   function el(tag, attrs = {}, children = []) {
@@ -32,9 +41,17 @@
       if (k === "className") node.className = v;
       else if (k === "text") node.textContent = v;
       else if (k === "iconSvg") node.innerHTML = v;
-      else if (k.startsWith("on") && typeof v === "function") node.addEventListener(k.slice(2).toLowerCase(), v);
-      else if (v === true) node.setAttribute(k, "");
-      else node.setAttribute(k, String(v));
+      else if (k === "dataset" && typeof v === "object") {
+        for (const [dk, dv] of Object.entries(v)) {
+          if (dv !== undefined && dv !== null) node.dataset[dk] = String(dv);
+        }
+      } else if (k.startsWith("on") && typeof v === "function") {
+        node.addEventListener(k.slice(2).toLowerCase(), v);
+      } else if (v === true) {
+        node.setAttribute(k, "");
+      } else {
+        node.setAttribute(k, String(v));
+      }
     }
     for (const child of Array.isArray(children) ? children : [children]) {
       if (child === null || child === undefined || child === false) continue;
@@ -44,13 +61,32 @@
   }
 
   function showToast(message) {
+    const supportsPopover = Object.hasOwn(HTMLElement.prototype, "popover");
     if (!toastHost || !toastHost.isConnected) {
-      toastHost = el("div", { className: "cm-th-toast-host", role: "status", "aria-live": "polite" });
+      toastHost = el("div", {
+        className: "cm-th-toast-host",
+        role: "status",
+        "aria-live": "polite",
+        popover: supportsPopover ? "manual" : undefined,
+      });
       document.body?.append(toastHost);
+    }
+    if (supportsPopover && typeof toastHost.showPopover === "function") {
+      try {
+        if (toastHost.matches(":popover-open")) toastHost.hidePopover();
+        toastHost.showPopover();
+      } catch {}
     }
     const item = el("div", { className: "cm-th-toast", text: message });
     toastHost.append(item);
-    setTimeout(() => item.remove(), 3400);
+    setTimeout(() => {
+      item.remove();
+      if (supportsPopover && toastHost && toastHost.childElementCount === 0 && typeof toastHost.hidePopover === "function") {
+        try {
+          if (toastHost.matches(":popover-open")) toastHost.hidePopover();
+        } catch {}
+      }
+    }, 3400);
   }
 
   async function copyText(text) {
@@ -88,6 +124,15 @@
   function activeCodeSessionId() {
     const match = location.pathname.match(SESSION_PATH_RE);
     return match ? match[1] : null;
+  }
+
+  function isCurrentSession(session, currentSid) {
+    if (!currentSid) return false;
+    const norm = currentSid.toLowerCase();
+    const raw = norm.startsWith("local_") ? norm.slice(6) : norm;
+    const sId = (session.sessionId || "").toLowerCase();
+    const cliId = (session.cliSessionId || "").toLowerCase();
+    return sId === norm || sId === `local_${raw}` || cliId === raw || cliId === norm;
   }
 
   function isCodeSection() {
@@ -135,18 +180,25 @@
   }
 
   async function loadSessions() {
+    loadingSessions = true;
+    if (!sessions.length) renderDialogList();
     try {
       const res = await fetch(`${API_BASE}/api/sessions`, { cache: "no-store" });
       const data = await res.json();
       sessions = Array.isArray(data.sessions) ? data.sessions : [];
     } catch {
       sessions = [];
+    } finally {
+      loadingSessions = false;
     }
     renderDialogList();
   }
 
   async function triggerSyncNow(btn) {
-    if (btn) btn.disabled = true;
+    if (btn) {
+      btn.disabled = true;
+      btn.classList.add("cm-th-btn-icon-spin");
+    }
     try {
       const res = await fetch(`${API_BASE}/api/sync-now`, { method: "POST" });
       const data = await res.json();
@@ -159,7 +211,10 @@
     } catch (err) {
       showToast(`同步失败：${err.message}`);
     } finally {
-      if (btn) btn.disabled = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.classList.remove("cm-th-btn-icon-spin");
+      }
     }
   }
 
@@ -177,11 +232,57 @@
     });
   }
 
+  function updateSelectedRowUi({ scroll = false } = {}) {
+    if (!dialogEl) return;
+    const rows = dialogEl.querySelectorAll(".cm-th-row");
+    if (!rows.length) return;
+    selectedIndex = Math.max(0, Math.min(selectedIndex, rows.length - 1));
+    rows.forEach((row, idx) => {
+      const active = idx === selectedIndex;
+      row.dataset.selected = active ? "true" : "false";
+      if (active && scroll) {
+        row.scrollIntoView({ block: "nearest" });
+      }
+    });
+  }
+
+  function buildStatusBadges(s, isCurrent) {
+    const badges = [];
+    if (isCurrent) {
+      badges.push(el("span", { className: "cm-th-badge cm-th-badge-current" }, [
+        el("span", { className: "cm-th-badge-dot", "aria-hidden": "true" }),
+        "当前会话",
+      ]));
+    }
+    if (s.liveProcess?.entrypoint === "claude-desktop") {
+      const isIdle = s.liveProcess.status === "idle";
+      badges.push(el("span", {
+        className: `cm-th-badge ${isIdle ? "cm-th-badge-idle" : "cm-th-badge-busy"}`,
+        title: isIdle
+          ? "Desktop 子进程当前空闲，点击终端继续会自动安全释放并续接"
+          : "Desktop 子进程正在回复中，请等空闲后再释放（可先复制命令）",
+      }, [
+        el("span", { className: "cm-th-badge-dot", "aria-hidden": "true" }),
+        isIdle ? "App 空闲" : "App 运行中",
+      ]));
+    } else if (s.source === "cli") {
+      badges.push(el("span", { className: "cm-th-badge", text: "CLI" }));
+    }
+    return badges;
+  }
+
   function renderDialogList() {
     if (!dialogEl) return;
     const listEl = dialogEl.querySelector(".cm-th-list");
+    const countEl = dialogEl.querySelector(".cm-th-search-count");
+    const clearBtn = dialogEl.querySelector(".cm-th-search-clear");
     if (!listEl) return;
+
     const q = searchQuery.trim().toLowerCase();
+    if (clearBtn) clearBtn.hidden = !q;
+
+    const currentSid = activeCodeSessionId();
+    const activeTotal = sessions.filter((s) => !s.isArchived).length;
     const filtered = sessions.filter((s) => {
       if (s.isArchived && !q) return false;
       if (!q) return true;
@@ -191,53 +292,134 @@
         s.cwd.toLowerCase().includes(q) ||
         s.cliSessionId.toLowerCase().includes(q)
       );
-    }).slice(0, 60);
+    });
 
-    if (!filtered.length) {
-      listEl.replaceChildren(el("li", { className: "cm-th-empty", text: q ? "没有匹配的会话" : "暂无可交接的 Claude Code 会话" }));
+    if (!q && currentSid) {
+      const idx = filtered.findIndex((s) => isCurrentSession(s, currentSid));
+      if (idx > 0) {
+        const [hit] = filtered.splice(idx, 1);
+        filtered.unshift(hit);
+      }
+    }
+
+    visibleSessions = filtered.slice(0, 60);
+    if (selectedIndex >= visibleSessions.length) {
+      selectedIndex = 0;
+    }
+
+    if (countEl) {
+      if (loadingSessions && !sessions.length) {
+        countEl.textContent = "加载中…";
+      } else if (q) {
+        countEl.textContent = `${visibleSessions.length} / ${sessions.length}`;
+      } else {
+        countEl.textContent = activeTotal ? `${activeTotal} 个会话` : "";
+      }
+    }
+
+    if (loadingSessions && !sessions.length) {
+      listEl.replaceChildren(el("li", { className: "cm-th-empty" }, [
+        el("span", { className: "cm-th-empty-icon", iconSvg: ICONS.terminal }),
+        el("span", { text: "正在读取本机 Claude Code 会话…" }),
+      ]));
       return;
     }
 
-    const rows = filtered.map((s) => {
-      let badge = null;
-      if (s.liveProcess?.entrypoint === "claude-desktop") {
-        const isIdle = s.liveProcess.status === "idle";
-        badge = el("span", {
-          className: `cm-th-badge ${isIdle ? "cm-th-badge-idle" : "cm-th-badge-busy"}`,
-          text: isIdle ? "App 空闲占用" : `App ${s.liveProcess.status}`,
-        });
-      } else if (s.source === "cli") {
-        badge = el("span", { className: "cm-th-badge", text: "CLI" });
-      }
-      return el("li", { className: "cm-th-row" }, [
+    if (!visibleSessions.length) {
+      listEl.replaceChildren(el("li", { className: "cm-th-empty" }, [
+        el("span", { className: "cm-th-empty-icon", iconSvg: q ? ICONS.search : ICONS.terminal }),
+        el("span", { text: q ? "没有找到匹配的会话" : "暂无可交接的 Claude Code 会话" }),
+        q ? el("button", {
+          type: "button",
+          className: "cm-th-btn",
+          text: "清空搜索",
+          onClick: () => {
+            searchQuery = "";
+            const input = dialogEl.querySelector(".cm-th-search");
+            if (input) {
+              input.value = "";
+              input.focus();
+            }
+            selectedIndex = 0;
+            renderDialogList();
+          },
+        }) : null,
+      ]));
+      return;
+    }
+
+    const rows = visibleSessions.map((s, idx) => {
+      const current = isCurrentSession(s, currentSid);
+      const isBusyDesktop = s.liveProcess?.entrypoint === "claude-desktop" && s.liveProcess.status !== "idle";
+      const copyBtn = el("button", {
+        type: "button",
+        className: "cm-th-btn cm-th-btn-icon",
+        title: `复制命令：${s.command}`,
+        "aria-label": `复制「${s.title}」的终端续接命令`,
+        onClick: async (e) => {
+          e.stopPropagation();
+          const ok = await copyText(s.command);
+          if (ok) {
+            copyBtn.dataset.copied = "true";
+            copyBtn.innerHTML = ICONS.check;
+            showToast("已复制终端续接命令");
+            setTimeout(() => {
+              if (!copyBtn.isConnected) return;
+              delete copyBtn.dataset.copied;
+              copyBtn.innerHTML = ICONS.copy;
+            }, 1600);
+          }
+        },
+      });
+      copyBtn.innerHTML = ICONS.copy;
+
+      const resumeRowBtn = el("button", {
+        type: "button",
+        className: `cm-th-btn cm-th-resume-btn${isBusyDesktop ? " cm-th-resume-busy" : ""}`,
+        title: isBusyDesktop
+          ? "当前会话正在回复中，等空闲后可一键释放并交接"
+          : `在终端继续 (${s.cliSessionId.slice(0, 8)})`,
+        onClick: (e) => {
+          e.stopPropagation();
+          resumeSession({ sessionId: s.sessionId, cliSessionId: s.cliSessionId, cwd: s.cwd });
+        },
+      }, [
+        el("span", { iconSvg: ICONS.terminal }),
+        isBusyDesktop ? "运行中" : "终端继续",
+      ]);
+
+      return el("li", {
+        className: "cm-th-row",
+        dataset: {
+          selected: idx === selectedIndex ? "true" : "false",
+          current: current ? "true" : "false",
+        },
+        "aria-current": current ? "true" : undefined,
+        onClick: () => {
+          selectedIndex = idx;
+          updateSelectedRowUi();
+        },
+        onDblclick: () => {
+          resumeSession({ sessionId: s.sessionId, cliSessionId: s.cliSessionId, cwd: s.cwd });
+        },
+      }, [
         el("div", { className: "cm-th-row-main" }, [
           el("div", { className: "cm-th-row-title-line" }, [
             el("span", { className: "cm-th-row-title", text: s.title, title: s.title }),
-            badge,
+            ...buildStatusBadges(s, current),
           ]),
-          el("span", {
-            className: "cm-th-row-sub",
-            text: `${s.projectName} · ${formatRelTime(s.lastActivityAt)} · ${s.cliSessionId.slice(0, 8)}`,
-            title: s.cwd,
-          }),
+          el("div", { className: "cm-th-row-meta", title: s.cwd }, [
+            el("span", { className: "cm-th-meta-project" }, [
+              el("span", { iconSvg: ICONS.folder }),
+              s.projectName,
+            ]),
+            el("span", { className: "cm-th-meta-sep", text: "·", "aria-hidden": "true" }),
+            el("span", { className: "cm-th-meta-time", text: formatRelTime(s.lastActivityAt) }),
+            el("span", { className: "cm-th-meta-sep", text: "·", "aria-hidden": "true" }),
+            el("code", { className: "cm-th-meta-id", text: s.cliSessionId.slice(0, 8) }),
+          ]),
         ]),
-        el("div", { className: "cm-th-row-btns" }, [
-          el("button", {
-            type: "button",
-            className: "cm-th-btn",
-            text: "复制命令",
-            onClick: async () => {
-              await copyText(s.command);
-              showToast("已复制终端续接命令");
-            },
-          }),
-          el("button", {
-            type: "button",
-            className: "cm-th-btn cm-th-btn-primary",
-            text: "终端继续",
-            onClick: () => resumeSession({ sessionId: s.sessionId, cliSessionId: s.cliSessionId, cwd: s.cwd }),
-          }),
-        ]),
+        el("div", { className: "cm-th-row-btns" }, [copyBtn, resumeRowBtn]),
       ]);
     });
     listEl.replaceChildren(...rows);
@@ -247,43 +429,133 @@
     if (dialogEl && dialogEl.isConnected) return dialogEl;
     const syncBtn = el("button", {
       type: "button",
-      className: "cm-th-btn",
-      text: "立即同步",
+      className: "cm-th-btn cm-th-btn-ghost",
+      title: "增量同步 App 与 CLI 会话列表及历史",
       onClick: () => triggerSyncNow(syncBtn),
-    });
+    }, [el("span", { iconSvg: ICONS.sync }), "同步"]);
+
     const closeBtn = el("button", {
       type: "button",
-      className: "cm-th-btn",
-      autofocus: true,
-      text: "关闭",
+      className: "cm-th-icon-close",
+      "aria-label": "关闭",
+      title: "关闭 (Esc)",
       onClick: () => dialogEl.close(),
     });
+    closeBtn.innerHTML = ICONS.close;
+
+    const clearBtn = el("button", {
+      type: "button",
+      className: "cm-th-search-clear",
+      hidden: true,
+      "aria-label": "清空搜索",
+      title: "清空搜索",
+      onClick: () => {
+        searchQuery = "";
+        searchInput.value = "";
+        selectedIndex = 0;
+        renderDialogList();
+        searchInput.focus();
+      },
+    });
+    clearBtn.innerHTML = ICONS.close;
+
     const searchInput = el("input", {
-      type: "search",
+      type: "text",
+      inputmode: "search",
+      autocomplete: "off",
+      spellcheck: "false",
       className: "cm-th-search",
+      autofocus: true,
       placeholder: "搜索会话标题、项目名、目录或 UUID…",
       "aria-label": "搜索 Claude Code 会话",
       onInput: (e) => {
         searchQuery = e.target.value;
+        selectedIndex = 0;
         renderDialogList();
       },
     });
+
     dialogEl = el("dialog", {
       className: "cm-th-dialog",
       closedby: "any",
       "aria-labelledby": "cm-th-dialog-title",
     }, [
-      el("div", { className: "cm-th-dialog-head" }, [
-        el("h1", { id: "cm-th-dialog-title", className: "cm-th-dialog-title", text: "交接到终端继续（claude --resume）" }),
-        el("div", { className: "cm-th-dialog-actions" }, [syncBtn, closeBtn]),
+      el("div", { className: "cm-th-dialog-top" }, [
+        el("div", { className: "cm-th-dialog-head" }, [
+          el("div", { className: "cm-th-head-left" }, [
+            el("span", { className: "cm-th-head-icon", iconSvg: ICONS.terminal }),
+            el("div", { className: "cm-th-head-titles" }, [
+              el("div", { className: "cm-th-title-row" }, [
+                el("h1", { id: "cm-th-dialog-title", className: "cm-th-dialog-title", text: "交接到终端继续" }),
+                el("code", { className: "cm-th-cmd-pill", text: "claude --resume" }),
+              ]),
+              el("p", {
+                className: "cm-th-head-sub",
+                text: "App 与终端 CLI 会话双向同步 · 两边 API 与模型配置各自独立",
+              }),
+            ]),
+          ]),
+          el("div", { className: "cm-th-dialog-actions" }, [syncBtn, closeBtn]),
+        ]),
+        el("div", { className: "cm-th-search-box" }, [
+          el("span", { className: "cm-th-search-icon", iconSvg: ICONS.search }),
+          searchInput,
+          clearBtn,
+          el("span", { className: "cm-th-search-count", "aria-live": "polite" }),
+        ]),
       ]),
-      el("div", { className: "cm-th-search-bar" }, [searchInput]),
-      el("ul", { className: "cm-th-list", role: "list" }),
+      el("ul", { className: "cm-th-list", role: "list", "aria-label": "可交接的会话列表" }),
       el("div", { className: "cm-th-dialog-foot" }, [
-        el("span", { text: "终端随时运行 ccr 也可跨目录列出并续接全部会话（API 与模型配置各自独立）" }),
-        el("span", { text: "快捷键 Alt+Shift+T" }),
+        el("div", { className: "cm-th-foot-group" }, [
+          el("span", { className: "cm-th-foot-hint" }, [
+            el("kbd", { className: "cm-th-kbd", text: "↑" }),
+            el("kbd", { className: "cm-th-kbd", text: "↓" }),
+            "选择",
+          ]),
+          el("span", { className: "cm-th-foot-hint" }, [
+            el("kbd", { className: "cm-th-kbd", text: "↵" }),
+            "终端继续",
+          ]),
+          el("span", { className: "cm-th-foot-hint" }, [
+            el("kbd", { className: "cm-th-kbd", text: "Esc" }),
+            "关闭",
+          ]),
+        ]),
+        el("div", { className: "cm-th-foot-group" }, [
+          el("span", { className: "cm-th-foot-hint" }, [
+            "终端运行",
+            el("code", { className: "cm-th-foot-code", text: "ccr" }),
+          ]),
+          el("span", { className: "cm-th-foot-hint" }, [
+            el("kbd", { className: "cm-th-kbd", text: "Alt" }),
+            el("kbd", { className: "cm-th-kbd", text: "Shift" }),
+            el("kbd", { className: "cm-th-kbd", text: "T" }),
+          ]),
+        ]),
       ]),
     ]);
+
+    dialogEl.addEventListener("keydown", (event) => {
+      if (!visibleSessions.length) return;
+      if (event.key === "ArrowDown") {
+        event.preventDefault();
+        selectedIndex = (selectedIndex + 1) % visibleSessions.length;
+        updateSelectedRowUi({ scroll: true });
+      } else if (event.key === "ArrowUp") {
+        event.preventDefault();
+        selectedIndex = (selectedIndex - 1 + visibleSessions.length) % visibleSessions.length;
+        updateSelectedRowUi({ scroll: true });
+      } else if (event.key === "Enter") {
+        const tag = event.target?.tagName;
+        if (tag === "BUTTON") return;
+        const chosen = visibleSessions[selectedIndex];
+        if (chosen) {
+          event.preventDefault();
+          resumeSession({ sessionId: chosen.sessionId, cliSessionId: chosen.cliSessionId, cwd: chosen.cwd });
+        }
+      }
+    });
+
     attachClosedByFallback(dialogEl);
     dialogEl.addEventListener("close", () => {
       dialogEl.returnValue = "";
@@ -294,6 +566,7 @@
 
   function openHandoffDialog() {
     const dlg = ensureDialog();
+    selectedIndex = 0;
     const input = dlg.querySelector(".cm-th-search");
     if (input) input.value = searchQuery;
     if (!dlg.open) dlg.showModal();
