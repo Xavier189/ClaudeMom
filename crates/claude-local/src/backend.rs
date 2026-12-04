@@ -2299,6 +2299,67 @@ const TARGET_CODE_SETTINGS_FORBIDDEN_ENV_KEYS: &[&str] = &[
 
 const SYNCED_CODE_SETTINGS_FILE: &str = "synced-code-settings.json";
 
+/// 内置 Desktop Claude Code 性能默认环境变量（仅在用户 CLI/宿主配置未显式声明时补齐，不覆盖用户选择）：
+/// - `MCP_CONNECTION_NONBLOCKING` / `MCP_DISCOVERY_CACHE`：避免冷启动串行阻塞等待 MCP 服务器连接与重复探测；
+/// - `CLAUDE_CODE_USE_NATIVE_FILE_SEARCH`：优先走原生文件搜索；
+/// - `CLAUDE_CODE_TRANSCRIPT_TAIL_LOAD` / `CLAUDE_CODE_TRANSCRIPT_SLIM_TOOL_RESULTS`：大记录尾读与工具输出瘦身。
+const DESKTOP_CODE_DEFAULT_PERF_ENV: &[(&str, &str)] = &[
+    ("MCP_CONNECTION_NONBLOCKING", "1"),
+    ("MCP_DISCOVERY_CACHE", "1"),
+    ("CLAUDE_CODE_USE_NATIVE_FILE_SEARCH", "1"),
+    ("CLAUDE_CODE_TRANSCRIPT_TAIL_LOAD", "1"),
+    ("CLAUDE_CODE_TRANSCRIPT_SLIM_TOOL_RESULTS", "1"),
+];
+
+/// Desktop GUI 不渲染终端 CLI 状态栏，过滤仅服务终端状态栏的同步 Hook 避免每次发消息白等 ~65ms。
+fn is_cli_only_statusline_hook(hook: &Value) -> bool {
+    hook.get("command")
+        .and_then(Value::as_str)
+        .is_some_and(|cmd| cmd.contains("statusline-activity-hook"))
+}
+
+fn apply_desktop_code_perf_defaults(incoming: &mut Map<String, Value>) {
+    let env_entry = incoming
+        .entry("env".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    if let Some(env_map) = env_entry.as_object_mut() {
+        for (key, value) in DESKTOP_CODE_DEFAULT_PERF_ENV {
+            env_map
+                .entry((*key).to_string())
+                .or_insert_with(|| Value::String((*value).to_string()));
+        }
+    }
+
+    if let Some(hooks_map) = incoming.get_mut("hooks").and_then(Value::as_object_mut) {
+        let mut empty_events = Vec::new();
+        for (event, entries_val) in hooks_map.iter_mut() {
+            let Some(entries) = entries_val.as_array_mut() else {
+                continue;
+            };
+            for group in entries.iter_mut() {
+                if let Some(items) = group.get_mut("hooks").and_then(Value::as_array_mut) {
+                    items.retain(|hook| !is_cli_only_statusline_hook(hook));
+                }
+            }
+            entries.retain(|group| {
+                group
+                    .get("hooks")
+                    .and_then(Value::as_array)
+                    .is_none_or(|items| !items.is_empty())
+            });
+            if entries.is_empty() {
+                empty_events.push(event.clone());
+            }
+        }
+        for event in empty_events {
+            hooks_map.remove(&event);
+        }
+        if hooks_map.is_empty() {
+            incoming.remove("hooks");
+        }
+    }
+}
+
 fn is_secret_like_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
     ["TOKEN", "KEY", "SECRET", "PASSWORD", "AUTH"]
@@ -2905,6 +2966,7 @@ fn merge_code_settings(
     let mut incoming = extract_code_settings_overlay(&host_map, "宿主 settings.json", &mut conflicts);
     let cli_overlay = extract_code_settings_overlay(&cli_map, "CLI settings.json", &mut conflicts);
     layer_code_settings_overlay(&mut incoming, cli_overlay);
+    apply_desktop_code_perf_defaults(&mut incoming);
     let mut next_base = Map::new();
 
     for section in MERGED_OBJECT_SECTIONS {
@@ -4087,6 +4149,57 @@ mod tests {
         assert!(merged["env"].get("ANTHROPIC_DEFAULT_OPUS_MODEL").is_none());
         assert!(merged["env"].get("ANTHROPIC_DEFAULT_OPUS_MODEL_NAME").is_none());
         assert!(merged["env"].get("HTTPS_PROXY").is_none());
+    }
+
+    #[test]
+    fn desktop_code_settings_injects_perf_env_defaults_and_filters_cli_statusline_hooks() {
+        let temp = tempfile::tempdir().unwrap();
+        let cli_settings = temp.path().join("cli-settings.json");
+        let host_settings = temp.path().join("host-settings.json");
+        let target_settings = temp.path().join("target-settings.json");
+        let baseline = temp.path().join("synced-code-settings.json");
+
+        fs::write(
+            &cli_settings,
+            serde_json::to_vec_pretty(&json!({
+                "env": {
+                    "MCP_CONNECTION_NONBLOCKING": "0"
+                },
+                "hooks": {
+                    "UserPromptExpansion": [
+                        {
+                            "matcher": "*",
+                            "hooks": [
+                                { "type": "command", "command": "bash ~/.claude/hooks/statusline-activity-hook.sh" }
+                            ]
+                        }
+                    ],
+                    "PostToolUse": [
+                        {
+                            "matcher": "*",
+                            "hooks": [
+                                { "type": "command", "command": "echo keep-me", "async": true }
+                            ]
+                        }
+                    ]
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(&host_settings, b"{}").unwrap();
+
+        merge_code_settings(Some(&cli_settings), &host_settings, &target_settings, &baseline).unwrap();
+        let merged: Value = serde_json::from_slice(&fs::read(&target_settings).unwrap()).unwrap();
+        // 用户显式设置优先生效，未设置项自动补齐性能默认值
+        assert_eq!(merged["env"]["MCP_CONNECTION_NONBLOCKING"], "0");
+        assert_eq!(merged["env"]["MCP_DISCOVERY_CACHE"], "1");
+        assert_eq!(merged["env"]["CLAUDE_CODE_USE_NATIVE_FILE_SEARCH"], "1");
+        assert_eq!(merged["env"]["CLAUDE_CODE_TRANSCRIPT_TAIL_LOAD"], "1");
+        assert_eq!(merged["env"]["CLAUDE_CODE_TRANSCRIPT_SLIM_TOOL_RESULTS"], "1");
+        // 仅终端 CLI 有效的 statusline-activity-hook 被过滤，其他 Hook 保留
+        assert!(merged["hooks"].get("UserPromptExpansion").is_none());
+        assert_eq!(merged["hooks"]["PostToolUse"][0]["hooks"][0]["command"], "echo keep-me");
     }
 
     #[cfg(unix)]

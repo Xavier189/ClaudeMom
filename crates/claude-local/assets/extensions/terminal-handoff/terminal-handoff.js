@@ -27,6 +27,7 @@
   let resumeBtnEl = null;
   let dialogEl = null;
   let toastHost = null;
+  let lastFabPath = "";
   let sessions = [];
   let visibleSessions = [];
   let searchQuery = "";
@@ -575,6 +576,7 @@
 
   function updateFabVisibility() {
     if (!fabEl) return;
+    lastFabPath = location.pathname;
     const sid = activeCodeSessionId();
     const show = isCodeSection();
     fabEl.hidden = !show;
@@ -584,6 +586,10 @@
   }
 
   function ensureMounted() {
+    if (fabEl?.isConnected && document.querySelector(`link[href="${STYLESHEET_HREF}"]`)) {
+      if (location.pathname !== lastFabPath) updateFabVisibility();
+      return;
+    }
     if (document.head && !document.querySelector(`link[href="${STYLESHEET_HREF}"]`)) {
       const nonce = document.querySelector("script[nonce], link[nonce]")?.nonce ||
         document.querySelector("script[nonce], link[nonce]")?.getAttribute("nonce") ||
@@ -639,7 +645,7 @@
 
   function boot() {
     ensureMounted();
-    setInterval(ensureMounted, 2000);
+    setInterval(ensureMounted, 3000);
   }
 
   if (document.readyState === "loading") {

@@ -52,11 +52,15 @@
   let deleteDialog = null;
   let shareDialog = null;
   let thumbObserver = null;
+  const thumbResizeObservers = new Set();
   let sidebarResizeObserver = null;
   let observedSidebar = null;
   let observedMain = null;
   let observedRightPane = null;
   let navInjected = null;
+  let lastTopOffset = -1;
+  let lastAppliedSidebar = -1;
+  let lastAppliedRightPane = -1;
   let pendingDeleteArtifact = null;
   let pendingShareArtifact = null;
   let chatScanTimer = null;
@@ -507,13 +511,24 @@
 
   // ── 缩略图实时 iframe 懒加载 ────────────────────────────────
 
+  function clearThumbObservers() {
+    for (const ro of thumbResizeObservers) {
+      try { ro.disconnect(); } catch {}
+    }
+    thumbResizeObservers.clear();
+    if (thumbObserver) {
+      try { thumbObserver.disconnect(); } catch {}
+      thumbObserver = null;
+    }
+  }
+
   function ensureThumbObserver() {
     if (thumbObserver) return thumbObserver;
     thumbObserver = new IntersectionObserver((entries) => {
       for (const entry of entries) {
         if (!entry.isIntersecting) continue;
         const wrap = entry.target;
-        thumbObserver.unobserve(wrap);
+        thumbObserver?.unobserve(wrap);
         const src = wrap.dataset.thumbSrc;
         if (!src || wrap.querySelector("iframe")) continue;
         const iframe = el("iframe", {
@@ -531,6 +546,7 @@
         scaleFrame();
         const ro = new ResizeObserver(scaleFrame);
         ro.observe(wrap);
+        thumbResizeObservers.add(ro);
         iframe.addEventListener("load", () => {
           wrap.querySelector(".cm-ma-thumb-placeholder")?.remove();
         }, { once: true });
@@ -977,14 +993,19 @@
 
   function render() {
     if (!rootEl) return;
-    updateSidebarOffset();
     updateNavActiveState();
     if (!state.active) {
       rootEl.hidden = true;
+      // 离开 Artifacts 页时彻底释放画廊中 1280×800 实时缩略图 iframe 与 ResizeObserver，避免后台持续占用 GPU 合成层与内存。
+      if (rootEl.childElementCount > 0 || thumbResizeObservers.size > 0) {
+        clearThumbObservers();
+        rootEl.replaceChildren();
+      }
       return;
     }
     updateSidebarOffset();
     rootEl.hidden = false;
+    clearThumbObservers();
     const selected = state.selectedId
       ? state.artifacts.find((a) => a.id === state.selectedId) || {
           id: state.selectedId,
@@ -1294,6 +1315,8 @@
 
   function updateSidebarOffset() {
     if (!rootEl) return;
+    const trackLayout = state.active || Boolean(state.drawer);
+    if (!trackLayout) return;
     const nav = findSidebarNav();
     const dframeRoot = document.querySelector(".dframe-root");
     const collapsed = Boolean(dframeRoot?.hasAttribute("data-collapsed") && !dframeRoot.hasAttribute("data-hovering"));
@@ -1328,9 +1351,14 @@
     const widthChanged = (state.sidebarWidth === 0) !== (left === 0);
     state.sidebarWidth = left;
     state.rightPaneWidth = rightPane.width;
-    rootEl.style.setProperty("--cm-ma-sidebar-w", `${left}px`);
-    rootEl.style.setProperty("--cm-ma-top-offset", `${topOffset}px`);
-    rootEl.style.setProperty("--cm-ma-right-pane-w", `${rightPane.width}px`);
+    if (left !== lastAppliedSidebar || topOffset !== lastTopOffset || rightPane.width !== lastAppliedRightPane) {
+      lastAppliedSidebar = left;
+      lastTopOffset = topOffset;
+      lastAppliedRightPane = rightPane.width;
+      rootEl.style.setProperty("--cm-ma-sidebar-w", `${left}px`);
+      rootEl.style.setProperty("--cm-ma-top-offset", `${topOffset}px`);
+      rootEl.style.setProperty("--cm-ma-right-pane-w", `${rightPane.width}px`);
+    }
     if (drawerEl) {
       drawerEl.style.setProperty("--cm-ma-sidebar-w", `${left}px`);
       drawerEl.style.setProperty("--cm-ma-top-offset", `${topOffset}px`);
@@ -1400,7 +1428,7 @@
   function ensureSidebarEntry() {
     const nav = findSidebarNav();
     if (!nav) return;
-    updateSidebarOffset();
+    if (state.active || state.drawer) updateSidebarOffset();
 
     // 若官方侧边栏本身已渲染可见的 Artifacts 入口，直接接管点击，不重复注入
     const existingCandidates = nav.querySelectorAll(NATIVE_ARTIFACTS_SELECTOR);
@@ -1476,8 +1504,12 @@
     if (rootEl && !rootEl.isConnected && document.body) {
       document.body.append(rootEl);
     }
+    // 常规态且侧边栏入口完好时免做布局查询与强制重排，降低流式对话期主线程负担。
+    if (navInjected?.isConnected && !state.active && !state.drawer) {
+      return;
+    }
     ensureSidebarEntry();
-    updateSidebarOffset();
+    if (state.active || state.drawer) updateSidebarOffset();
   }
 
   // ── 会话中自动识别 Magpie Artifact 链接并加快捷预览按钮（增量扫描，避免流式输出全树遍历） ──
@@ -1618,7 +1650,10 @@
         for (const node of m.addedNodes) {
           if (!(node instanceof Element)) continue;
           if (node.closest(".cm-ma-root, .cm-ma-drawer, .cm-ma-dialog")) continue;
-          if (pendingScanRoots.size < 40) pendingScanRoots.add(node);
+          const tag = node.tagName;
+          if (pendingScanRoots.size < 40 && (tag === "A" || tag === "CODE" || node.childElementCount > 0)) {
+            pendingScanRoots.add(node);
+          }
           if (!needsSidebar && (node.matches(".dframe-sidebar, [data-nav-list]") || node.querySelector?.("[data-nav-item]"))) {
             needsSidebar = true;
           }
@@ -1710,7 +1745,7 @@
     const observer = new MutationObserver(scheduleDomSync);
     observer.observe(document.body, { childList: true, subtree: true });
     window.addEventListener("resize", updateSidebarOffset);
-    setInterval(ensureMounted, 1000);
+    setInterval(ensureMounted, 2500);
 
     ensureMounted();
     parseRoute();

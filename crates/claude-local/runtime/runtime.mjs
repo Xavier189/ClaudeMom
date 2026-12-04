@@ -11,6 +11,7 @@ const MAX_STATE_BYTES = 32 * 1024 * 1024;
 const MAX_TEXT = 1024 * 1024;
 // 没声明窗口的模型按 Claude 自己的假定值走；声明了就一律以声明为准。
 const DEFAULT_MODEL_WINDOW = 200_000;
+export const CHAT_DEFAULT_MAX_TOKENS = 16_384;
 const idPattern = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const isRecord = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 const isText = (value, max = MAX_TEXT) => typeof value === "string" && value.length <= max;
@@ -102,12 +103,19 @@ export function runtimeConfig(env = process.env) {
     } catch { return null; }
     return resolved;
   })();
+  const chatMaxTokens = (() => {
+    const raw = env.CLAUDE_LOCAL_CHAT_MAX_TOKENS;
+    if (raw === undefined || raw === "") return CHAT_DEFAULT_MAX_TOKENS;
+    const value = Number(raw);
+    return Number.isSafeInteger(value) && value >= 256 && value <= 65536 ? value : CHAT_DEFAULT_MAX_TOKENS;
+  })();
   return {
     managed, gateway, model, smallModel, key,
     models: [...new Set([model, smallModel, ...models])],
     modelWindows,
     modelNames,
     defaultWindow,
+    chatMaxTokens,
     recordedDir,
     localization: flag("LOCALIZATION"),
     // 页面扩展（见 extensions.mjs）：先内置后用户的扩展目录，和记录启用了哪些的状态文件。
@@ -390,10 +398,61 @@ export function isPrivateFile(metadata, { platform = process.platform, uid = pro
 export function gatewayBody(config, raw) {
   const value = JSON.parse(raw.toString("utf8"));
   if (!isRecord(value)) throw new Error("Invalid model request");
+  const hadDiagnostics = Object.hasOwn(value, "diagnostics") ||
+    (isRecord(value.metadata) && Object.hasOwn(value.metadata, "diagnostics"));
+  const resolvedModel = gatewayModel(config, value.model);
+  // 大上下文 Code 请求多数无需改写 model 也不含 diagnostics：直接零拷贝透传原始 Buffer，避免每轮同步 stringify 数 MB JSON。
+  if (!hadDiagnostics && value.model === resolvedModel) {
+    return Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+  }
   delete value.diagnostics;
   if (isRecord(value.metadata)) delete value.metadata.diagnostics;
-  value.model = gatewayModel(config, value.model);
+  value.model = resolvedModel;
   return Buffer.from(JSON.stringify(value));
+}
+
+/**
+ * 为多轮 Chat 历史自动打 Prompt Cache 断点（cache_control: ephemeral）：
+ * 仅在历史达 3 条以上且前置对话文本 >= 1024 字符时，为倒数第二条消息的末尾块加缓存标记，
+ * 显著降低长对话后续轮次的 TTFT，同时保持短测试消息形状不变。
+ */
+export function withConversationCache(payload) {
+  if (!isRecord(payload) || !Array.isArray(payload.messages) || payload.messages.length < 3) {
+    return payload;
+  }
+  let priorChars = 0;
+  for (let i = 0; i < payload.messages.length - 1; i += 1) {
+    const content = payload.messages[i]?.content;
+    if (typeof content === "string") priorChars += content.length;
+    else if (Array.isArray(content)) {
+      for (const block of content) {
+        if (typeof block?.text === "string") priorChars += block.text.length;
+      }
+    }
+  }
+  if (priorChars < 1024) return payload;
+  const targetIdx = payload.messages.length - 2;
+  const target = payload.messages[targetIdx];
+  if (!isRecord(target)) return payload;
+  let nextTarget;
+  if (typeof target.content === "string") {
+    if (!target.content) return payload;
+    nextTarget = {
+      ...target,
+      content: [{ type: "text", text: target.content, cache_control: { type: "ephemeral" } }],
+    };
+  } else if (Array.isArray(target.content) && target.content.length > 0) {
+    const blocks = target.content.map((b) => (isRecord(b) ? { ...b } : b));
+    const last = blocks[blocks.length - 1];
+    if (!isRecord(last)) return payload;
+    if (!last.cache_control) last.cache_control = { type: "ephemeral" };
+    nextTarget = { ...target, content: blocks };
+  } else {
+    return payload;
+  }
+  const messages = payload.messages.slice();
+  messages[targetIdx] = nextTarget;
+  return { ...payload, messages };
 }
 
 /**
@@ -651,7 +710,16 @@ export function modelSelectors(config, selected = config.model) {
     context_window: modelWindow(config, id),
     runtime: { max_input_tokens: modelWindow(config, id) },
     capabilities: { compass: false, gsuite_tools: false, mm_images: false, mm_pdf: false, web_search: false },
-    thinking: { type: "effort", effort_options: [{ id: "medium", name: "Medium" }] },
+    thinking: {
+      type: "effort",
+      effort_options: [
+        { id: "low", name: "Low" },
+        { id: "medium", name: "Medium", recommended: true },
+        { id: "high", name: "High" },
+        { id: "xhigh", name: "Extra High" },
+        { id: "max", name: "Max" },
+      ],
+    },
   }));
   const surfaces = ["chat", "code", "cc", "ccr", "ccd", "cowork", "design", "office_agent", "claude_science"];
   return {

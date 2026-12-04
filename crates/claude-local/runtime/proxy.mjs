@@ -28,7 +28,7 @@ import { fileURLToPath } from "node:url";
 import { ConnectorError, connectorRecord, createConnectorService } from "./connectors.mjs";
 import { createConversationService } from "./conversation-service.mjs";
 import { isPatchedStartupAsset, startupAssets } from "./scripts/patch-dictation-start.mjs";
-import { createGatewayStreamParser, createStateStore, gatewayBody, gatewayHttpError, gatewayModel, gatewayTarget, isLocalNetworkHost, isPrivateFile, mergePoolModels, modelList, modelSelectors, modelWindow, normalizeCurrentUserAccess, opencodeSessionHeaders, planProfile, requestSessionId, runtimeConfig, sanitizeJsonValue } from "./runtime.mjs";
+import { createGatewayStreamParser, createStateStore, gatewayBody, gatewayHttpError, gatewayModel, gatewayTarget, isLocalNetworkHost, isPrivateFile, mergePoolModels, modelList, modelSelectors, modelWindow, normalizeCurrentUserAccess, opencodeSessionHeaders, planProfile, requestSessionId, runtimeConfig, sanitizeJsonValue, withConversationCache } from "./runtime.mjs";
 import { createOfficialAssets, loadCoworkSystemPrompt } from "./official-assets.mjs";
 import { EXTENSION_PREFIX, createExtensions } from "./extensions.mjs";
 import { handleMagpieArtifactsRequest, handleMagpieArtifactsUpgrade } from "./magpie-artifacts.mjs";
@@ -1848,13 +1848,19 @@ function forcedDesktopFeature(value) {
       features["4293378213"] = forcedDesktopFeature(false);
       // 托管模式本地交互与性能桌面门控：
       // - 4219913589 / 2812812313 / 1463346175：原地热回退（rewind_conversation）与未完成轮次原地撤回，避免杀 CLI 进程导致卡顿与主题/插件失效
-      // - 3035426859 / 3596818853：大 transcript 分片读取与子代理记录并发读取，减轻切会话主线程阻塞
+      // - 3035426859 / 3596818853 / 613003975 / 3584135426：大 transcript 分片/尾读、独立 heavyWorkWorker 线程读记录与子代理并发读，消除主线程假死
       // - 34744562：关闭主进程 stallWatchBeat 采样开销（官方 3P 强制开启）
+      // - 714014285 / 66187241 / 1412563253：工具参数细粒度实时流式展示、工具调用语义摘要与交互问答 HTML 预览
+      // - 1129419822 / 478602036 / 1192160640 / 2487484738：自动工具搜索、冗余内置工具裁剪、本地 MCP 延迟接入与低内存后台 Shell 自动回收
       // - 2371478310 / 162211072 / 2120747855 / 3531779070：Side Sessions、提示词建议与思考摘要
-      //   （云端 Frame Artifacts `cobalt_plinth` 在无账号本地模式下无托管后端，不再强开 2115990222）
+      //   （云端 Frame Artifacts `cobalt_plinth` 在无账号本地模式下无托管后端，不再强开 2115990222；
+      //     16GB 内存机器不开 2543758118 Spare 预热池，避免内存压力下与 CliGovernor 反复驱逐颠簸）
       for (const id of [
         "4219913589", "2812812313", "1463346175",
         "3035426859", "3596818853", "34744562",
+        "613003975", "3584135426",
+        "714014285", "66187241", "1412563253",
+        "1129419822", "478602036", "1192160640", "2487484738",
         "2371478310",
         "162211072", "2120747855", "3531779070",
       ]) {
@@ -2354,6 +2360,7 @@ function forcedDesktopFeature(value) {
       const sendEv = (ev, obj) => {
         res.write(`event: ${ev}\ndata: ${JSON.stringify(obj)}\n\n`);
       };
+      res.socket?.setNoDelay?.(true);
       res.writeHead(200, {
         "content-type": "text/event-stream; charset=utf-8",
         "cache-control": "no-cache",
@@ -2407,14 +2414,25 @@ function forcedDesktopFeature(value) {
       };
       const convProject = conv?.project_uuid ? PROJECTS.get(conv.project_uuid) : null;
       const allowMemory = !(convProject && convProject.memory_general_enabled === false);
-      const payload = JSON.stringify(withMemoryContext(withProjectContext({
+      const requestedMax = Number(body.max_tokens);
+      const maxTokens = Number.isSafeInteger(requestedMax) && requestedMax >= 256 && requestedMax <= 65536
+        ? requestedMax
+        : runtime.chatMaxTokens;
+      const baseCompletionPayload = {
         model,
-        max_tokens: 4096,
+        max_tokens: maxTokens,
         stream: true,
+        ...(body.thinking && typeof body.thinking === "object" && !Array.isArray(body.thinking)
+          ? { thinking: body.thinking }
+          : {}),
         messages: conv ? conv.chat_messages.map((message) => ({
           role: message.sender === "human" ? "user" : "assistant", content: message.text,
         })) : [{ role: "user", content: prompt }],
-      }, projectApi.context(conv?.project_uuid)), allowMemory ? memoryApi.promptContext() : ""));
+      };
+      const payload = JSON.stringify(withConversationCache(withMemoryContext(withProjectContext(
+        baseCompletionPayload,
+        projectApi.context(conv?.project_uuid),
+      ), allowMemory ? memoryApi.promptContext() : "")));
       const target = gatewayTarget(runtime, "/v1/messages");
       const greq = gatewayRequest(
         target,
@@ -2766,6 +2784,7 @@ function forwardGateway(req, res, requestPath, raw) {
     hostname: target.hostname, port: target.port || (target.protocol === "https:" ? 443 : 80),
     path: target.pathname + target.search, method: req.method, headers, timeout: 300000,
   }, (response) => {
+    res.socket?.setNoDelay?.(true);
     res.writeHead(response.statusCode, response.headers);
     response.pipe(res);
   });
@@ -2903,28 +2922,45 @@ function upstreamRequest(target, options, callback) {
   return https.request({ ...options, agent: viaProxy ? tunnelAgent : directAgent }, callback);
 }
 
-// 模型请求经出站代理时用自己的隧道连接池，不设并发上限：并行的子任务会同时开很多条流，
-// 和网页资源共用每个主机 16 条的池子会排队。
-const gatewayTunnelAgent = UPSTREAM_PROXY ? new UpstreamTunnelAgent({ keepAlive: true }) : null;
+// 模型请求使用专用长连接池（保活 60s + LIFO 复用热连接 + 禁 Nagle），避免每轮思考/阅读超 5s 后重做 TCP+TLS 握手，
+// 且不设窄并发上限，防止并行子代理/工具流互相排队。
+const GATEWAY_DIRECT_POOL = {
+  keepAlive: true,
+  keepAliveMsecs: 30_000,
+  maxSockets: 64,
+  timeout: 60_000,
+  scheduling: "lifo",
+};
+const gatewayHttpAgent = new http.Agent(GATEWAY_DIRECT_POOL);
+const gatewayHttpsAgent = new https.Agent(GATEWAY_DIRECT_POOL);
+const gatewayTunnelAgent = UPSTREAM_PROXY ? new UpstreamTunnelAgent({ keepAlive: true, keepAliveMsecs: 30_000, scheduling: "lifo" }) : null;
 
 /**
  * 发往模型网关（用户配置的上游）的请求。配置了出站代理、上游又在公网上时经代理走：
- * 只开系统代理（没开 TUN）时直连会被上游按地区拒绝。其余情况和以前一样直连。
+ * 只开系统代理（没开 TUN）时直连会被上游按地区拒绝。其余情况走专用长连接池直连。
  */
 function gatewayRequest(target, options, callback) {
+  let req;
   if (!UPSTREAM_PROXY || isLocalNetworkHost(target.hostname)) {
-    return (target.protocol === "https:" ? https : http).request(options, callback);
+    req = target.protocol === "https:"
+      ? https.request({ ...options, agent: gatewayHttpsAgent }, callback)
+      : http.request({ ...options, agent: gatewayHttpAgent }, callback);
+  } else if (target.protocol === "https:") {
+    req = https.request({ ...options, agent: gatewayTunnelAgent }, callback);
+  } else {
+    // 明文 http 的上游：按转发代理的写法，请求行里给完整地址。
+    req = http.request({
+      ...options,
+      agent: gatewayHttpAgent,
+      host: UPSTREAM_PROXY.hostname,
+      hostname: UPSTREAM_PROXY.hostname,
+      port: Number(UPSTREAM_PROXY.port || 80),
+      path: target.href,
+      headers: { host: target.host, ...options.headers, ...upstreamProxyAuth() },
+    }, callback);
   }
-  if (target.protocol === "https:") return https.request({ ...options, agent: gatewayTunnelAgent }, callback);
-  // 明文 http 的上游：按转发代理的写法，请求行里给完整地址。
-  return http.request({
-    ...options,
-    host: UPSTREAM_PROXY.hostname,
-    hostname: UPSTREAM_PROXY.hostname,
-    port: Number(UPSTREAM_PROXY.port || 80),
-    path: target.href,
-    headers: { host: target.host, ...options.headers, ...upstreamProxyAuth() },
-  }, callback);
+  req.on("socket", (socket) => socket.setNoDelay?.(true));
+  return req;
 }
 
 function upstreamFailureHeaders(req) {
@@ -4308,6 +4344,7 @@ outer.on("connect", (req, clientSocket, head) => {
     secureContext: ctx,
     requestCert: false,
   });
+  tlsSocket.setNoDelay?.(true);
   tlsSocket.on("error", () => {});
   if (head?.length) tlsSocket.unshift(head);
   inner.emit("connection", tlsSocket);
@@ -4325,6 +4362,7 @@ outer.listen(PORT, "127.0.0.1", () => {
 
 const clientSockets = new Set();
 outer.on("connection", (socket) => {
+  socket.setNoDelay?.(true);
   clientSockets.add(socket);
   socket.once("close", () => clientSockets.delete(socket));
 });
@@ -4337,6 +4375,8 @@ function shutdown() {
   stateStore.flush();
   directAgent.destroy();
   tunnelAgent?.destroy();
+  gatewayHttpAgent.destroy();
+  gatewayHttpsAgent.destroy();
   gatewayTunnelAgent?.destroy();
   outer.close(() => process.exit(0));
   for (const socket of clientSockets) socket.destroy();

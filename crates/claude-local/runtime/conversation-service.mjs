@@ -10,7 +10,7 @@
 import crypto from "node:crypto";
 import http from "node:http";
 import https from "node:https";
-import { createGatewayStreamParser, gatewayHttpError, gatewayModel, gatewayTarget, opencodeSessionHeaders, runtimeConfig } from "./runtime.mjs";
+import { createGatewayStreamParser, gatewayHttpError, gatewayModel, gatewayTarget, opencodeSessionHeaders, runtimeConfig, withConversationCache } from "./runtime.mjs";
 import { withProjectContext } from "./projects.mjs";
 import { withMemoryContext } from "./memory.mjs";
 import {
@@ -40,9 +40,9 @@ function anthropicStream(messages, model, signal, request = defaultGatewayReques
   let done = false, failed = null;
   const push = (v) => { queue.push(v); const n = notify; notify = null; n?.(); };
   const fail = (e) => { failed ??= e; done = true; const n = notify; notify = null; n?.(); };
-  const payload = JSON.stringify(withMemoryContext(withProjectContext({
-    model: gatewayModel(runtime, model), max_tokens: 4096, stream: true, messages,
-  }, context), memoryText));
+  const payload = JSON.stringify(withConversationCache(withMemoryContext(withProjectContext({
+    model: gatewayModel(runtime, model), max_tokens: runtime.chatMaxTokens, stream: true, messages,
+  }, context), memoryText)));
   const u = gatewayTarget(runtime, "/v1/messages");
   const req = request(
     u,
@@ -457,6 +457,7 @@ export function createConversationService({
         const conv = convId ? ensureConv(convId) : null;
         const old = streams.get(convId);
         if (old) endStream(old);
+        res.socket?.setNoDelay?.(true);
         res.writeHead(200, streamHeaders);
         const stream = { res, convId, frames: 0, closed: false, hb: null };
         streams.set(convId, stream);
@@ -592,6 +593,7 @@ export function createConversationService({
       }
 
       case "StreamConversationList": {
+        res.socket?.setNoDelay?.(true);
         res.writeHead(200, streamHeaders);
         // StreamConversationListResponse{update=1: ConversationListUpdate{replace_head=1, conversations=2}}
         const update = Buffer.concat([
@@ -607,6 +609,7 @@ export function createConversationService({
         return unary(res, reportViewingResponse());
 
       case "StreamPromptComparison":
+        res.socket?.setNoDelay?.(true);
         res.writeHead(200, streamHeaders);
         return res.end(endFrame());
 
