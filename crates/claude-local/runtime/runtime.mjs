@@ -546,14 +546,24 @@ const COWORK_ACCESS_FEATURES = new Set([
   "cowork_watch_record",
 ]);
 
+const CLOUD_ONLY_BRIDGE_ACCESS_FEATURES = new Set([
+  "dramatic_shrimp",
+  "marble_heron",
+]);
+
 function isCloudOnlyFrameArtifactFeature(name) {
   return name === "cobalt_plinth" || name.startsWith("cobalt_plinth_");
 }
 
+function isCloudOnlyLocalBlockedFeature(name) {
+  return isCloudOnlyFrameArtifactFeature(name) || CLOUD_ONLY_BRIDGE_ACCESS_FEATURES.has(name);
+}
+
 /**
  * 解锁免费账号录制模板（如 2026-11-17 的 a4ced7f85b）中按套餐屏蔽的本地可用功能，
- * 同时关闭需要 Anthropic 云端 Frame 托管服务的 `cobalt_plinth*`（避免 Code 会话向模型
- * 暴露无法在本地无账号模式发布的云端 `Artifact` 工具）。
+ * 同时关闭需要 Anthropic 云端后端的 `cobalt_plinth*`（云端 Frame Artifacts）与
+ * `dramatic_shrimp` / `marble_heron`（云端 wss://bridge.claudeusercontent.com 远程设备桥接，
+ * 无官方账号时会每 30 秒触发 401 重连并驱逐本地 OAuth Token 缓存）。
  *
  * 仅原地更新已有的 `features` 条目，不在无模板的合成空表里凭空造条目；
  * 其余云端专属能力（Remote Control / Routines / Fast Mode 等）保持原状态。
@@ -563,7 +573,7 @@ export function normalizeCurrentUserAccess(access, config) {
   const features = access.features.map((entry) => {
     if (!isRecord(entry) || typeof entry.feature !== "string") return entry;
     const name = entry.feature;
-    if (isCloudOnlyFrameArtifactFeature(name) && entry.status === "available") {
+    if (isCloudOnlyLocalBlockedFeature(name) && entry.status === "available") {
       return { ...entry, status: "blocked_by_platform" };
     }
     if (entry.status === "blocked_by_org_tier") {
@@ -667,6 +677,8 @@ export const LOCAL_SETTINGS_KEYS = [
   "userSettings",
   "memoryData",
   "privacyConsents",
+  "banners",
+  "dismissedFlags",
 ];
 
 const UNSAFE_JSON_KEYS = new Set(["__proto__", "constructor", "prototype"]);

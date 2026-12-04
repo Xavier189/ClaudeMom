@@ -5,7 +5,7 @@ const MAX_ARCHIVE_BYTES = 2 * 1024 * 1024 * 1024;
 const MAX_HEADER_BYTES = 64 * 1024 * 1024;
 const MAX_RESOURCE_BYTES = 64 * 1024 * 1024;
 const MAX_UNPACKED_ENTRIES = 100_000;
-const PUBLIC_ROOTS = ["assets/", "audio/", "i18n/", "images/"];
+const PUBLIC_ROOTS = ["assets/", "audio/", "i18n/", "images/", "monaco-workers/"];
 const PUBLIC_FILES = new Set([
   "client-shell-v1.html",
   "favicon-internal.ico",
