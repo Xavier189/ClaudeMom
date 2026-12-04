@@ -578,12 +578,20 @@ const LOCAL_SETTINGS = {
   userSettings: {},
   memoryData: {},
   privacyConsents: {},
+  banners: {},
+  dismissedFlags: {},
 };
 let DEVICE_ROW = null; // Code 模式注册的设备行 {id, k, ...}
 const stateStore = createStateStore(STATE_FILE, CONV_STATE, NOTIFICATION_SETTINGS, (warning) => {
   persistenceWarning = warning;
   console.error(warning);
 }, INSTALLED_PLUGINS, CONNECTORS, PROJECTS, LOCAL_SETTINGS);
+if (LOCAL_SETTINGS.accountSettings?.dismissed_claudeai_banners_delta) {
+  LOCAL_SETTINGS.accountSettings = mergeSettingsPatch(LOCAL_SETTINGS.accountSettings, {
+    dismissed_claudeai_banners_delta: LOCAL_SETTINGS.accountSettings.dismissed_claudeai_banners_delta,
+  });
+  stateStore.flush();
+}
 const projectApi = createProjectApi({
   projects: PROJECTS,
   // 项目知识的正文和上传的文件放在状态文件旁边，不进状态文件。
@@ -767,7 +775,7 @@ const LOCAL_MEMBERSHIP_ID = "11111111-2222-4333-8444-555555555556";
 
 function effectiveOrg() {
   const saved = LOCAL_SETTINGS.orgSettings || {};
-  return {
+  const merged = {
     ...ORG,
     ...saved,
     settings: {
@@ -775,6 +783,54 @@ function effectiveOrg() {
       ...(saved.settings && typeof saved.settings === "object" ? saved.settings : {}),
     },
   };
+  const dismissedFlags = LOCAL_SETTINGS.dismissedFlags;
+  if (Array.isArray(merged.flags) && dismissedFlags && typeof dismissedFlags === "object") {
+    merged.flags = merged.flags.filter((flag) => {
+      const key = typeof flag === "string" ? flag : (flag?.type || flag?.flag_type);
+      return !(typeof key === "string" && Object.hasOwn(dismissedFlags, key));
+    });
+  }
+  return merged;
+}
+
+function applyDismissedBannerDelta(existing, delta) {
+  const byId = new Map();
+  if (Array.isArray(existing)) {
+    for (const item of existing) {
+      if (typeof item === "string" && item) {
+        byId.set(item, { banner_id: item, dismissed_at: now() });
+      } else if (item && typeof item === "object" && typeof item.banner_id === "string" && item.banner_id) {
+        byId.set(item.banner_id, {
+          ...item,
+          banner_id: item.banner_id,
+          dismissed_at: typeof item.dismissed_at === "string" ? item.dismissed_at : now(),
+        });
+      }
+    }
+  }
+  if (delta && typeof delta === "object" && !Array.isArray(delta)) {
+    if (Array.isArray(delta.remove)) {
+      for (const item of delta.remove) {
+        const id = typeof item === "string" ? item : item?.banner_id;
+        if (typeof id === "string" && id) byId.delete(id);
+      }
+    }
+    if (Array.isArray(delta.add)) {
+      for (const item of delta.add) {
+        if (typeof item === "string" && item) {
+          byId.set(item, { banner_id: item, dismissed_at: now() });
+        } else if (item && typeof item === "object" && typeof item.banner_id === "string" && item.banner_id) {
+          byId.set(item.banner_id, {
+            ...item,
+            banner_id: item.banner_id,
+            dismissed_at: typeof item.dismissed_at === "string" ? item.dismissed_at : now(),
+          });
+        }
+      }
+    }
+  }
+  const entries = [...byId.values()];
+  return entries.length > 512 ? entries.slice(-512) : entries;
 }
 
 function effectiveAccountSettings(base = {}) {
@@ -785,6 +841,13 @@ function effectiveAccountSettings(base = {}) {
     ...ACCOUNT.settings,
     ...saved,
   };
+  if (merged.dismissed_claudeai_banners_delta && typeof merged.dismissed_claudeai_banners_delta === "object") {
+    merged.dismissed_claudeai_banners = applyDismissedBannerDelta(
+      merged.dismissed_claudeai_banners,
+      merged.dismissed_claudeai_banners_delta,
+    );
+  }
+  delete merged.dismissed_claudeai_banners_delta;
   const baseMcp = baseObj.enabled_mcp_tools && typeof baseObj.enabled_mcp_tools === "object" ? baseObj.enabled_mcp_tools : {};
   const acctMcp = ACCOUNT.settings?.enabled_mcp_tools && typeof ACCOUNT.settings.enabled_mcp_tools === "object" ? ACCOUNT.settings.enabled_mcp_tools : {};
   const savedMcp = saved.enabled_mcp_tools && typeof saved.enabled_mcp_tools === "object" ? saved.enabled_mcp_tools : {};
@@ -811,7 +874,9 @@ function mergeSettingsPatch(target, patch) {
   const clean = sanitizeJsonValue(patch);
   if (!clean || typeof clean !== "object" || Array.isArray(clean)) return target;
   const next = { ...target };
+  const bannerDelta = clean.dismissed_claudeai_banners_delta;
   for (const [key, value] of Object.entries(clean)) {
+    if (key === "dismissed_claudeai_banners_delta") continue;
     if (value && typeof value === "object" && !Array.isArray(value) &&
         ["enabled_mcp_tools", "features_viewed", "entries", "settings"].includes(key)) {
       const prev = next[key] && typeof next[key] === "object" && !Array.isArray(next[key]) ? next[key] : {};
@@ -826,6 +891,11 @@ function mergeSettingsPatch(target, patch) {
       next[key] = value;
     }
   }
+  if (bannerDelta && typeof bannerDelta === "object" && !Array.isArray(bannerDelta)) {
+    next.dismissed_claudeai_banners = applyDismissedBannerDelta(next.dismissed_claudeai_banners, bannerDelta);
+  }
+  // 客户端校验返回结果里不能残留 dismissed_claudeai_banners_delta，否则抛 UnconfirmedBannerDismissalError 导致每次重启重弹提示。
+  delete next.dismissed_claudeai_banners_delta;
   return next;
 }
 
@@ -1770,7 +1840,7 @@ function forcedDesktopFeature(value) {
       for (const id of ["17519066", "3990395613", "2464731750", "1310399734", "1856403889", "3868149774", "4137635339"]) {
         features[id] = forcedDesktopFeature(runtime.cowork);
       }
-      for (const id of ["2486083521", "36693946"]) {
+      for (const id of ["2486083521", "36693946", "2461748452"]) {
         features[id] = forcedDesktopFeature(runtime.computerUse);
       }
       // 4293378213（shouldAnnounceBridgeComputerUse）仅用于云端 wss://bridge.claudeusercontent.com 设备桥接，
@@ -1802,6 +1872,60 @@ function forcedDesktopFeature(value) {
   // 账户页会直接读取 reasons.length；本地后端不开放账号删除。
   if (method === "GET" && p === "/api/account/deletion-allowed") {
     return json(res, { deletable: false, reasons: [], display_message: null });
+  }
+  // Claude Desktop 删除 Cowork / Code 会话时会向 session_deletions 上报 request_id，
+  // 校验响应 JSON 必须回显同 request_id 才确认 ack，否则每 60 秒无限重试。
+  if (method === "POST" && /^\/api\/account\/(?:cowork|claude_code_desktop)\/session_deletions$/.test(p)) {
+    return readBody(req, (raw) => {
+      const body = sanitizeJsonValue(decodeJsonBody(req, raw)) || {};
+      const requestId = typeof body.request_id === "string" ? body.request_id : "";
+      return json(res, { request_id: requestId, status: "acknowledged" });
+    });
+  }
+  // 持久化横幅/新功能提示关闭状态与曝光计数（避免重启后重复弹出「浏览器工具可用」等提示）。
+  if (method === "GET" && p === "/api/banners") {
+    return json(res, LOCAL_SETTINGS.banners || {});
+  }
+  const bannerAction = p.match(/^\/api\/banners\/([^/]+)\/(dismiss|views\/increment)$/);
+  if (bannerAction && method === "POST") {
+    let bannerId = "";
+    try { bannerId = decodeURIComponent(bannerAction[1]); } catch {}
+    if (!bannerId || bannerId.length > 200 || ["__proto__", "constructor", "prototype"].includes(bannerId)) {
+      return json(res, { error: "Invalid banner id" }, 400);
+    }
+    const banners = LOCAL_SETTINGS.banners && typeof LOCAL_SETTINGS.banners === "object"
+      ? { ...LOCAL_SETTINGS.banners }
+      : {};
+    const prev = Object.hasOwn(banners, bannerId) && banners[bannerId] && typeof banners[bannerId] === "object"
+      ? banners[bannerId]
+      : {};
+    const nextEntry = bannerAction[2] === "dismiss"
+      ? { ...prev, dismissed_at: now() }
+      : { ...prev, views: (Number.isFinite(Number(prev.views)) ? Number(prev.views) : 0) + 1 };
+    banners[bannerId] = nextEntry;
+    const keys = Object.keys(banners);
+    if (keys.length > 512) {
+      for (const stale of keys.slice(0, keys.length - 512)) delete banners[stale];
+    }
+    LOCAL_SETTINGS.banners = banners;
+    stateStore.flush();
+    return json(res, nextEntry);
+  }
+  const flagDismiss = p.match(/^\/api\/organizations\/[^/]+\/flags\/([^/]+)\/dismiss$/);
+  if (flagDismiss && method === "POST") {
+    let flagType = "";
+    try { flagType = decodeURIComponent(flagDismiss[1]); } catch {}
+    if (!flagType || flagType.length > 200 || ["__proto__", "constructor", "prototype"].includes(flagType)) {
+      return json(res, { error: "Invalid flag type" }, 400);
+    }
+    const dismissedAt = now();
+    LOCAL_SETTINGS.dismissedFlags = {
+      ...(LOCAL_SETTINGS.dismissedFlags || {}),
+      [flagType]: dismissedAt,
+    };
+    resolvedBootstrapCache = undefined;
+    stateStore.flush();
+    return json(res, { dismissed: true, flag_type: flagType, dismissed_at: dismissedAt });
   }
   if (method === "GET" && p === "/api/auth/trusted_devices") {
     return json(res, { devices: [] });
@@ -3447,6 +3571,7 @@ function handle(req, res, hostHeader) {
       url.pathname.startsWith("/audio/") ||
       url.pathname.startsWith("/i18n/") && !runtime.localization ||
       url.pathname.startsWith("/images/") ||
+      url.pathname.startsWith("/monaco-workers/") ||
       ["/client-shell-v1.html", "/favicon-internal.ico", "/favicon-staging.ico", "/favicon.ico",
         "/frame-connect.html", "/frame-manage.html", "/frame-shell.html", "/scc.json",
         "/third-party-notices.txt"].includes(url.pathname)
@@ -3459,6 +3584,7 @@ function handle(req, res, hostHeader) {
         pathname.startsWith("/audio/") ||
         pathname.startsWith("/i18n/") && !runtime.localization ||
         pathname.startsWith("/images/") ||
+        pathname.startsWith("/monaco-workers/") ||
         ["/client-shell-v1.html", "/favicon-internal.ico", "/favicon-staging.ico", "/favicon.ico",
           "/frame-connect.html", "/frame-manage.html", "/frame-shell.html", "/scc.json",
           "/third-party-notices.txt"].includes(pathname)

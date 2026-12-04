@@ -2088,7 +2088,7 @@ test("free-tier recorded templates unlock local user access features and v6 desk
     const desktop = (await request(defaultInstance, "/api/desktop/features", { host: "claude.ai" })).json.features;
     for (const id of [
       "17519066", "3990395613", "2464731750", "1310399734", "1856403889", "3868149774", "4137635339",
-      "2486083521", "36693946",
+      "2486083521", "36693946", "2461748452",
       "4219913589", "2812812313", "1463346175",
       "3035426859", "3596818853", "34744562",
       "2371478310",
@@ -2127,7 +2127,7 @@ test("free-tier recorded templates unlock local user access features and v6 desk
     const desktop = (await request(disabledInstance, "/api/desktop/features", { host: "claude.ai" })).json.features;
     for (const id of [
       "17519066", "3990395613", "2464731750", "1310399734", "1856403889", "3868149774", "4137635339",
-      "4293378213", "2486083521", "36693946",
+      "4293378213", "2486083521", "36693946", "2461748452",
     ]) {
       assert.equal(desktop[id].on, false, id);
       assert.equal(desktop[id].value, false, id);
@@ -2142,6 +2142,19 @@ test("free-tier recorded templates unlock local user access features and v6 desk
 
   // 无模板的合成空表不会被凭空注入条目
   assert.deepEqual(normalizeCurrentUserAccess({ features: [] }, runtimeConfig({})).features, []);
+  // 云端 bridge 远程控制门控（dramatic_shrimp / marble_heron）在无账号本地模式下必须屏蔽，防止 wss://bridge.claudeusercontent.com 401 重连风暴
+  const blockedBridge = normalizeCurrentUserAccess({
+    features: [
+      { feature: "dramatic_shrimp", status: "available" },
+      { feature: "marble_heron", status: "available" },
+      { feature: "cobalt_plinth", status: "available" },
+      { feature: "cowork", status: "blocked_by_org_tier" },
+    ],
+  }, runtimeConfig({ CLAUDE_LOCAL_COWORK: "1" })).features;
+  assert.equal(statusOf(blockedBridge, "dramatic_shrimp"), "blocked_by_platform");
+  assert.equal(statusOf(blockedBridge, "marble_heron"), "blocked_by_platform");
+  assert.equal(statusOf(blockedBridge, "cobalt_plinth"), "blocked_by_platform");
+  assert.equal(statusOf(blockedBridge, "cowork"), "available");
 });
 
 test("gateway stream parser separates thinking deltas from answer text in SSE and JSON", () => {
@@ -2847,5 +2860,130 @@ test("built-in browser PreviewBlocklist policy endpoints return valid category0 
     });
   } finally {
     await stop(instance);
+  }
+});
+
+test("Claude 18.35363 compat: serves monaco-workers, acks session_deletions, and persists banner/flag dismissals", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "claude-local-compat-18-"));
+  const resDir = path.join(dir, "resources");
+  const stateFile = path.join(dir, "conversations.json");
+  fs.mkdirSync(resDir, { recursive: true });
+  writeAsar(resDir, {
+    "index.html": '<!doctype html><html data-build-id="compat-18"><head></head><body>ok</body></html>',
+    "monaco-workers/editor.worker.js": "self.onmessage=()=>{};//editor",
+    "monaco-workers/json.worker.js": "self.onmessage=()=>{};//json",
+  });
+  // 预置一份被旧版遗留 dismissed_claudeai_banners_delta 污染的状态文件，验证启动即自愈
+  fs.writeFileSync(stateFile, JSON.stringify({
+    version: 1,
+    conversations: [],
+    notifications: [],
+    localSettings: {
+      accountSettings: {
+        dismissed_claudeai_banners: [
+          { banner_id: "old_banner", dismissed_at: "2026-11-22T00:00:00.000Z" },
+        ],
+        dismissed_claudeai_banners_delta: {
+          add: [{ banner_id: "stale_delta_banner", dismissed_at: "2026-11-26T00:00:00.000Z" }],
+          remove: [],
+        },
+      },
+    },
+  }));
+
+  const env = {
+    CLAUDE_LOCAL_DESKTOP_RESOURCES: resDir,
+    CLAUDE_LOCAL_STATE_FILE: stateFile,
+  };
+  let instance = await start(env);
+  try {
+    // 1. monaco-workers 通过主站与 CDN 都能从本机 ASAR 命中
+    const workerMain = await request(instance, "/monaco-workers/editor.worker.js", { host: "claude.ai" });
+    assert.equal(workerMain.status, 200);
+    assert.equal(workerMain.bytes.toString("utf8"), "self.onmessage=()=>{};//editor");
+    const workerCdn = await request(instance, "/claude-ai/v2/monaco-workers/json.worker.js", { host: "assets-proxy.anthropic.com" });
+    assert.equal(workerCdn.status, 200);
+    assert.equal(workerCdn.bytes.toString("utf8"), "self.onmessage=()=>{};//json");
+
+    // 2. cowork / code session_deletions 回显 request_id 确认 ack
+    const delId1 = crypto.randomUUID();
+    const delCowork = await request(instance, "/api/account/cowork/session_deletions", {
+      host: "claude.ai",
+      method: "POST",
+      body: { request_id: delId1, session_id: "local_test", deleted_at: new Date().toISOString(), inference_log_ids: [] },
+    });
+    assert.equal(delCowork.status, 200);
+    assert.equal(delCowork.json.request_id, delId1);
+
+    const delId2 = crypto.randomUUID();
+    const delCode = await request(instance, "/api/account/claude_code_desktop/session_deletions", {
+      host: "claude.ai",
+      method: "POST",
+      body: { request_id: delId2, session_id: "local_code", deleted_at: new Date().toISOString(), inference_log_ids: [] },
+    });
+    assert.equal(delCode.status, 200);
+    assert.equal(delCode.json.request_id, delId2);
+
+    // 3. dismissed_claudeai_banners_delta 合并生效且绝不回传 delta（否则前端抛 UnconfirmedBannerDismissalError）
+    const patchRes = await request(instance, "/api/account/settings", {
+      host: "claude.ai",
+      method: "PATCH",
+      body: {
+        dismissed_claudeai_banners_delta: {
+          add: [{ banner_id: "browser_tools_nux", dismissed_at: "2026-12-04T01:00:00.000Z" }],
+          remove: ["old_banner"],
+        },
+      },
+    });
+    assert.equal(patchRes.status, 200);
+    assert.equal(patchRes.json.settings.dismissed_claudeai_banners_delta, undefined);
+    const ids = patchRes.json.settings.dismissed_claudeai_banners.map((b) => b.banner_id);
+    assert.deepEqual(ids.sort(), ["browser_tools_nux", "stale_delta_banner"]);
+
+    // 4. /api/banners dismiss 与 views/increment + /flags/:type/dismiss 持久化
+    const dismissRes = await request(instance, "/api/banners/noble_quasar_4_abc/dismiss", {
+      host: "claude.ai",
+      method: "POST",
+    });
+    assert.equal(dismissRes.status, 200);
+    assert.equal(typeof dismissRes.json.dismissed_at, "string");
+
+    const view1 = await request(instance, "/api/banners/clever_sunbeam_seen/views/increment", {
+      host: "claude.ai",
+      method: "POST",
+    });
+    const view2 = await request(instance, "/api/banners/clever_sunbeam_seen/views/increment", {
+      host: "claude.ai",
+      method: "POST",
+    });
+    assert.equal(view1.json.views, 1);
+    assert.equal(view2.json.views, 2);
+
+    const flagRes = await request(instance, "/api/organizations/local/flags/browser_tools_intro/dismiss", {
+      host: "claude.ai",
+      method: "POST",
+    });
+    assert.equal(flagRes.status, 200);
+    assert.equal(flagRes.json.dismissed, true);
+  } finally {
+    await stop(instance);
+  }
+
+  // 5. 重启代理后，全部 banner / delta / flag 关闭记录依然持久化保留
+  instance = await start(env);
+  try {
+    const banners = await request(instance, "/api/banners", { host: "claude.ai" });
+    assert.equal(banners.status, 200);
+    assert.equal(typeof banners.json.noble_quasar_4_abc?.dismissed_at, "string");
+    assert.equal(banners.json.clever_sunbeam_seen?.views, 2);
+
+    const accountSettings = await request(instance, "/api/account/settings", { host: "claude.ai" });
+    assert.equal(accountSettings.status, 200);
+    assert.equal(accountSettings.json.dismissed_claudeai_banners_delta, undefined);
+    const persistedIds = accountSettings.json.dismissed_claudeai_banners.map((b) => b.banner_id).sort();
+    assert.deepEqual(persistedIds, ["browser_tools_nux", "stale_delta_banner"]);
+  } finally {
+    await stop(instance);
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
