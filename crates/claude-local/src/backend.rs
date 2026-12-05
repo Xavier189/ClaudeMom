@@ -19,8 +19,10 @@ use crate::host::{Upstream, host};
 use crate::settings::ClaudeLocalSettings;
 
 const HEALTH_PATH: &str = "/__codex_claude_local/health";
+const REMOTE_INFO_PATH: &str = "/__codex_claude_local/remote";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const START_TIMEOUT: Duration = Duration::from_secs(12);
+const DICTATION_PREPARE_TIMEOUT: Duration = Duration::from_secs(90);
 static OPERATION: Mutex<()> = Mutex::new(());
 
 // 录制版模板（每个前端版本一组，脱敏后的接口数据 + 同一次录制的页面外壳）：由 build.rs 从
@@ -71,12 +73,32 @@ const ASSETS: &[(&str, &[u8])] = &[
         include_bytes!("../runtime/runtime.mjs"),
     ),
     (
+        "responses.mjs",
+        include_bytes!("../runtime/responses.mjs"),
+    ),
+    (
+        "gateway.mjs",
+        include_bytes!("../runtime/gateway.mjs"),
+    ),
+    (
         "official-assets.mjs",
         include_bytes!("../runtime/official-assets.mjs"),
     ),
     (
         "extensions.mjs",
         include_bytes!("../runtime/extensions.mjs"),
+    ),
+    (
+        "page-api.mjs",
+        include_bytes!("../runtime/page-api.mjs"),
+    ),
+    (
+        "ext-backend.mjs",
+        include_bytes!("../runtime/ext-backend.mjs"),
+    ),
+    (
+        "ext-backend-runner.mjs",
+        include_bytes!("../runtime/ext-backend-runner.mjs"),
     ),
     (
         "conversation-service.mjs",
@@ -109,6 +131,22 @@ const ASSETS: &[(&str, &[u8])] = &[
     (
         "session-handoff.mjs",
         include_bytes!("../runtime/session-handoff.mjs"),
+    ),
+    (
+        "skills.mjs",
+        include_bytes!("../runtime/skills.mjs"),
+    ),
+    (
+        "artifacts.mjs",
+        include_bytes!("../runtime/artifacts.mjs"),
+    ),
+    (
+        "remote-bridge.mjs",
+        include_bytes!("../runtime/remote-bridge.mjs"),
+    ),
+    (
+        "remote-ui.html",
+        include_bytes!("../runtime/remote-ui.html"),
     ),
     (
         "demo/index.html",
@@ -180,6 +218,7 @@ struct BackendRuntime {
     instance_id: String,
     config_hash: String,
     auto_recovered: bool,
+    gateway_token: String,
 }
 
 fn runtime_slot() -> &'static Mutex<Option<BackendRuntime>> {
@@ -192,7 +231,7 @@ pub(crate) fn root_dir() -> PathBuf {
 }
 
 fn home_dir() -> PathBuf {
-    directories::BaseDirs::new()
+    crate::user_dirs::BaseDirs::new()
         .map(|base| base.home_dir().to_path_buf())
         .unwrap_or_default()
 }
@@ -290,7 +329,7 @@ fn full_code_dir(root: &Path) -> PathBuf {
 }
 
 fn shared_full_code_dir() -> Option<PathBuf> {
-    directories::BaseDirs::new()
+    crate::user_dirs::BaseDirs::new()
         .map(|dirs| dirs.home_dir().join(".claude-desktop-local").join("claude-code"))
 }
 
@@ -1093,6 +1132,69 @@ fn launched_by_us(token: &str, port: u16) -> bool {
     token == proxy_flag(port) || token == gateway_flag(port)
 }
 
+/// 进程是否已经由本程序或同源宿主（ClaudeMom / Codex++）接管启动。
+fn is_managed_desktop_token(token: &str) -> bool {
+    token.starts_with("--proxy-server=http://127.0.0.1:")
+        || token.starts_with("--claude-mom-gateway=http://127.0.0.1:")
+}
+
+/// 进程列表里是否已经有任一经本地代理接管的 Claude Desktop 实例。
+fn has_managed_desktop(listing: &str) -> bool {
+    listing
+        .lines()
+        .any(|line| line.split_whitespace().any(is_managed_desktop_token))
+}
+
+/// 从 `desktop_process_listing()` 中挑出未带本机代理参数的 Claude Desktop 主进程 PID：
+/// 过滤掉 Electron 子进程（`--type=renderer/gpu-process/utility/...`）和已接管实例。
+fn unmanaged_desktop_pids(listing: &str) -> Vec<u32> {
+    listing
+        .lines()
+        .filter_map(|line| {
+            let (pid, command) = line.trim().split_once(' ')?;
+            let tokens: Vec<&str> = command.split_whitespace().collect();
+            if tokens.iter().any(|token| token.starts_with("--type=")) {
+                return None;
+            }
+            if tokens.iter().any(|token| is_managed_desktop_token(token)) {
+                return None;
+            }
+            pid.trim().parse().ok()
+        })
+        .collect()
+}
+
+/// 仅发优雅退出信号给指定主进程（绝不强制 SIGKILL，避免误杀未保存对话），返回是否在超时内全部退出。
+fn gracefully_close_desktop_pids(pids: &[u32], timeout: Duration) -> Result<bool> {
+    if pids.is_empty() {
+        return Ok(true);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        for pid in pids {
+            let _ = Command::new("/bin/kill")
+                .args(["-TERM", &pid.to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+    }
+    #[cfg(windows)]
+    {
+        for pid in pids {
+            crate::winproc::request_process_close(*pid);
+        }
+    }
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if claude_processes()?.is_empty() {
+            return Ok(true);
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    Ok(claude_processes()?.is_empty())
+}
+
 /// 进程列表里有没有本程序在这个端口上启动的 Claude（`--proxy-server` 或第三方模式的标记）：
 /// 逐行、按空白切分，整词等于完整标志才算。
 fn processes_use_proxy(processes: &str, port: u16) -> bool {
@@ -1244,6 +1346,13 @@ fn claude_processes() -> Result<String> {
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     Ok(String::new())
+}
+
+/// 当前用户的 Claude Desktop 进程清单，每行 `{pid} {命令行}`，含 Electron 子进程（`--type=`）
+/// 和补丁副本这类同名进程，按命令行自行区分。给宿主的「自动接管」用：它要认出用户自己开的
+/// 官方 Claude（没有 `--proxy-server=http://127.0.0.1:<port>`），退出后再经本地服务重开。
+pub fn desktop_process_listing() -> Result<String> {
+    claude_processes()
 }
 
 #[cfg(target_os = "macos")]
@@ -1593,10 +1702,13 @@ fn config_hash(config: &ClaudeLocalSettings) -> String {
 }
 
 fn hash_with_desktop(config: &ClaudeLocalSettings, upstream: Value, desktop: Option<(u64, u128)>) -> String {
+    // auto_takeover 只控制宿主后台守护线程，不影响运行中的代理与 Claude Desktop，切换后无需提示重启。
+    let mut normalized = config.clone();
+    normalized.auto_takeover = false;
     format!(
         "{:x}",
         Sha256::digest(
-            serde_json::to_vec(&(config, upstream, assets_digest(), desktop)).unwrap_or_default()
+            serde_json::to_vec(&(&normalized, upstream, assets_digest(), desktop)).unwrap_or_default()
         )
     )
 }
@@ -1813,6 +1925,47 @@ fn read_health(port: u16) -> Result<Value> {
     Ok(serde_json::from_slice(&bytes[header_end + 4..])?)
 }
 
+/// 读取当前运行中本地服务的手机遥控配对信息（端口、一次性配对链接、在线环境与会话列表）。
+pub fn remote_info() -> Result<Value> {
+    let info = {
+        let mut slot = runtime_slot()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(runtime) = slot.as_mut() else {
+            return Ok(json!({ "enabled": false, "running": false }));
+        };
+        if runtime.child.try_wait().ok().flatten().is_some() {
+            slot.take();
+            return Ok(json!({ "enabled": false, "running": false }));
+        }
+        (runtime.port, runtime.gateway_token.clone())
+    };
+    let (port, token) = info;
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&address, Duration::from_millis(500))?;
+    stream.set_read_timeout(Some(Duration::from_millis(1200)))?;
+    stream.set_write_timeout(Some(Duration::from_millis(700)))?;
+    write!(
+        stream,
+        "GET {REMOTE_INFO_PATH} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+    )?;
+    let mut bytes = Vec::new();
+    stream.take(64 * 1024).read_to_end(&mut bytes)?;
+    let header_end = bytes
+        .windows(4)
+        .position(|part| part == b"\r\n\r\n")
+        .context("手机遥控状态响应不完整")?;
+    ensure!(
+        bytes.starts_with(b"HTTP/1.1 200 ") || bytes.starts_with(b"HTTP/1.0 200 "),
+        "手机遥控状态异常"
+    );
+    let mut value: Value = serde_json::from_slice(&bytes[header_end + 4..])?;
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert("running".into(), Value::Bool(true));
+    }
+    Ok(value)
+}
+
 fn runtime_status() -> Option<(u16, String, String, Value)> {
     let mut slot = runtime_slot()
         .lock()
@@ -2004,6 +2157,13 @@ fn wait_backend_ready(
 fn prepare_dictation(root: &Path, node: &Path) -> Result<()> {
     let cache = root.join(".cache");
     private_dir(&cache)?;
+    let upstream_proxy = upstream_web_proxy();
+    let node_supports_env_proxy = upstream_proxy.is_some()
+        && probe(
+            hidden_command(node).args(["--use-env-proxy", "-e", "process.exit(0)"]),
+            PROBE_TIMEOUT,
+        )
+        .is_ok_and(|(success, _)| success);
     // 各 profile 组的 electron 缓存目录都要试（Windows 可能 classic + MSIX 多组）；
     // 只取已存在的，都不存在就用主集合的那份保持原语义。
     let sets = profile_sets();
@@ -2019,30 +2179,38 @@ fn prepare_dictation(root: &Path, node: &Path) -> Result<()> {
     }
     let mut last_error = None;
     for electron_cache in electron_caches {
-        let drain = probe(
-            hidden_command(node)
-                .arg(root.join("scripts/patch-dictation-drain.mjs"))
-                .args(["--apply", "--cache-dir"])
-                .arg(&cache)
-                .arg("--electron-cache-dir")
-                .arg(&electron_cache)
-                .env("CLAUDE_LOCAL_MODE", "mock"),
-            Duration::from_secs(20),
+        let mut drain_command = hidden_command(node);
+        set_node_proxy_environment(
+            &mut drain_command,
+            upstream_proxy.as_deref(),
+            node_supports_env_proxy,
         );
-        let code = "const m=await import(process.argv[1]);m.applyStartupPatches({cacheDir:process.argv[2],electronCacheDir:process.argv[3]});";
-        let start = probe(
-            hidden_command(node)
-                .args(["--input-type=module", "-e", code])
-                .arg(
-                    url::Url::from_file_path(root.join("scripts/patch-dictation-start.mjs"))
-                        .map_err(|_| anyhow::anyhow!("听写资源路径无效"))?
-                        .as_str(),
-                )
-                .arg(&cache)
-                .arg(&electron_cache)
-                .env("CLAUDE_LOCAL_MODE", "mock"),
-            Duration::from_secs(20),
+        drain_command
+            .arg(root.join("scripts/patch-dictation-drain.mjs"))
+            .args(["--apply", "--cache-dir"])
+            .arg(&cache)
+            .arg("--electron-cache-dir")
+            .arg(&electron_cache)
+            .env("CLAUDE_LOCAL_MODE", "mock");
+        let drain = probe(&mut drain_command, DICTATION_PREPARE_TIMEOUT);
+        let code = "const m=await import(process.argv[1]);await m.applyStartupPatches({cacheDir:process.argv[2],electronCacheDir:process.argv[3]});";
+        let mut command = hidden_command(node);
+        set_node_proxy_environment(
+            &mut command,
+            upstream_proxy.as_deref(),
+            node_supports_env_proxy,
         );
+        command
+            .args(["--input-type=module", "-e", code])
+            .arg(
+                url::Url::from_file_path(root.join("scripts/patch-dictation-start.mjs"))
+                    .map_err(|_| anyhow::anyhow!("听写资源路径无效"))?
+                    .as_str(),
+            )
+            .arg(&cache)
+            .arg(&electron_cache)
+            .env("CLAUDE_LOCAL_MODE", "mock");
+        let start = probe(&mut command, DICTATION_PREPARE_TIMEOUT);
         if drain.is_ok_and(|(success, _)| success) && start.is_ok_and(|(success, _)| success) {
             write_private(&root.join("compatibility-warning.txt"), b"")?;
             return Ok(());
@@ -2054,6 +2222,15 @@ fn prepare_dictation(root: &Path, node: &Path) -> Result<()> {
         last_error.unwrap_or_default().as_bytes(),
     )?;
     Ok(())
+}
+
+fn set_node_proxy_environment(command: &mut Command, proxy: Option<&str>, use_env_proxy: bool) {
+    if let Some(proxy) = proxy {
+        command.env("HTTP_PROXY", proxy).env("HTTPS_PROXY", proxy);
+    }
+    if use_env_proxy {
+        command.arg("--use-env-proxy");
+    }
 }
 
 fn start_backend(
@@ -2074,6 +2251,8 @@ fn start_backend(
     if config.voice_input {
         host().prepare_dictation_service()?;
     }
+    // 注入计划在本地服务起来之前备好：页面一加载就要用。
+    crate::extensions::refresh_page_plan();
     let instance = uuid::Uuid::new_v4().to_string();
     let ready_file = root.join("ready.json");
     let log_path = root.join("proxy.log");
@@ -2107,6 +2286,7 @@ fn start_backend(
             desktop_resources(&source_app()),
         )
         .env("CLAUDE_LOCAL_GATEWAY_URL", &upstream.root)
+        .env("CLAUDE_LOCAL_GATEWAY_API_FORMAT", &upstream.api_format)
         .env("CLAUDE_LOCAL_GATEWAY_KEY", &upstream.token)
         .env("CLAUDE_LOCAL_GATEWAY_MODEL", &upstream.default_model)
         .env("CLAUDE_LOCAL_GATEWAY_SMALL_MODEL", &upstream.small_model)
@@ -2133,6 +2313,8 @@ fn start_backend(
         .env("CLAUDE_LOCAL_BUILTIN_EXTENSIONS_DIR", root.join(crate::extensions::BUILTIN_DIR))
         .env("CLAUDE_LOCAL_EXTENSIONS_DIR", root.join("extensions"))
         .env("CLAUDE_LOCAL_EXTENSIONS_STATE", root.join("extensions.json"))
+        .env("CLAUDE_LOCAL_PAGE_PLAN", root.join(crate::extensions::plan::PLAN_FILE))
+        .env("CLAUDE_LOCAL_PAGE_STATUS", root.join(crate::extensions::STATUS_FILE))
         .env("CLAUDE_LOCAL_VOICE_INPUT", flag(config.voice_input))
         .env("CLAUDE_LOCAL_COMPUTER_USE", flag(config.computer_use))
         .env("CLAUDE_LOCAL_BACKGROUND_MODE", flag(config.background_mode))
@@ -2143,9 +2325,19 @@ fn start_backend(
         .env("CLAUDE_LOCAL_HIDE_UNROUTED_MODELS", flag(config.hide_unrouted_models))
         .env("CLAUDE_LOCAL_DISPLAY_NAME", config.effective_display_name())
         .env("CLAUDE_LOCAL_EMAIL", config.effective_email())
-        .env("CLAUDE_LOCAL_PLAN", config.normalized_plan());
+        .env("CLAUDE_LOCAL_PLAN", config.normalized_plan())
+        .env("CLAUDE_LOCAL_REMOTE_CONTROL", flag(config.remote_control))
+        .env(
+            "CLAUDE_LOCAL_REMOTE_HOST",
+            if config.remote_control_lan { "0.0.0.0" } else { "127.0.0.1" },
+        )
+        .env("CLAUDE_LOCAL_REMOTE_PORT", config.remote_control_port.to_string());
     if let Some(dir) = recorded_data_dir() {
         command.env("CLAUDE_LOCAL_RECORDED_DIR", dir);
+    }
+    // 宿主自己托管拓展后台时，把它的凭据文件告诉本地服务：页面的后台调用转给宿主，同一个拓展只有一个后台实例。
+    if let Some(receipt) = host().extension_host_receipt() {
+        command.env("CLAUDE_LOCAL_EXT_HOST_RECEIPT", receipt);
     }
     command
         .stdin(Stdio::piped())
@@ -2165,6 +2357,7 @@ fn start_backend(
                 instance_id: instance,
                 config_hash: config_hash(config),
                 auto_recovered: false,
+                gateway_token: upstream.token.clone(),
             });
             Ok(port)
         }
@@ -3568,105 +3761,9 @@ pub fn perform(action: &str) -> Result<ClaudeLocalResult> {
             }
         }
         "launch" => {
-            ensure!(
-                source_supported(&source),
-                "未安装 Claude Desktop，请先安装官方应用"
-            );
-            ensure!(
-                claude_processes()?.is_empty(),
-                "Claude 正在运行，请先完全退出，再从这里启动以应用本地模式"
-            );
-            // 独立目录模式下先完成 CLI 资产/会话目录合并软链与 settings.json 合并，
-            // 让紧随其后的 session_sync 与 cli_import 立即基于统一的 `~/.claude/projects` 工作。
-            if config.enabled {
-                sync_host_code_settings(&root, &config)?;
-            }
-            if config.session_sync {
-                let sets = profile_sets();
-                let main = sets.first().context("无法定位 Claude 的 profile 目录")?;
-                match crate::session_sync::sync_sessions(
-                    &main.three_p.join("claude-code-sessions"),
-                    &[root.join("claude-code-3p"), home_dir().join(".claude")],
-                    &main.data.join("claude-code-sessions"),
-                    &full_mode_code_dirs(&root, &config),
-                    &root.join("backups/session-sync"),
-                ) {
-                    Ok(report) if report.to_full + report.to_three_p + report.updated > 0 => {
-                        sync_summary = format!(
-                            "已同步会话：3p→完整 {} 个，完整→3p {} 个，更新 {} 个。",
-                            report.to_full, report.to_three_p, report.updated
-                        );
-                    }
-                    Ok(_) => {}
-                    Err(error) => {
-                        let _ = crate::host::diagnostic(
-                            "claude_session_sync.launch_failed",
-                            serde_json::json!({"error": format!("{error:#}")}),
-                        );
-                    }
-                }
-            }
-            // 命令行建的会话登记进 Desktop 列表：从 Code 页签实际用的目录里找（共用时就是 ~/.claude）。
-            if config.enabled && config.import_cli_sessions {
-                let code_dir = if code_share_home(&config) { home_dir().join(".claude") } else { full_code_dir(&root) };
-                let sets = profile_sets();
-                if let Some(main) = sets.first() {
-                    let sessions = crate::cli_import::full_mode_sessions_dir(&main.data);
-                    match crate::cli_import::import_cli_sessions(&code_dir, &sessions) {
-                        Ok(report) if report.imported > 0 => {
-                            sync_summary.push_str(&format!("已把 {} 个命令行会话加进会话列表。", report.imported));
-                        }
-                        Ok(_) => {}
-                        Err(error) => {
-                            let _ = crate::host::diagnostic(
-                                "claude_local.import_cli_sessions_failed",
-                                serde_json::json!({"error": format!("{error:#}")}),
-                            );
-                        }
-                    }
-                }
-            }
-            if config.enabled {
-                install_assets(&root)?;
-                prepare_ca(&root)?;
-                // 第三方模式下 Claude 不经代理、不解密 HTTPS，证书用不上。
-                ensure!(
-                    config.three_p_mode || ca_trusted(&root, config.cowork),
-                    "请先点击“信任本地证书”，完成系统授权后再启动"
-                );
-                let node = node_runtime().context("未找到支持 fetch 和 WebSocket 的 Node.js")?;
-                if config.voice_input {
-                    prepare_dictation(&root, &node)?;
-                }
-                let upstream = host().prepare_upstream(&config)?;
-                sync_model_compact_windows(&root, &config, &upstream);
-                let port = start_backend(&root, &node, &config, &upstream, None)?;
-                if let Err(error) = launch_original(
-                    &source,
-                    &root,
-                    Some(port),
-                    config.localization,
-                    Some(&upstream),
-                    code_share_home(&config),
-                    config.three_p_mode,
-                    config.cowork,
-                ) {
-                    stop_backend();
-                    let _ = restore_real_profile(&profile_sets(), &root);
-                    return Err(error);
-                }
-                if config.three_p_mode {
-                    "已用第三方模式启动 Claude Desktop，推理走本地服务。".to_string()
-                } else {
-                    "已通过本地兼容服务启动原版 Claude Desktop。".to_string()
-                }
-            } else {
-                stop_backend();
-                // 切回 3p 前先恢复真实 profile（宿主重写 configLibrary 前，顺序不能反）。
-                restore_real_profile(&profile_sets(), &root)?;
-                host().launch_three_p(&source, &root, &config)?;
-                "已启动原版 Claude Desktop 的 3p 模式。".to_string()
-            }
+            let (msg, summary) = launch_claude_under_lock(&config, &root, &source)?;
+            sync_summary = summary;
+            msg
         }
         _ => unreachable!(),
     };
@@ -3685,6 +3782,218 @@ pub fn perform(action: &str) -> Result<ClaudeLocalResult> {
         status: status()?,
         message,
     })
+}
+
+/// 自动接管检查结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TakeoverOutcome {
+    /// 无需接管（功能未开、无外部原版 Claude、已由本地服务接管、或正在执行其它操作）。
+    Idle,
+    /// 检测到用户直接打开了官方 Claude，但前置条件尚未就绪，跳过接管不打扰用户。
+    NotReady { pids: Vec<u32>, reason: String },
+    /// 已将外部官方 Claude 优雅关闭并经本地服务重新拉起。
+    TakenOver { pids: Vec<u32>, message: String },
+}
+
+/// 后台轮询入口：发现用户直接启动的未接管官方 Claude Desktop 时，校验前置条件就绪后优雅关闭并重拉接管。
+/// `ignored_pids` 用于冷却期内跳过刚处理失败或前置未就绪的同一批 PID，避免死循环。
+pub fn try_takeover_unmanaged_desktop(ignored_pids: &[u32]) -> Result<TakeoverOutcome> {
+    if !platform_supported() {
+        return Ok(TakeoverOutcome::Idle);
+    }
+    let config = host().load_config()?;
+    if !config.auto_takeover || !config.enabled {
+        return Ok(TakeoverOutcome::Idle);
+    }
+    let listing = claude_processes()?;
+    if listing.is_empty() || has_managed_desktop(&listing) {
+        return Ok(TakeoverOutcome::Idle);
+    }
+    let pids = unmanaged_desktop_pids(&listing);
+    if pids.is_empty() || pids.iter().all(|pid| ignored_pids.contains(pid)) {
+        return Ok(TakeoverOutcome::Idle);
+    }
+    let Ok(_guard) = OPERATION.try_lock() else {
+        return Ok(TakeoverOutcome::Idle);
+    };
+
+    // 加锁后复查一次，避免与用户手点「启动/停止」竞态。
+    let config = host().load_config()?;
+    if !config.auto_takeover || !config.enabled {
+        return Ok(TakeoverOutcome::Idle);
+    }
+    let listing = claude_processes()?;
+    if listing.is_empty() || has_managed_desktop(&listing) {
+        return Ok(TakeoverOutcome::Idle);
+    }
+    let pids = unmanaged_desktop_pids(&listing);
+    if pids.is_empty() || pids.iter().all(|pid| ignored_pids.contains(pid)) {
+        return Ok(TakeoverOutcome::Idle);
+    }
+
+    let root = root_dir();
+    let source = source_app();
+    if !source_supported(&source) {
+        return Ok(TakeoverOutcome::NotReady {
+            pids,
+            reason: "未定位到 Claude Desktop 安装路径".into(),
+        });
+    }
+    if node_runtime().is_none() {
+        return Ok(TakeoverOutcome::NotReady {
+            pids,
+            reason: "未找到可用的 Node.js 运行时".into(),
+        });
+    }
+    match host().preview_upstream(&config) {
+        Ok(upstream) if upstream.ready() => {}
+        Ok(_) => {
+            return Ok(TakeoverOutcome::NotReady {
+                pids,
+                reason: "当前上游尚未配置完成".into(),
+            });
+        }
+        Err(error) => {
+            return Ok(TakeoverOutcome::NotReady {
+                pids,
+                reason: format!("{error:#}"),
+            });
+        }
+    }
+    if !config.three_p_mode && !ca_trusted(&root, config.cowork) {
+        return Ok(TakeoverOutcome::NotReady {
+            pids,
+            reason: "本地证书尚未信任".into(),
+        });
+    }
+
+    // 所有前置条件均就绪，先优雅关闭未接管的官方实例，再经本地服务重开。
+    if !gracefully_close_desktop_pids(&pids, Duration::from_secs(4))? {
+        bail!("原版 Claude 未在 4 秒内退出，跳过本次自动接管");
+    }
+    let (mut message, sync_summary) = launch_claude_under_lock(&config, &root, &source)?;
+    write_private(
+        &root.join("launch.json"),
+        &serde_json::to_vec(
+            &json!({"configHash": config_hash(&config), "localMode": config.enabled}),
+        )?,
+    )?;
+    if !sync_summary.is_empty() {
+        message = format!("{sync_summary}{message}");
+    }
+    Ok(TakeoverOutcome::TakenOver { pids, message })
+}
+
+fn launch_claude_under_lock(
+    config: &ClaudeLocalSettings,
+    root: &Path,
+    source: &Path,
+) -> Result<(String, String)> {
+    let mut sync_summary = String::new();
+    ensure!(
+        source_supported(source),
+        "未安装 Claude Desktop，请先安装官方应用"
+    );
+    ensure!(
+        claude_processes()?.is_empty(),
+        "Claude 正在运行，请先完全退出，再从这里启动以应用本地模式"
+    );
+    // 独立目录模式下先完成 CLI 资产/会话目录合并软链与 settings.json 合并，
+    // 让紧随其后的 session_sync 与 cli_import 立即基于统一的 `~/.claude/projects` 工作。
+    if config.enabled {
+        sync_host_code_settings(root, config)?;
+    }
+    if config.session_sync {
+        let sets = profile_sets();
+        let main = sets.first().context("无法定位 Claude 的 profile 目录")?;
+        match crate::session_sync::sync_sessions(
+            &main.three_p.join("claude-code-sessions"),
+            &[root.join("claude-code-3p"), home_dir().join(".claude")],
+            &main.data.join("claude-code-sessions"),
+            &full_mode_code_dirs(root, config),
+            &root.join("backups/session-sync"),
+        ) {
+            Ok(report) if report.to_full + report.to_three_p + report.updated > 0 => {
+                sync_summary = format!(
+                    "已同步会话：3p→完整 {} 个，完整→3p {} 个，更新 {} 个。",
+                    report.to_full, report.to_three_p, report.updated
+                );
+            }
+            Ok(_) => {}
+            Err(error) => {
+                let _ = crate::host::diagnostic(
+                    "claude_session_sync.launch_failed",
+                    serde_json::json!({"error": format!("{error:#}")}),
+                );
+            }
+        }
+    }
+    // 命令行建的会话登记进 Desktop 列表：从 Code 页签实际用的目录里找（共用时就是 ~/.claude）。
+    if config.enabled && config.import_cli_sessions {
+        let code_dir = if code_share_home(config) {
+            home_dir().join(".claude")
+        } else {
+            full_code_dir(root)
+        };
+        let sets = profile_sets();
+        if let Some(main) = sets.first() {
+            let sessions = crate::cli_import::full_mode_sessions_dir(&main.data);
+            match crate::cli_import::import_cli_sessions(&code_dir, &sessions) {
+                Ok(report) if report.imported > 0 => {
+                    sync_summary.push_str(&format!("已把 {} 个命令行会话加进会话列表。", report.imported));
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    let _ = crate::host::diagnostic(
+                        "claude_local.import_cli_sessions_failed",
+                        serde_json::json!({"error": format!("{error:#}")}),
+                    );
+                }
+            }
+        }
+    }
+    let message = if config.enabled {
+        install_assets(root)?;
+        prepare_ca(root)?;
+        // 第三方模式下 Claude 不经代理、不解密 HTTPS，证书用不上。
+        ensure!(
+            config.three_p_mode || ca_trusted(root, config.cowork),
+            "请先点击“信任本地证书”，完成系统授权后再启动"
+        );
+        let node = node_runtime().context("未找到支持 fetch 和 WebSocket 的 Node.js")?;
+        if config.voice_input {
+            prepare_dictation(root, &node)?;
+        }
+        let upstream = host().prepare_upstream(config)?;
+        sync_model_compact_windows(root, config, &upstream);
+        let port = start_backend(root, &node, config, &upstream, None)?;
+        if let Err(error) = launch_original(
+            source,
+            root,
+            Some(port),
+            config.localization,
+            Some(&upstream),
+            code_share_home(config),
+            config.three_p_mode,
+            config.cowork,
+        ) {
+            stop_backend();
+            let _ = restore_real_profile(&profile_sets(), root);
+            return Err(error);
+        }
+        if config.three_p_mode {
+            "已用第三方模式启动 Claude Desktop，推理走本地服务。".to_string()
+        } else {
+            "已通过本地兼容服务启动原版 Claude Desktop。".to_string()
+        }
+    } else {
+        stop_backend();
+        // 切回 3p 前先恢复真实 profile（宿主重写 configLibrary 前，顺序不能反）。
+        restore_real_profile(&profile_sets(), root)?;
+        host().launch_three_p(source, root, config)?;
+        "已启动原版 Claude Desktop 的 3p 模式。".to_string()
+    };
+    Ok((message, sync_summary))
 }
 
 #[cfg(test)]
@@ -3784,6 +4093,30 @@ mod tests {
         assert_eq!(pick_upstream_web_proxy(some("socks5://127.0.0.1:7898"), some("http://127.0.0.1:7897")), some("http://127.0.0.1:7897"));
         assert_eq!(pick_upstream_web_proxy(some("socks5://127.0.0.1:7898"), None), None);
         assert_eq!(pick_upstream_web_proxy(None, None), None);
+    }
+
+    #[test]
+    fn dictation_asset_preparation_passes_detected_proxy_to_supported_node() {
+        let mut command = Command::new("node");
+        set_node_proxy_environment(&mut command, Some("http://proxy.example.test:3128"), true);
+        assert_eq!(
+            command
+                .get_args()
+                .map(|argument| argument.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            ["--use-env-proxy"],
+        );
+        let environment = command
+            .get_envs()
+            .map(|(name, value)| {
+                (
+                    name.to_string_lossy().into_owned(),
+                    value.map(|value| value.to_string_lossy().into_owned()),
+                )
+            })
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(environment.get("HTTP_PROXY").and_then(Option::as_deref), Some("http://proxy.example.test:3128"));
+        assert_eq!(environment.get("HTTPS_PROXY").and_then(Option::as_deref), Some("http://proxy.example.test:3128"));
     }
 
     /// Desktop 更新（app.asar 变了）算配置变化：本地服务要重启才能换上新的官方页面。
@@ -5485,9 +5818,9 @@ RGvMS5OzZFvnFlekIHE6c+6QK9QtWD7P+PkIpRa1D01cb9SwsRHqGfs7o2UbaZxs\n\
         let old: ClaudeLocalSettings = serde_json::from_value(json!({ "enabled": true, "localShell": true })).unwrap();
         assert!(!old.three_p_mode);
         assert!(value.get("localShell").is_none());
-        // 合并式主页默认关（经典主页有「对话 | Cowork」切换）。
-        assert!(!legacy.hub_home);
-        assert_eq!(value["hubHome"], false);
+        // 合并式主页默认开（录制模板的账号在这个实验组里）；旧版设置文件没有这一项也按开。
+        assert!(legacy.hub_home);
+        assert_eq!(value["hubHome"], true);
         // 第三方模式默认关。
         assert!(!legacy.three_p_mode);
         assert_eq!(value["threePMode"], false);
@@ -5524,5 +5857,41 @@ RGvMS5OzZFvnFlekIHE6c+6QK9QtWD7P+PkIpRa1D01cb9SwsRHqGfs7o2UbaZxs\n\
             )
         );
         assert_ne!(hash, without_assets, "资产指纹要参与代理复用判断");
+    }
+
+    #[test]
+    fn auto_takeover_filters_helpers_and_managed_processes_and_keeps_config_hash_stable() {
+        let unmanaged_listing = "\
+101 /Applications/Claude.app/Contents/MacOS/Claude
+102 /Applications/Claude.app/Contents/MacOS/Claude --type=gpu-process --field-trial-handle=1
+103 /Applications/Claude.app/Contents/MacOS/Claude --type=renderer
+";
+        assert!(!has_managed_desktop(unmanaged_listing));
+        assert_eq!(unmanaged_desktop_pids(unmanaged_listing), vec![101]);
+
+        let managed_listing = "\
+201 /Applications/Claude.app/Contents/MacOS/Claude --proxy-server=http://127.0.0.1:45123 --lang=zh-CN
+202 /Applications/Claude.app/Contents/MacOS/Claude --type=renderer --proxy-server=http://127.0.0.1:45123
+";
+        assert!(has_managed_desktop(managed_listing));
+        assert!(unmanaged_desktop_pids(managed_listing).is_empty());
+
+        let three_p_listing = "301 C:\\Users\\me\\Claude.exe --claude-mom-gateway=http://127.0.0.1:45124\n";
+        assert!(has_managed_desktop(three_p_listing));
+        assert!(unmanaged_desktop_pids(three_p_listing).is_empty());
+
+        let off = ClaudeLocalSettings {
+            auto_takeover: false,
+            ..ClaudeLocalSettings::default()
+        };
+        let on = ClaudeLocalSettings {
+            auto_takeover: true,
+            ..ClaudeLocalSettings::default()
+        };
+        assert_eq!(
+            hash_with_desktop(&off, Value::Null, None),
+            hash_with_desktop(&on, Value::Null, None),
+            "切换自动接管不应触发本地服务重启提示"
+        );
     }
 }

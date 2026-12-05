@@ -84,7 +84,7 @@ function testCertificates(directory) {
   );
   fs.writeFileSync(
     path.join(directory, "leaf.cnf"),
-    `[req]\ndistinguished_name = dn\n${common}[dn]\nCN = claude.ai\n[leaf]\nbasicConstraints = critical,CA:FALSE\nkeyUsage = critical,digitalSignature,keyEncipherment\nextendedKeyUsage = serverAuth\nauthorityKeyIdentifier = keyid,issuer\nsubjectAltName = DNS:claude.ai,DNS:*.claude.ai,DNS:claude.com,DNS:*.claude.com,DNS:anthropic.com,DNS:*.anthropic.com,DNS:claude.local,DNS:localhost,IP:127.0.0.1\n`,
+    `[req]\ndistinguished_name = dn\n${common}[dn]\nCN = claude.ai\n[leaf]\nbasicConstraints = critical,CA:FALSE\nkeyUsage = critical,digitalSignature,keyEncipherment\nextendedKeyUsage = serverAuth\nauthorityKeyIdentifier = keyid,issuer\nsubjectAltName = DNS:claude.ai,DNS:*.claude.ai,DNS:claude.com,DNS:*.claude.com,DNS:anthropic.com,DNS:*.anthropic.com,DNS:claudeusercontent.com,DNS:*.claudeusercontent.com,DNS:claude.local,DNS:localhost,IP:127.0.0.1\n`,
     { mode: 0o600 },
   );
   const openssl = (argv) => execFileSync("/usr/bin/openssl", argv, { cwd: directory, stdio: ["ignore", "pipe", "pipe"] });
@@ -112,11 +112,14 @@ export function runFullVerification({ cwd = REPO_ROOT, env, dryRun = false } = {
   try {
     if (!dryRun) testCertificates(caDir);
     const tests = [
-      "managed.test.mjs",
-      "proxy.test.mjs",
+      ...fs
+        .readdirSync(workRuntimeDir)
+        .filter((file) => file.endsWith(".test.mjs"))
+        .sort(),
       ...fs
         .readdirSync(path.join(workRuntimeDir, "scripts"))
         .filter((file) => file.endsWith(".test.mjs"))
+        .sort()
         .map((file) => `scripts/${file}`),
     ];
     run(process.execPath, ["--test", "--test-timeout=120000", ...tests], workRuntimeDir, { CLAUDE_LOCAL_TEST_CA_DIR: caDir });

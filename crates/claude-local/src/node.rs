@@ -48,7 +48,7 @@ fn bundled_nodes() -> Vec<PathBuf> {
         paths.push(PathBuf::from(
             "/Applications/Codex.app/Contents/Resources/cua_node/bin/node",
         ));
-        if let Some(base) = directories::BaseDirs::new() {
+        if let Some(base) = crate::user_dirs::BaseDirs::new() {
             paths.push(
                 base.home_dir()
                     .join("Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node"),
@@ -73,7 +73,7 @@ fn program_candidates(name: &str) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|path| std::env::split_paths(&path).collect())
         .unwrap_or_default();
-    if let Some(base) = directories::BaseDirs::new() {
+    if let Some(base) = crate::user_dirs::BaseDirs::new() {
         for extra in [".local/bin", ".volta/bin", ".npm-global/bin", ".bun/bin"] {
             dirs.push(base.home_dir().join(extra));
         }
@@ -83,10 +83,40 @@ fn program_candidates(name: &str) -> Vec<PathBuf> {
         dirs.push(PathBuf::from("/usr/local/bin"));
         dirs.push(PathBuf::from("/usr/bin"));
     }
+    if cfg!(windows) {
+        dirs.extend(windows_install_dirs(|name| std::env::var_os(name)));
+    }
     dirs.into_iter()
         .flat_map(|dir| names.iter().map(move |name| dir.join(name)))
         .filter(|path| path.is_file())
         .collect()
+}
+
+/// Windows 上常见的 Node 安装目录，排在 PATH 后面。
+///
+/// 进程的 PATH 是它启动时继承的：本程序（或拉起它的常驻进程）先于 Node 启动时，
+/// 安装器后来写进注册表的 PATH 这里看不到，终端里 `node -v` 正常、这里却说没装（Codex++ #3291）。
+/// fnm 之类只在 shell 里改 PATH 的版本管理器也一样。
+pub fn windows_install_dirs(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Vec<PathBuf> {
+    let dir = |name: &str| var(name).map(PathBuf::from).filter(|path| path.is_absolute());
+    let mut dirs = Vec::new();
+    // nvm-windows 把当前版本链接到 NVM_SYMLINK（默认就是 Program Files\nodejs）。
+    dirs.extend(dir("NVM_SYMLINK"));
+    for root in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
+        dirs.extend(dir(root).map(|root| root.join("nodejs")));
+    }
+    if let Some(local) = dir("LOCALAPPDATA") {
+        dirs.push(local.join("Volta").join("bin"));
+        dirs.push(local.join("Programs").join("nodejs"));
+    }
+    if let Some(roaming) = dir("APPDATA") {
+        dirs.push(roaming.join("fnm").join("aliases").join("default"));
+    }
+    if let Some(home) = dir("USERPROFILE") {
+        dirs.push(home.join("scoop").join("apps").join("nodejs").join("current"));
+        dirs.push(home.join("scoop").join("apps").join("nodejs-lts").join("current"));
+    }
+    dirs
 }
 
 #[cfg(test)]
@@ -113,5 +143,30 @@ mod tests {
         );
         // 没装 Node 时才退回其它 App 自带的。
         assert_eq!(ordered_candidates(None, vec![], vec![bundled.clone()]), vec![bundled]);
+    }
+
+    #[test]
+    fn windows_install_dirs_cover_installers_that_only_update_the_registry_path() {
+        // 临时目录在当前平台是绝对路径；/pf 在 Windows 上只有根目录、没有盘符。
+        let root = std::env::temp_dir().join("claude-node-install-dirs");
+        let program_files = root.join("pf");
+        let local = root.join("local");
+        let roaming = root.join("roaming");
+        let env = |name: &str| -> Option<std::ffi::OsString> {
+            match name {
+                "ProgramFiles" => Some(program_files.clone().into_os_string()),
+                "LOCALAPPDATA" => Some(local.clone().into_os_string()),
+                "APPDATA" => Some(roaming.clone().into_os_string()),
+                "USERPROFILE" => Some("relative-is-ignored".into()),
+                _ => None,
+            }
+        };
+        let dirs = windows_install_dirs(env);
+        assert_eq!(dirs[0], program_files.join("nodejs"));
+        assert!(dirs.contains(&local.join("Volta").join("bin")));
+        assert!(dirs.contains(&roaming.join("fnm").join("aliases").join("default")));
+        // 没设置或不是绝对路径的变量不产生候选。
+        assert!(!dirs.iter().any(|dir| dir.starts_with("relative-is-ignored")));
+        assert_eq!(dirs.len(), 4);
     }
 }

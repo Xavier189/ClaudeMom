@@ -1,7 +1,7 @@
 //! ClaudeMom 的上游：多组 Base URL + Key，直连给 Claude Desktop 完整功能模式用。
 //!
 //! 三种来源，导入后都只是普通的一组 Base URL + Key：
-//! - **cc-switch**：读 `~/.cc-switch/cc-switch.db` 里 `app_type = 'claude'` 的供应商（只收 Anthropic 格式）；
+//! - **cc-switch**：导入 Claude / Desktop 的 Anthropic、Responses 和 Codex API Key 供应商；
 //! - **Magpie**：把 Magpie 的本机网关当上游，地址读 `~/.config/magpie/gateway.json`，
 //!   token 用 `magpie-claude-desktop`（Magpie 只校验非本机请求，后缀用来归属用量）；
 //! - **Codex++**：把 Codex++ 的本机网关当上游，用它签给 Claude Desktop / Claude Code 的 token。
@@ -26,6 +26,24 @@ const MAGPIE_DEFAULT_ADDR: &str = "127.0.0.1:3425";
 const MAGPIE_TOKEN: &str = "magpie-claude-desktop";
 const BOOK_FILE: &str = "upstreams.json";
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ApiFormat {
+    #[default]
+    #[serde(rename = "anthropic")]
+    Anthropic,
+    #[serde(rename = "openai_responses")]
+    OpenaiResponses,
+}
+
+impl ApiFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Anthropic => "anthropic",
+            Self::OpenaiResponses => "openai_responses",
+        }
+    }
+}
+
 /// 一组上游。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -34,6 +52,7 @@ pub struct UpstreamProfile {
     pub name: String,
     pub base_url: String,
     pub api_key: String,
+    pub api_format: ApiFormat,
     pub model: String,
     pub small_model: String,
     pub models: Vec<String>,
@@ -81,6 +100,7 @@ impl UpstreamProfile {
         Upstream {
             root: self.base_url.trim().trim_end_matches('/').to_string(),
             token: self.api_key.trim().to_string(),
+            api_format: self.api_format.as_str().to_string(),
             default_model: model,
             small_model,
             models,
@@ -137,13 +157,20 @@ impl UpstreamBook {
         let (mut added, mut updated) = (0, 0);
         for profile in imported {
             let existing = self.profiles.iter_mut().find(|known| {
-                known.source == profile.source && known.source_id == profile.source_id
+                known.source == profile.source && (known.source_id == profile.source_id
+                    || (profile.source == SOURCE_CC_SWITCH && same_endpoint(known, &profile)))
             });
             match existing {
                 Some(known) => {
+                    let protocol_changed = known.api_format != profile.api_format;
                     known.base_url = profile.base_url;
                     known.api_key = profile.api_key;
-                    if known.model.is_empty() {
+                    known.api_format = profile.api_format;
+                    if protocol_changed {
+                        known.models.clear();
+                        known.model_names.clear();
+                    }
+                    if known.model.is_empty() || protocol_changed {
                         known.model = profile.model;
                         known.small_model = profile.small_model;
                     }
@@ -209,7 +236,7 @@ pub fn save_book(path: &Path, book: &UpstreamBook) -> Result<()> {
 /// cc-switch 的数据库位置，照它自己的规则找：设置里改过配置目录的（`app_paths.json`）优先，
 /// 其次 `~/.cc-switch`；Windows 上默认位置没有时再看 `HOME` 下的旧位置（v3.10.3 留下的）。
 pub fn default_cc_switch_db() -> PathBuf {
-    let Some(dirs) = directories::BaseDirs::new() else {
+    let Some(dirs) = claude_local::user_dirs::BaseDirs::new() else {
         return PathBuf::from(".cc-switch/cc-switch.db");
     };
     let home = dirs.home_dir();
@@ -246,9 +273,13 @@ fn cc_switch_dir_override(store: &Path, home: &Path) -> Option<PathBuf> {
     path.is_dir().then_some(path)
 }
 
-/// cc-switch 里给 Claude Code（`claude`）和 Claude 桌面版（`claude-desktop`）配的供应商。
-/// OpenAI / Gemini 格式的要经它自己的代理转换，这里不收；两边配了同一组地址和 Key 的只收一次。
-pub fn cc_switch_profiles(db: &Path) -> Result<Vec<UpstreamProfile>> {
+pub struct CcSwitchImport {
+    pub profiles: Vec<UpstreamProfile>,
+    pub skipped: usize,
+}
+
+/// 只读导入；Codex 先处理，以其已选真实模型作为重复节点的默认模型。
+pub fn cc_switch_import(db: &Path) -> Result<CcSwitchImport> {
     if !db.is_file() {
         bail!("没有找到 cc-switch 的数据库：{}", db.display());
     }
@@ -259,8 +290,8 @@ pub fn cc_switch_profiles(db: &Path) -> Result<Vec<UpstreamProfile>> {
     .with_context(|| format!("打开 cc-switch 数据库失败：{}", db.display()))?;
     let mut statement = connection.prepare(
         "SELECT id, app_type, name, settings_config, COALESCE(meta, '{}') FROM providers \
-         WHERE app_type IN ('claude', 'claude-desktop') \
-         ORDER BY app_type = 'claude-desktop', COALESCE(sort_index, 0), created_at",
+         WHERE app_type IN ('claude', 'claude-desktop', 'codex') \
+         ORDER BY CASE app_type WHEN 'codex' THEN 0 WHEN 'claude' THEN 1 ELSE 2 END, COALESCE(sort_index, 0), created_at",
     )?;
     let rows = statement.query_map([], |row| {
         Ok((
@@ -272,41 +303,103 @@ pub fn cc_switch_profiles(db: &Path) -> Result<Vec<UpstreamProfile>> {
         ))
     })?;
     let mut profiles: Vec<UpstreamProfile> = Vec::new();
-    let mut other_formats = 0;
+    let mut skipped = 0;
     for row in rows {
         let (id, app_type, name, settings, meta) = row?;
-        if api_format(&meta) != "anthropic" {
-            other_formats += 1;
-            continue;
-        }
         // 桌面版的供应商 id 可能和 Claude Code 的重名（cc-switch 按 id + 类别区分），加前缀免得互相覆盖。
         let source_id = if app_type == "claude" { id } else { format!("{app_type}:{id}") };
-        let Some(profile) = cc_switch_profile(&source_id, &name, &settings) else { continue };
-        if !profiles
-            .iter()
-            .any(|known| known.base_url == profile.base_url && known.api_key == profile.api_key)
-        {
+        let profile = if app_type == "codex" {
+            cc_switch_codex_profile(&source_id, &name, &settings, &meta)
+        } else {
+            cc_switch_profile_with_format(&source_id, &name, &settings, &meta)
+        };
+        let Some(profile) = profile else {
+            skipped += 1;
+            continue;
+        };
+        if let Some(known) = profiles.iter_mut().find(|known| same_endpoint(known, &profile)) {
+            merge_models(known, &profile);
+        } else {
             profiles.push(profile);
         }
     }
-    if profiles.is_empty() && other_formats > 0 {
-        bail!(
-            "cc-switch 里的 {other_formats} 个 Claude 供应商都不是 Anthropic 格式（例如 OpenAI Chat），\
-             它们要经 cc-switch 自己的代理转换，ClaudeMom 没法直连。可以在 ClaudeMom 里手动添加 Anthropic 格式的地址和 Key。"
-        );
+    Ok(CcSwitchImport { profiles, skipped })
+}
+
+#[cfg(test)]
+fn cc_switch_profiles(db: &Path) -> Result<Vec<UpstreamProfile>> {
+    Ok(cc_switch_import(db)?.profiles)
+}
+
+fn text(value: &Value) -> Option<String> {
+    value.as_str().map(str::trim).filter(|value| !value.is_empty()).map(str::to_string)
+}
+
+fn uses_managed_account(meta: &Value) -> bool {
+    meta["authBinding"]["source"].as_str() == Some("managed_account")
+        || matches!(meta["providerType"].as_str(), Some("codex_oauth" | "github_copilot" | "xai_oauth"))
+}
+
+/// Direct Responses imports use a base URL, not CC Switch's arbitrary full-URL routing.
+/// Only the standard full endpoint can be losslessly represented by the runtime/form.
+fn imported_responses_base_url(raw: &str, meta: &Value) -> Option<String> {
+    let mut url = reqwest::Url::parse(raw.trim()).ok()?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none()
+        || !url.username().is_empty() || url.password().is_some()
+        || url.query().is_some() || url.fragment().is_some()
+    {
+        return None;
     }
-    Ok(profiles)
+    let path = url.path().to_string();
+    if meta["isFullUrl"].as_bool() == Some(true) {
+        let base_path = path.strip_suffix("/responses")?;
+        if !base_path.ends_with("/v1") { return None; }
+        url.set_path(base_path);
+    } else if path.trim_end_matches('/').ends_with("/responses") {
+        // A full endpoint without its full-URL flag would otherwise be appended twice.
+        return None;
+    }
+    Some(url.as_str().trim_end_matches('/').to_string())
 }
 
-fn api_format(meta: &str) -> String {
-    serde_json::from_str::<Value>(meta)
-        .ok()
-        .and_then(|meta| meta.get("apiFormat").and_then(Value::as_str).map(str::to_string))
-        .unwrap_or_else(|| "anthropic".into())
+fn endpoint_key(profile: &UpstreamProfile) -> String {
+    let base = profile.base_url.trim().trim_end_matches('/');
+    if profile.api_format == ApiFormat::OpenaiResponses {
+        base.strip_suffix("/v1").unwrap_or(base).to_string()
+    } else {
+        base.to_string()
+    }
 }
 
-fn cc_switch_profile(id: &str, name: &str, settings: &str) -> Option<UpstreamProfile> {
+fn same_endpoint(left: &UpstreamProfile, right: &UpstreamProfile) -> bool {
+    left.api_format == right.api_format && left.api_key.trim() == right.api_key.trim()
+        && endpoint_key(left) == endpoint_key(right)
+}
+
+fn merge_models(target: &mut UpstreamProfile, source: &UpstreamProfile) {
+    for model in std::iter::once(&source.model).chain(source.models.iter()) {
+        if !model.is_empty() && !target.models.contains(model) {
+            target.models.push(model.clone());
+        }
+    }
+    if target.model.is_empty() { target.model = source.model.clone(); }
+    if target.small_model.is_empty() { target.small_model = source.small_model.clone(); }
+    target.model_names.extend(source.model_names.clone());
+    if target.context_window.is_none() { target.context_window = source.context_window; }
+}
+
+fn cc_switch_profile_with_format(id: &str, name: &str, settings: &str, meta: &str) -> Option<UpstreamProfile> {
     let settings: Value = serde_json::from_str(settings).ok()?;
+    let meta: Value = serde_json::from_str(meta).ok()?;
+    // Managed OAuth credentials need CC Switch's refresh service, not a direct API Key import.
+    if uses_managed_account(&meta) {
+        return None;
+    }
+    let api_format = match meta["apiFormat"].as_str().or_else(|| settings["api_format"].as_str()).unwrap_or("anthropic") {
+        "anthropic" => ApiFormat::Anthropic,
+        "openai_responses" => ApiFormat::OpenaiResponses,
+        _ => return None,
+    };
     let env = settings.get("env")?;
     let text = |key: &str| {
         env.get(key)
@@ -316,9 +409,15 @@ fn cc_switch_profile(id: &str, name: &str, settings: &str) -> Option<UpstreamPro
             .map(str::to_string)
     };
     let base_url = text("ANTHROPIC_BASE_URL")?;
+    let base_url = if api_format == ApiFormat::OpenaiResponses {
+        imported_responses_base_url(&base_url, &meta)?
+    } else {
+        base_url
+    };
     let api_key = text("ANTHROPIC_AUTH_TOKEN")
         .or_else(|| text("ANTHROPIC_API_KEY"))
         .unwrap_or_default();
+    if api_format == ApiFormat::OpenaiResponses && api_key.is_empty() { return None; }
     let model = text("ANTHROPIC_MODEL")
         .or_else(|| text("ANTHROPIC_DEFAULT_OPUS_MODEL"))
         .or_else(|| text("ANTHROPIC_DEFAULT_SONNET_MODEL"))
@@ -341,23 +440,90 @@ fn cc_switch_profile(id: &str, name: &str, settings: &str) -> Option<UpstreamPro
             models.push(model);
         }
     }
-    Some(UpstreamProfile {
+    let mut profile = UpstreamProfile {
         name: name.trim().to_string(),
-        base_url,
+        base_url: base_url.trim_end_matches('/').to_string(),
         api_key,
+        api_format,
         model,
         small_model,
         models,
         source: SOURCE_CC_SWITCH.into(),
         source_id: id.to_string(),
         ..UpstreamProfile::default()
-    })
+    };
+    if api_format == ApiFormat::OpenaiResponses {
+        // Desktop publishes Claude aliases; direct Responses needs each route's actual model.
+        if let Some(routes) = meta["claudeDesktopModelRoutes"].as_object() {
+            let actual = |id: &str| {
+                if id.is_empty() { return String::new(); }
+                let route = routes.get(id).or_else(|| {
+                    ["opus", "sonnet", "haiku", "fable"].into_iter()
+                        .find(|role| id.starts_with("claude-") && id.contains(*role))
+                        .and_then(|role| routes.iter().find(|(alias, _)| alias.contains(role)).map(|(_, route)| route))
+                });
+                route.and_then(|route| route.get("model")).and_then(Value::as_str)
+                    .map(str::trim).filter(|model| !model.is_empty()).unwrap_or(id).to_string()
+            };
+            profile.model = actual(&profile.model);
+            profile.small_model = actual(&profile.small_model);
+            profile.models = profile.models.iter().map(|model| actual(model)).collect();
+            for route in routes.values() {
+                if let Some(model) = route.get("model").and_then(Value::as_str).map(str::trim).filter(|model| !model.is_empty()) {
+                    if !profile.models.iter().any(|known| known == model) { profile.models.push(model.to_string()); }
+                    if let Some(label) = route.get("labelOverride").and_then(Value::as_str).map(str::trim).filter(|label| !label.is_empty()) {
+                        profile.model_names.insert(model.to_string(), label.to_string());
+                    }
+                }
+            }
+            if profile.model.is_empty() { profile.model = profile.models.first().cloned().unwrap_or_default(); }
+            let mut seen = std::collections::HashSet::new();
+            profile.models.retain(|model| seen.insert(model.clone()));
+        }
+    }
+    Some(profile)
+}
+
+fn cc_switch_codex_profile(id: &str, name: &str, settings: &str, meta: &str) -> Option<UpstreamProfile> {
+    let settings: Value = serde_json::from_str(settings).ok()?;
+    let meta: Value = serde_json::from_str(meta).ok()?;
+    if uses_managed_account(&meta) { return None; }
+    let api_key = text(&settings["auth"]["OPENAI_API_KEY"])?;
+    let config: toml::Value = settings.get("config")?.as_str()?.parse().ok()?;
+    let provider_name = config.get("model_provider")?.as_str()?;
+    let provider = config.get("model_providers")?.get(provider_name)?;
+    if provider.get("wire_api").and_then(toml::Value::as_str).unwrap_or("responses") != "responses" { return None; }
+    if meta["apiFormat"].as_str().is_some_and(|format| !matches!(format, "openai_responses" | "responses")) { return None; }
+    let base_url = imported_responses_base_url(provider.get("base_url")?.as_str()?, &meta)?;
+    let mut profile = UpstreamProfile {
+        name: name.trim().to_string(), base_url, api_key, api_format: ApiFormat::OpenaiResponses,
+        model: config.get("model").and_then(toml::Value::as_str).unwrap_or_default().trim().to_string(),
+        context_window: config.get("model_context_window").and_then(toml::Value::as_integer)
+            .and_then(|value| u64::try_from(value).ok()).filter(|value| *value > 0),
+        source: SOURCE_CC_SWITCH.into(), source_id: id.to_string(), ..UpstreamProfile::default()
+    };
+    if !profile.model.is_empty() { profile.models.push(profile.model.clone()); }
+    if let Some(models) = settings["modelCatalog"]["models"].as_array() {
+        for entry in models {
+            if let Some(model) = text(&entry["model"]).or_else(|| text(&entry["id"])) {
+                if !profile.models.contains(&model) { profile.models.push(model.clone()); }
+                if let Some(label) = text(&entry["displayName"]).or_else(|| text(&entry["display_name"])) {
+                    profile.model_names.insert(model.clone(), label);
+                }
+                if profile.context_window.is_none() && model == profile.model {
+                    profile.context_window = entry["contextWindow"].as_u64().filter(|value| *value > 0);
+                }
+            }
+        }
+    }
+    if profile.model.is_empty() { profile.model = profile.models.first().cloned().unwrap_or_default(); }
+    Some(profile)
 }
 
 // ── Magpie ─────────────────────────────────────────────────────────────
 
 pub fn default_magpie_dir() -> PathBuf {
-    directories::BaseDirs::new()
+    claude_local::user_dirs::BaseDirs::new()
         .map(|dirs| dirs.home_dir().join(".config").join("magpie"))
         .unwrap_or_else(|| PathBuf::from(".config/magpie"))
 }
@@ -438,7 +604,7 @@ pub fn codex_plus_plus_profile(state_dir: &Path) -> Result<UpstreamProfile> {
 
 /// Codex++ 的状态目录（`~/.codex-session-delete`）。
 pub fn codex_plus_plus_state_dir() -> PathBuf {
-    directories::BaseDirs::new()
+    claude_local::user_dirs::BaseDirs::new()
         .map(|dirs| dirs.home_dir().join(".codex-session-delete"))
         .unwrap_or_else(|| PathBuf::from(".codex-session-delete"))
 }
@@ -461,11 +627,11 @@ pub struct UpstreamModel {
 ///
 /// Base URL 带 `/v1` 时直接报错：本地服务发消息是把 `/v1/messages` 直接拼在 Base URL 后面的，
 /// 带 `/v1` 的地址对话一定失败；模型列表这边如果迁就它，会把配置错误藏到发消息时才暴露。
-fn model_list_urls(base_url: &str) -> Result<Vec<reqwest::Url>> {
+fn model_list_urls(base_url: &str, api_format: ApiFormat) -> Result<Vec<reqwest::Url>> {
     let base = reqwest::Url::parse(base_url.trim())
         .with_context(|| format!("Base URL 不是有效地址：{base_url}"))?;
     let path = base.path().trim_end_matches('/');
-    if path.ends_with("/v1") {
+    if api_format == ApiFormat::Anthropic && path.ends_with("/v1") {
         bail!("Base URL 不要带 /v1（{}）：本地服务会直接拼 /v1/messages，请写成根地址", base_url.trim());
     }
     let mut urls = Vec::new();
@@ -476,9 +642,13 @@ fn model_list_urls(base_url: &str) -> Result<Vec<reqwest::Url>> {
             urls.push(url);
         }
     };
-    push(&format!("{path}/v1/models"));
+    if api_format == ApiFormat::OpenaiResponses && path.ends_with("/v1") {
+        push(&format!("{path}/models"));
+    } else {
+        push(&format!("{path}/v1/models"));
+    }
     let lower = path.to_ascii_lowercase();
-    if lower.ends_with("/anthropic") {
+    if api_format == ApiFormat::Anthropic && lower.ends_with("/anthropic") {
         let root = &path[..path.len() - "/anthropic".len()];
         push(&format!("{root}/models"));
         push(&format!("{root}/v1/models"));
@@ -494,8 +664,8 @@ fn may_try_next(status: u16) -> bool {
 
 /// 先按 Anthropic 格式拉模型列表，接口不存在时再退回 OpenAI 兼容格式（见 [`model_list_urls`]）。
 /// 连接失败、超时等传输层错误直接返回：候选地址都在同一主机，换一个也一样连不上。
-pub async fn fetch_models(base_url: &str, api_key: &str) -> Result<Vec<UpstreamModel>> {
-    let urls = model_list_urls(base_url)?;
+pub async fn fetch_models(base_url: &str, api_key: &str, api_format: ApiFormat) -> Result<Vec<UpstreamModel>> {
+    let urls = model_list_urls(base_url, api_format)?;
     let mut client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(20));
     if matches!(urls.first().and_then(reqwest::Url::host_str), Some("127.0.0.1" | "localhost" | "::1" | "[::1]")) {
         // 本机网关不走系统代理，否则请求会被代理转发出去。
@@ -504,11 +674,13 @@ pub async fn fetch_models(base_url: &str, api_key: &str) -> Result<Vec<UpstreamM
     let client = client.build()?;
     let mut missing = Vec::new();
     for url in urls {
-        let response = client
+        let mut request = client
             .get(url.clone())
-            .header("x-api-key", api_key.trim())
-            .bearer_auth(api_key.trim())
-            .header("anthropic-version", "2023-06-01")
+            .bearer_auth(api_key.trim());
+        if api_format == ApiFormat::Anthropic {
+            request = request.header("x-api-key", api_key.trim()).header("anthropic-version", "2023-06-01");
+        }
+        let response = request
             .send()
             .await
             .with_context(|| format!("请求模型列表失败：{url}"))?;
@@ -710,7 +882,7 @@ mod tests {
     }
 
     #[test]
-    fn cc_switch_with_only_openai_format_providers_explains_why() {
+    fn cc_switch_reports_skipped_unsupported_formats() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("cc-switch.db");
         let connection = rusqlite::Connection::open(&db).unwrap();
@@ -724,8 +896,9 @@ mod tests {
             )
             .unwrap();
         drop(connection);
-        let error = format!("{:#}", cc_switch_profiles(&db).unwrap_err());
-        assert!(error.contains("1 个") && error.contains("Anthropic 格式"), "{error}");
+        let report = cc_switch_import(&db).unwrap();
+        assert!(report.profiles.is_empty());
+        assert_eq!(report.skipped, 1);
     }
 
     #[test]
@@ -819,7 +992,7 @@ mod tests {
 
     #[test]
     fn anthropic_base_falls_back_to_the_root_openai_model_list() {
-        let urls = |base: &str| -> Vec<String> { model_list_urls(base).unwrap().iter().map(reqwest::Url::to_string).collect() };
+        let urls = |base: &str| -> Vec<String> { model_list_urls(base, ApiFormat::Anthropic).unwrap().iter().map(reqwest::Url::to_string).collect() };
         // DeepSeek：先试 Anthropic 风格的 /v1/models，再试根地址的 OpenAI 风格列表。
         assert_eq!(
             urls("https://api.deepseek.com/anthropic"),
@@ -834,12 +1007,216 @@ mod tests {
         assert_eq!(urls("http://127.0.0.1:58001/gw/claude"), ["http://127.0.0.1:58001/gw/claude/v1/models"]);
         // Base URL 带 /v1 时直接报错：这类配置发消息本来就会失败，不能把错误藏起来。
         for base in ["https://api.example.com/v1", "https://api.example.com/v1/"] {
-            let error = format!("{:#}", model_list_urls(base).unwrap_err());
+            let error = format!("{:#}", model_list_urls(base, ApiFormat::Anthropic).unwrap_err());
             assert!(error.contains("不要带 /v1"), "{error}");
         }
         // 大小写不敏感地识别 /anthropic 后缀，路径本身保留原样；结尾斜杠忽略。
         assert_eq!(&urls("https://api.deepseek.com/Anthropic/")[1..], &urls("https://api.deepseek.com/anthropic")[1..]);
-        assert!(model_list_urls("not a url").is_err());
+        assert!(model_list_urls("not a url", ApiFormat::Anthropic).is_err());
+    }
+
+    #[test]
+    fn profiles_without_api_format_remain_anthropic() {
+        let profile: UpstreamProfile = serde_json::from_value(json!({
+            "baseUrl": "https://api.example.com", "model": "original-model"
+        })).unwrap();
+        assert_eq!(profile.api_format, ApiFormat::Anthropic);
+        assert_eq!(profile.to_upstream().api_format, "anthropic");
+        assert_eq!(serde_json::to_value(profile).unwrap()["apiFormat"], "anthropic");
+    }
+
+    #[test]
+    fn reimport_protocol_change_replaces_old_model_aliases() {
+        let mut book = UpstreamBook::default();
+        book.merge_imported(vec![UpstreamProfile {
+            source: SOURCE_CC_SWITCH.into(), source_id: "fixture".into(),
+            base_url: "https://fixture.example".into(), model: "claude-old-alias".into(),
+            models: vec!["claude-old-alias".into()], ..UpstreamProfile::default()
+        }]);
+        book.merge_imported(vec![UpstreamProfile {
+            source: SOURCE_CC_SWITCH.into(), source_id: "fixture".into(),
+            base_url: "https://fixture.example".into(), api_format: ApiFormat::OpenaiResponses,
+            model: "gpt-6-astra".into(), models: vec!["gpt-6-astra".into()], ..UpstreamProfile::default()
+        }]);
+        assert_eq!(book.profiles.len(), 1);
+        assert_eq!(book.profiles[0].model, "gpt-6-astra");
+        assert_eq!(book.profiles[0].models, ["gpt-6-astra"]);
+    }
+
+    fn responses_codex_settings() -> Value {
+        json!({
+            "auth": {"OPENAI_API_KEY": "fixture-key-not-real"},
+            "config": "model = 'gpt-6-astra'\nmodel_provider = 'fixture.provider'\n[model_providers.'fixture.provider']\nbase_url = 'https://responses.example/v1/'\nwire_api = 'responses'\n",
+            "modelCatalog": {"models": [
+                {"model": "gpt-6-astra", "displayName": "Astra", "contextWindow": 272000},
+                {"model": "gpt-6.1-sol", "displayName": "Sol"}
+            ]}
+        })
+    }
+
+    fn import_responses_fixture_urls(base_url: &str, meta: &Value) -> [Option<UpstreamProfile>; 2] {
+        let mut codex = responses_codex_settings();
+        let mut config: toml::Value = codex["config"].as_str().unwrap().parse().unwrap();
+        config["model_providers"]["fixture.provider"]["base_url"] = toml::Value::String(base_url.into());
+        codex["config"] = json!(toml::to_string(&config).unwrap());
+        let desktop = json!({"env": {
+            "ANTHROPIC_BASE_URL": base_url,
+            "ANTHROPIC_AUTH_TOKEN": "fixture-stale-key-not-real",
+            "ANTHROPIC_MODEL": "gpt-6-astra"
+        }});
+        let mut desktop_meta = meta.clone();
+        desktop_meta["apiFormat"] = json!("openai_responses");
+        [
+            cc_switch_codex_profile("codex:fixture", "Codex", &codex.to_string(), &meta.to_string()),
+            cc_switch_profile_with_format("claude-desktop:fixture", "Desktop", &desktop.to_string(), &desktop_meta.to_string()),
+        ]
+    }
+
+    #[test]
+    fn managed_account_bindings_skip_stale_api_keys_in_both_importers() {
+        let meta = json!({"authBinding": {"source": "managed_account", "accountId": "fixture-account"}});
+        for imported in import_responses_fixture_urls("https://responses.example/v1", &meta) {
+            assert!(imported.is_none(), "managed credentials must not become direct API keys");
+        }
+        let settings = json!({"env": {
+            "ANTHROPIC_BASE_URL": "https://anthropic.example",
+            "ANTHROPIC_AUTH_TOKEN": "fixture-stale-key-not-real",
+            "ANTHROPIC_MODEL": "fixture-model"
+        }});
+        assert!(cc_switch_profile_with_format("desktop:managed", "Managed", &settings.to_string(), &meta.to_string()).is_none());
+        let ordinary = json!({"authBinding": {"source": "api_key"}});
+        for imported in import_responses_fixture_urls("https://responses.example/v1", &ordinary) {
+            assert!(imported.is_some(), "API-key bindings remain supported");
+        }
+    }
+
+    #[test]
+    fn responses_full_endpoint_imports_normalize_to_a_usable_base() {
+        for (full_url, base_url) in [
+            ("https://responses.example/v1/responses", "https://responses.example/v1"),
+            ("https://responses.example/custom/v1/responses", "https://responses.example/custom/v1"),
+        ] {
+            for imported in import_responses_fixture_urls(full_url, &json!({"isFullUrl": true})) {
+                let profile = imported.expect("standard Responses full endpoint is supported");
+                assert_eq!(profile.base_url, base_url);
+                assert_eq!(profile.to_upstream().root, base_url);
+                assert_eq!(model_list_urls(&profile.base_url, profile.api_format).unwrap()[0].as_str(), format!("{base_url}/models"));
+            }
+        }
+        for full_url in ["https://responses.example/custom/endpoint", "https://responses.example/responses", "https://responses.example/v1", "https://responses.example/v1/responses/"] {
+            for imported in import_responses_fixture_urls(full_url, &json!({"isFullUrl": true})) {
+                assert!(imported.is_none(), "nonstandard full routes must not be silently rewritten");
+            }
+        }
+        for imported in import_responses_fixture_urls("https://responses.example/v1/responses", &json!({})) {
+            assert!(imported.is_none(), "an unmarked endpoint is not a base URL");
+        }
+    }
+
+    #[test]
+    fn responses_imports_reject_urls_with_unsupported_or_sensitive_components() {
+        for base_url in [
+            "ftp://responses.example/v1", "not a URL",
+            "https://fixture-user@responses.example/v1",
+            "https://fixture-user:fixture-password@responses.example/v1",
+            "https://responses.example/v1?api-version=fixture",
+            "https://responses.example/v1#fixture",
+            "https://responses.example/v1?", "https://responses.example/v1#",
+        ] {
+            for imported in import_responses_fixture_urls(base_url, &json!({})) {
+                assert!(imported.is_none(), "unsupported URL components must not reach the saved base URL");
+            }
+        }
+        for full_url in [
+            "https://responses.example/v1/responses?api-version=fixture",
+            "https://responses.example/v1/responses#fixture",
+            "https://fixture-user:fixture-password@responses.example/v1/responses",
+        ] {
+            for imported in import_responses_fixture_urls(full_url, &json!({"isFullUrl": true})) {
+                assert!(imported.is_none(), "full endpoint normalization must not discard URL semantics");
+            }
+        }
+    }
+
+    #[test]
+    fn codex_toml_import_uses_selected_provider_and_actual_models() {
+        let mut settings = responses_codex_settings();
+        settings["config"] = json!(format!("{}\n[model_providers.other]\nbase_url = 'https://wrong.example'\n", settings["config"].as_str().unwrap()));
+        let profile = cc_switch_codex_profile("codex:fixture", "Responses", &settings.to_string(), "{}").unwrap();
+        assert_eq!(profile.source_id, "codex:fixture");
+        assert_eq!(profile.api_format, ApiFormat::OpenaiResponses);
+        assert_eq!(profile.to_upstream().api_format, "openai_responses");
+        assert_eq!(profile.base_url, "https://responses.example/v1");
+        assert_eq!(profile.model, "gpt-6-astra");
+        assert_eq!(profile.models, ["gpt-6-astra", "gpt-6.1-sol"]);
+        assert_eq!(profile.model_names["gpt-6-astra"], "Astra");
+        assert_eq!(profile.context_window, Some(272000));
+        settings["auth"] = json!({"tokens": {"access_token": "fixture-oauth-not-real"}});
+        assert!(cc_switch_codex_profile("codex:official", "Official", &settings.to_string(), "{}").is_none());
+        settings = responses_codex_settings();
+        settings["config"] = json!("model = [ malformed");
+        assert!(cc_switch_codex_profile("codex:invalid", "Invalid", &settings.to_string(), "{}").is_none());
+        settings["config"] = json!("model_provider = 'p'\n[model_providers.p]\nbase_url = 'https://chat.example'\nwire_api = 'chat'");
+        assert!(cc_switch_codex_profile("codex:chat", "Chat", &settings.to_string(), "{}").is_none());
+    }
+
+    #[test]
+    fn desktop_responses_import_replaces_route_aliases_with_actual_models() {
+        let settings = json!({"env": {
+            "ANTHROPIC_BASE_URL": "https://responses.example", "ANTHROPIC_AUTH_TOKEN": "fixture-key-not-real",
+            "ANTHROPIC_MODEL": "claude-opus-alias", "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-alias"
+        }});
+        let meta = json!({"apiFormat": "openai_responses", "claudeDesktopModelRoutes": {
+            "claude-opus-alias": {"model": "gpt-6-astra", "labelOverride": "Astra"},
+            "claude-haiku-alias": {"model": "gpt-6.1-sol", "labelOverride": "Sol"}
+        }});
+        let profile = cc_switch_profile_with_format("claude-desktop:fixture", "Desktop", &settings.to_string(), &meta.to_string()).unwrap();
+        assert_eq!(profile.model, "gpt-6-astra");
+        assert_eq!(profile.small_model, "gpt-6.1-sol");
+        assert_eq!(profile.models, ["gpt-6-astra", "gpt-6.1-sol"]);
+        assert!(!profile.models.iter().any(|model| model.starts_with("claude-")));
+        assert_eq!(profile.model_names["gpt-6-astra"], "Astra");
+    }
+
+    #[test]
+    fn cc_switch_deduplicates_protocol_endpoints_and_merges_model_lists() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("cc-switch.db");
+        let connection = rusqlite::Connection::open(&db).unwrap();
+        connection.execute_batch("CREATE TABLE providers (id TEXT, app_type TEXT, name TEXT, settings_config TEXT, meta TEXT, sort_index INTEGER, created_at INTEGER);").unwrap();
+        let insert = |id: &str, app: &str, settings: Value, meta: Value| {
+            connection.execute("INSERT INTO providers VALUES (?1, ?2, 'Fixture', ?3, ?4, 0, 0)", rusqlite::params![id, app, settings.to_string(), meta.to_string()]).unwrap();
+        };
+        insert("same", "codex", responses_codex_settings(), json!({}));
+        insert("same", "claude-desktop", json!({"env": {
+            "ANTHROPIC_BASE_URL": "https://responses.example/", "ANTHROPIC_AUTH_TOKEN": "fixture-key-not-real", "ANTHROPIC_MODEL": "claude-opus-alias"
+        }}), json!({"apiFormat": "openai_responses", "claudeDesktopModelRoutes": {
+            "claude-opus-alias": {"model": "gpt-extra"}
+        }}));
+        insert("same", "claude", json!({"env": {
+            "ANTHROPIC_BASE_URL": "https://responses.example", "ANTHROPIC_AUTH_TOKEN": "fixture-key-not-real", "ANTHROPIC_MODEL": "anthropic-model"
+        }}), json!({}));
+        drop(connection);
+        let report = cc_switch_import(&db).unwrap();
+        assert_eq!(report.skipped, 0);
+        assert_eq!(report.profiles.len(), 2, "different protocols remain separate");
+        let responses = &report.profiles[0];
+        assert_eq!(responses.source_id, "codex:same");
+        assert_eq!(responses.model, "gpt-6-astra");
+        assert_eq!(responses.models, ["gpt-6-astra", "gpt-6.1-sol", "gpt-extra"]);
+        let mut book = UpstreamBook::default();
+        assert_eq!(book.merge_imported(report.profiles.clone()), (2, 0));
+        assert_eq!(book.merge_imported(report.profiles), (0, 2));
+        assert_eq!(book.profiles.len(), 2);
+    }
+
+    #[test]
+    fn responses_model_urls_accept_v1_without_duplicating_it() {
+        for base in ["https://responses.example", "https://responses.example/v1", "https://responses.example/v1/"] {
+            let urls = model_list_urls(base, ApiFormat::OpenaiResponses).unwrap();
+            assert_eq!(urls[0].as_str(), "https://responses.example/v1/models");
+        }
+        assert_eq!(model_list_urls("https://responses.example/custom/v1", ApiFormat::OpenaiResponses).unwrap()[0].path(), "/custom/v1/models");
     }
 
     #[test]

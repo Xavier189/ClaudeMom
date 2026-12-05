@@ -15,7 +15,7 @@ pub struct ClaudeLocalSettings {
     /// 打开 Cowork 的总开关（GrowthBook `yukon_silver`，默认开）。录制模板里它是关的，
     /// 新版 Claude 会因此只显示 Chat / Code。平台限制（MSIX、HCS 等）仍由 Claude 自己检查。
     pub cowork: bool,
-    /// 用 Claude 的合并式主页（GrowthBook `claude_ai_hub_web_delivery`，默认关）：对话和 Cowork 合在一个输入框里，
+    /// 用 Claude 的合并式主页（GrowthBook `claude_ai_hub_web_delivery`，默认开）：对话和 Cowork 合在一个输入框里，
     /// 没有「对话 | Cowork」切换。录制模板的账号在这个实验组里，关着时改回有切换的经典主页。
     pub hub_home: bool,
     /// 录制版用哪个录制版本（前端 build id）。空串或已经下架的版本按最新的。
@@ -47,6 +47,15 @@ pub struct ClaudeLocalSettings {
     pub code_share_home: Option<bool>,
     /// 启动前把命令行（终端、BaoCode 等）建的 Claude Code 会话登记进 Desktop 的会话列表（默认开）。
     pub import_cli_sessions: bool,
+    /// 开启手机遥控：在本地代理启用 Desktop Remote Control Bridge + 手机 Web/PWA 遥控页（默认关）。
+    pub remote_control: bool,
+    /// 手机遥控是否监听 0.0.0.0（允许同 Wi-Fi / Tailscale 手机扫码直连；关掉则仅监听 127.0.0.1）。
+    pub remote_control_lan: bool,
+    /// 手机遥控固定端口（0 表示自动分配可用端口）。
+    pub remote_control_port: u16,
+    /// 自动接管原版 Claude Desktop：ClaudeMom 在后台运行时，发现用户直接双击启动了未带代理参数的
+    /// 官方 Claude，且上游与证书均已就绪时，自动优雅关闭并改由本地服务重新拉起（默认关）。
+    pub auto_takeover: bool,
 }
 
 impl Default for ClaudeLocalSettings {
@@ -60,7 +69,7 @@ impl Default for ClaudeLocalSettings {
             background_mode: false,
             force_background_mode: false,
             cowork: true,
-            hub_home: false,
+            hub_home: true,
             template: String::new(),
             three_p_mode: false,
             display_name: String::new(),
@@ -71,6 +80,10 @@ impl Default for ClaudeLocalSettings {
             hide_unrouted_models: true,
             code_share_home: None,
             import_cli_sessions: true,
+            remote_control: false,
+            remote_control_lan: true,
+            remote_control_port: 0,
+            auto_takeover: false,
         }
     }
 }

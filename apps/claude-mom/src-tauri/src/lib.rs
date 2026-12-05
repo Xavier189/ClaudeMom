@@ -1,9 +1,11 @@
 //! ClaudeMom：用原版 Claude Desktop 的完整功能模式，直连自己配置的上游（Base URL + Key）。
 
+mod autostart;
 mod commands;
 mod host;
 mod log;
 mod market;
+mod takeover;
 mod upstreams;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -46,6 +48,9 @@ pub fn run() {
         .setup(|app| {
             install_tray(app)?;
             if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
+                if std::env::args().any(|arg| arg == autostart::MINIMIZED_ARG) {
+                    let _ = window.hide();
+                }
                 let hide_target = window.clone();
                 window.on_window_event(move |event| {
                     // 关窗只是收起：本地服务要一直在，Claude 才连得上。真正退出走托盘菜单。
@@ -57,16 +62,19 @@ pub fn run() {
                     }
                 });
             }
+            takeover::spawn(app.handle().clone(), &EXITING);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             commands::claude_local_status,
             commands::claude_local_configure,
             commands::claude_local_action,
+            commands::claude_local_remote_info,
             commands::claude_local_extensions,
             commands::claude_local_extension_enable,
             commands::claude_local_extension_import,
             commands::claude_local_extension_remove,
+            commands::claude_local_extension_config,
             commands::claude_local_extension_open_folder,
             commands::claude_local_extension_market,
             commands::claude_local_extension_install,
@@ -78,6 +86,8 @@ pub fn run() {
             commands::claude_mom_import,
             commands::claude_mom_fetch_models,
             commands::claude_mom_set_voice,
+            commands::claude_mom_autostart_status,
+            commands::claude_mom_set_autostart,
             commands::dictation_local_model_status,
             commands::download_dictation_local_model,
         ])
@@ -151,4 +161,11 @@ fn install_tray<R: tauri::Runtime>(app: &tauri::App<R>) -> tauri::Result<()> {
     }
     builder.build(app)?;
     Ok(())
+}
+
+/// 测试不许碰用户的真实目录：main 之前进家目录沙箱（见 `claude_local::test_sandbox`）。
+#[cfg(test)]
+#[ctor::ctor]
+fn enter_test_sandbox() {
+    claude_local::test_sandbox::enter();
 }

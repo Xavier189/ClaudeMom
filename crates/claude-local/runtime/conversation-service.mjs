@@ -10,7 +10,8 @@
 import crypto from "node:crypto";
 import http from "node:http";
 import https from "node:https";
-import { createGatewayStreamParser, gatewayHttpError, gatewayModel, gatewayTarget, opencodeSessionHeaders, runtimeConfig, withConversationCache } from "./runtime.mjs";
+import { StringDecoder } from "node:string_decoder";
+import { gatewayErrorText, gatewayHttpError, gatewayModel, gatewayTarget, opencodeSessionHeaders, runtimeConfig, withConversationCache } from "./runtime.mjs";
 import { withProjectContext } from "./projects.mjs";
 import { withMemoryContext } from "./memory.mjs";
 import {
@@ -26,89 +27,224 @@ import {
 
 const runtime = runtimeConfig();
 
+/** 有 artifact 工具时给模型的一段说明（只在本机 store 里创作，不需要 claude.ai）。 */
+const ARTIFACT_SYSTEM = [
+  "Artifacts: when the user asks for a page, dashboard, poster, design, slides or any visual deliverable, build it with the artifact tools instead of pasting HTML into the reply.",
+  "Type slugs: Design = bcd2878f-a88d-4094-a616-8e39d8a5fd8a, Slides = 3e9dc3d6-8a10-4143-ac0b-5af4f2b03a61 (a bare name also works).",
+  "Call mcp__claude-artifacts__create_from_type with the type slug to get an artifact id, then mcp__claude-artifacts__publish_version with project/ files (project/index.html, project/canvas.json …).",
+  "Files must be self-contained HTML (inline CSS/JS). After publishing, keep the chat reply short and say the artifact opens in the Artifact panel.",
+].join(" ");
+
 function defaultGatewayRequest(target, options, callback) {
   return (target.protocol === "https:" ? https : http).request(options, callback);
 }
 
 /**
- * 调网关拿一轮回复的增量事件（thinking / thinkingStop / text）。
- * 返回 {next} 迭代器：{done:false,value:{type,value?}} / {done:true}，出错 throw。
+ * 仅当上游明确报「不支持 tools / tool_use / function calling」时才回退到无工具模式；
+ * 绝不按宽泛的 `invalid_request_error` 或 400 重试，以免超长/参数错/限额触发无意义重发。
  */
-function anthropicStream(messages, model, signal, request = defaultGatewayRequest, sessionId, context = null, memoryText = "") {
-  const queue = [];
-  let notify = null;
-  let done = false, failed = null;
-  const push = (v) => { queue.push(v); const n = notify; notify = null; n?.(); };
-  const fail = (e) => { failed ??= e; done = true; const n = notify; notify = null; n?.(); };
-  const payload = JSON.stringify(withConversationCache(withMemoryContext(withProjectContext({
-    model: gatewayModel(runtime, model), max_tokens: runtime.chatMaxTokens, stream: true, messages,
-  }, context), memoryText)));
-  const u = gatewayTarget(runtime, "/v1/messages");
-  const req = request(
-    u,
-    {
-      hostname: u.hostname, port: u.port || (u.protocol === "https:" ? 443 : 80),
-      path: u.pathname + u.search,
-      method: "POST", timeout: 300000,
-      headers: {
-        "content-type": "application/json",
-        "x-api-key": runtime.key,
-        authorization: `Bearer ${runtime.key}`,
-        "anthropic-version": "2023-06-01",
-        accept: "text/event-stream",
-        ...opencodeSessionHeaders(u, () => sessionId),
-      },
-    },
-    (res) => {
-      if (res.statusCode < 200 || res.statusCode >= 300) {
-        const chunks = [];
-        let size = 0;
-        res.on("data", (c) => { if (size < 65536) { chunks.push(c); size += c.length; } });
-        res.on("end", () => fail(new Error(gatewayHttpError(res.statusCode, Buffer.concat(chunks)))));
-        res.on("error", fail);
-        return;
-      }
-      const parser = createGatewayStreamParser({
-        text: (value) => push({ type: "text", value }),
-        thinking: (value) => push({ type: "thinking", value }),
-        thinkingStop: () => push({ type: "thinkingStop" }),
-        stop: () => push({ end: true }),
-        error: (message) => fail(new Error(message)),
-      });
-      res.on("data", (c) => parser.write(c));
-      res.on("end", () => { parser.end(); done = true; const n = notify; notify = null; n?.(); });
-      res.on("error", fail);
-    },
+export function isToolsUnsupportedError(message) {
+  const text = String(message || "");
+  return (
+    /\btools?\b[^.\n]{0,60}\b(?:not\s+support\w*|unsupported|disallowed|forbidden|unknown|unrecognized)\b/i.test(text) ||
+    /\b(?:unsupported|unknown|unrecognized|unexpected)\b[^.\n]{0,40}\b(?:field|param(?:eter)?|property)?\s*["'`]?tools?["'`]?\b/i.test(text) ||
+    /\b(?:does\s+not|doesn't|do\s+not|cannot)\s+support\s+(?:function(?:s|\s+calling)?|tools?|tool\s+(?:use|calling))\b/i.test(text) ||
+    /\btool[_\s-]?use\b[^.\n]{0,40}\b(?:not\s+support\w*|unsupported)\b/i.test(text) ||
+    /\binput_schema\b[^.\n]{0,40}\b(?:not\s+support\w*|unsupported|invalid)\b/i.test(text)
   );
-  req.on("timeout", () => req.destroy(new Error("上游超时：5 分钟没有响应")));
-  req.on("error", fail);
-  if (signal) signal.addEventListener("abort", () => { try { req.destroy(); } catch {} });
-  req.end(payload);
-  return {
-    next: async () => {
-      for (;;) {
-        const v = queue.shift();
-        if (v !== undefined) {
-          if (v && typeof v === "object" && v.end) return { done: true };
-          return { done: false, value: v };
-        }
-        if (done) {
-          if (failed) throw failed;
-          return { done: true };
-        }
-        await new Promise((r) => { notify = r; });
-      }
-    },
-  };
 }
 
-async function* gatewayDeltas(messages, model, signal, request = defaultGatewayRequest, sessionId, context = null, memoryText = "") {
-  const it = anthropicStream(messages, model, signal, request, sessionId, context, memoryText);
-  for (;;) {
-    const r = await it.next();
-    if (r.done) return;
-    yield r.value;
+function appendSystemPrompt(payload, extra) {
+  if (!extra) return payload;
+  if (Array.isArray(payload.system)) {
+    return { ...payload, system: [...payload.system, { type: "text", text: extra }] };
   }
+  if (typeof payload.system === "string" && payload.system.trim()) {
+    return { ...payload, system: `${payload.system}\n\n${extra}` };
+  }
+  return { ...payload, system: extra };
+}
+
+/**
+ * 调网关拿一轮回复（支持 thinking / text 增量流与 tool_use 块累积，保留项目上下文、记忆上下文、Prompt Cache 与 session 头）。
+ * 返回 { text, toolCalls: [{id, name, input}], stopReason }；文本/思考增量走 callbacks。
+ */
+function anthropicTurn(messages, model, tools, signal, callbacks, request = defaultGatewayRequest, sessionId, context = null, memoryText = "") {
+  const onText = typeof callbacks === "function" ? callbacks : callbacks?.onText;
+  const onThinking = typeof callbacks === "function" ? null : callbacks?.onThinking;
+  const onThinkingStop = typeof callbacks === "function" ? null : callbacks?.onThinkingStop;
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const settle = (fn, value) => { if (!settled) { settled = true; fn(value); } };
+    let payload = withMemoryContext(withProjectContext({
+      model: gatewayModel(runtime, model),
+      max_tokens: runtime.chatMaxTokens,
+      stream: true,
+      messages,
+    }, context), memoryText);
+    if (tools?.length) {
+      payload = appendSystemPrompt({ ...payload, tools }, ARTIFACT_SYSTEM);
+    }
+    payload = withConversationCache(payload);
+    const u = gatewayTarget(runtime, "/v1/messages");
+    let text = "";
+    let stopReason = null;
+    let wrote = false;
+    let sawThinking = false;
+    const thinkingIndices = new Set();
+    const open = new Map(); // index -> {id, name, json}
+    let buf = "";
+    const decoder = new StringDecoder("utf8");
+
+    const closeThinking = () => {
+      if (!thinkingIndices.size) return;
+      thinkingIndices.clear();
+      onThinkingStop?.();
+    };
+
+    const finalize = () => {
+      closeThinking();
+      const toolCalls = [];
+      for (const block of open.values()) {
+        let input = {};
+        try { input = block.json ? JSON.parse(block.json) : {}; } catch {}
+        toolCalls.push({ id: block.id, name: block.name, input });
+      }
+      settle(resolve, { text, toolCalls, stopReason });
+    };
+
+    const fail = (error) => settle(reject, error instanceof Error ? error : new Error(String(error)));
+
+    const dispatch = (chunk) => {
+      const data = chunk
+        .split("\n")
+        .filter((line) => line.startsWith("data:"))
+        .map((line) => line.slice(line.startsWith("data: ") ? 6 : 5))
+        .join("\n")
+        .trim();
+      if (!data || data === "[DONE]") return;
+      let event;
+      try { event = JSON.parse(data); } catch { return; }
+      wrote = true;
+      if (event.type === "content_block_start") {
+        const block = event.content_block || {};
+        if (block.type === "tool_use") {
+          closeThinking();
+          const seeded = block.input && typeof block.input === "object" && Object.keys(block.input).length
+            ? JSON.stringify(block.input)
+            : "";
+          open.set(event.index, { id: block.id, name: block.name, json: seeded });
+        } else if (block.type === "thinking") {
+          thinkingIndices.add(event.index);
+          if (typeof block.thinking === "string" && block.thinking) {
+            sawThinking = true;
+            onThinking?.(block.thinking);
+          }
+        }
+      } else if (event.type === "content_block_delta") {
+        const delta = event.delta || {};
+        if (delta.type === "thinking_delta" && delta.thinking) {
+          thinkingIndices.add(event.index);
+          sawThinking = true;
+          onThinking?.(delta.thinking);
+        } else if (delta.type === "text_delta" && delta.text) {
+          closeThinking();
+          text += delta.text;
+          onText?.(delta.text);
+        } else if (delta.type === "input_json_delta" && typeof delta.partial_json === "string") {
+          const block = open.get(event.index);
+          if (block) block.json += delta.partial_json;
+        }
+      } else if (event.type === "content_block_stop") {
+        if (thinkingIndices.delete(event.index) && !thinkingIndices.size) {
+          onThinkingStop?.();
+        }
+      } else if (event.type === "message_delta") {
+        if (event.delta?.stop_reason) stopReason = event.delta.stop_reason;
+      } else if (event.type === "message_stop") {
+        finalize();
+      } else if (event.type === "error" || (event.error && !event.type)) {
+        fail(gatewayErrorText(event) || data);
+      }
+    };
+
+    const feed = (chunk) => {
+      buf += chunk.replace(/\r\n?/g, "\n");
+      let index;
+      while ((index = buf.indexOf("\n\n")) >= 0) {
+        const block = buf.slice(0, index);
+        buf = buf.slice(index + 2);
+        dispatch(block);
+      }
+    };
+
+    const req = request(
+      u,
+      {
+        hostname: u.hostname, port: u.port || (u.protocol === "https:" ? 443 : 80),
+        path: u.pathname + u.search,
+        method: "POST", timeout: 300000,
+        headers: {
+          "content-type": "application/json",
+          "x-api-key": runtime.key,
+          authorization: `Bearer ${runtime.key}`,
+          "anthropic-version": "2023-06-01",
+          accept: "text/event-stream",
+          ...opencodeSessionHeaders(u, () => sessionId),
+        },
+      },
+      (res) => {
+        if (res.statusCode < 200 || res.statusCode >= 300) {
+          const chunks = [];
+          let size = 0;
+          res.on("data", (c) => { if (size < 65536) { chunks.push(c); size += c.length; } });
+          res.on("end", () => fail(new Error(gatewayHttpError(res.statusCode, Buffer.concat(chunks)))));
+          res.on("error", fail);
+          return;
+        }
+        res.on("data", (chunk) => feed(typeof chunk === "string" ? chunk : decoder.write(chunk)));
+        res.on("end", () => {
+          feed(decoder.end());
+          if (buf.trim()) dispatch(buf);
+          // 网关忽略 stream:true 回整段 JSON 的兜底
+          if (!wrote) {
+            let value = null;
+            try { value = JSON.parse(buf); } catch {}
+            if (value && (value.type === "error" || (value.error && !Array.isArray(value.content)))) {
+              return fail(new Error(`上游返回错误：${gatewayErrorText(value) || buf.slice(0, 300)}`));
+            }
+            const blocks = Array.isArray(value?.content) ? value.content : [];
+            for (const block of blocks) {
+              if (block?.type === "thinking" && block.thinking) {
+                sawThinking = true;
+                onThinking?.(block.thinking);
+                onThinkingStop?.();
+              }
+              if (block?.type === "text") {
+                text += block.text || "";
+                if (block.text) onText?.(block.text);
+              }
+              if (block?.type === "tool_use") {
+                open.set(open.size, { id: block.id, name: block.name, json: JSON.stringify(block.input || {}) });
+              }
+            }
+          }
+          if (settled) return;
+          if (!text && !open.size && !(sawThinking && onThinking)) {
+            return fail(new Error(buf.trim()
+              ? `上游返回的不是流式回复：${buf.slice(0, 300)}`
+              : "上游没有返回任何内容"));
+          }
+          finalize();
+        });
+        res.on("error", fail);
+      },
+    );
+    req.on("timeout", () => req.destroy(new Error("上游超时：5 分钟没有响应")));
+    req.on("error", fail);
+    if (signal) signal.addEventListener("abort", () => { try { req.destroy(); } catch {} });
+    req.end(JSON.stringify(payload));
+  });
 }
 
 // ── 服务 ─────────────────────────────────────────────────────
@@ -118,7 +254,7 @@ async function* gatewayDeltas(messages, model, signal, request = defaultGatewayR
 export function createConversationService({
   ensureConv, listConvs, log, onChange = () => {}, request = defaultGatewayRequest,
   projectContext = () => null, hasProject = () => false,
-  memoryContext = () => "", onTurnComplete = () => {},
+  memoryContext = () => "", onTurnComplete = () => {}, artifacts = null,
 }) {
   /** convId -> {res, convId, frames, closed, hb} */
   const streams = new Map();
@@ -284,32 +420,99 @@ export function createConversationService({
           if (previous === turn) break;
           if (previous.text) messages.push({ role: "assistant", content: previous.text });
         }
-        for await (const delta of gatewayDeltas(messages, turn.model, controller.signal, request, conv.uuid, projectContext(conv), memoryContext(conv))) {
-          if (turn.complete) break;
-          if (delta.type === "thinking") {
+        const context = projectContext(conv);
+        const memoryText = memoryContext(conv);
+        const follow = [];
+        let allowedTools = artifacts?.chatTools?.() || [];
+        const streamCallbacks = {
+          onThinking: (delta) => {
+            if (turn.complete || !delta) return;
             if (!turn.thinkingBlockId) {
               turn.thinkingBlockId = `tblk_${turn.asstId}`;
-              turn.thinkingText = delta.value;
+              turn.thinkingText = delta;
               turn.thinkingComplete = false;
               getThinkingTime(turn).startedAt ??= new Date();
               onChange();
               const s = stream();
               if (s) writeEvent(s, streamEvent({ update: buildStateUpdate(conv) }));
             } else {
-              turn.thinkingText = (turn.thinkingText || "") + delta.value;
+              turn.thinkingText = (turn.thinkingText || "") + delta;
               onChange();
               const s = stream();
-              if (s) writeEvent(s, streamEvent({ append: contentBlockAppend(turn.thinkingBlockId, delta.value) }));
+              if (s) writeEvent(s, streamEvent({ append: contentBlockAppend(turn.thinkingBlockId, delta) }));
             }
-          } else if (delta.type === "thinkingStop") {
+          },
+          onThinkingStop: finishThinkingBlock,
+          onText: (delta) => {
+            if (turn.complete || !delta) return;
             finishThinkingBlock();
-          } else if (delta.type === "text") {
-            finishThinkingBlock();
-            turn.text += delta.value;
+            turn.text += delta;
             onChange();
             const s = stream();
-            if (s) writeEvent(s, streamEvent({ append: contentBlockAppend(turn.blockId, delta.value) }));
+            if (s) writeEvent(s, streamEvent({ append: contentBlockAppend(turn.blockId, delta) }));
+          },
+        };
+        for (let step = 0; step < 4; step++) {
+          let result;
+          try {
+            result = await anthropicTurn(
+              [...messages, ...follow],
+              turn.model,
+              allowedTools,
+              controller.signal,
+              streamCallbacks,
+              request,
+              conv.uuid,
+              context,
+              memoryText,
+            );
+          } catch (error) {
+            if (step === 0 && allowedTools.length && isToolsUnsupportedError(error.message)) {
+              log?.("gateway rejected artifact tools; retrying without tools");
+              allowedTools = [];
+              result = await anthropicTurn(
+                messages,
+                turn.model,
+                [],
+                controller.signal,
+                streamCallbacks,
+                request,
+                conv.uuid,
+                context,
+                memoryText,
+              );
+            } else {
+              throw error;
+            }
           }
+          if (turn.complete || !artifacts || !result.toolCalls.length) break;
+          const assistantBlocks = [];
+          if (result.text) assistantBlocks.push({ type: "text", text: result.text });
+          for (const call of result.toolCalls) {
+            assistantBlocks.push({ type: "tool_use", id: call.id, name: call.name, input: call.input });
+          }
+          follow.push({ role: "assistant", content: assistantBlocks });
+          const toolResults = [];
+          turn.toolCalls ||= [];
+          for (const call of result.toolCalls) {
+            const outcome = artifacts.runChatTool(call.name, call.input);
+            log?.(`artifact tool ${call.name} ok=${outcome.ok}`);
+            turn.toolCalls.push({
+              id: call.id,
+              name: call.name,
+              input: call.input,
+              result: outcome.text,
+              artifact: outcome.artifact || null,
+            });
+            toolResults.push({
+              type: "tool_result",
+              tool_use_id: call.id,
+              content: [{ type: "text", text: outcome.text }],
+              ...(outcome.ok ? {} : { is_error: true }),
+            });
+          }
+          follow.push({ role: "user", content: toolResults });
+          onChange();
         }
       } catch (e) {
         failed = controller.signal.aborted && turn.stopReason === "userCanceled" ? null : e;

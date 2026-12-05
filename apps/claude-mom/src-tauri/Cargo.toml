@@ -23,6 +23,7 @@ reqwest.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+toml = "0.8"
 tauri = { version = "2", features = ["custom-protocol", "tray-icon"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-process = "2"
@@ -34,4 +35,6 @@ uuid.workspace = true
 tauri-build = { version = "2", features = [] }
 
 [dev-dependencies]
+# 测试程序在 main 之前进家目录沙箱（claude_local::test_sandbox），不碰用户的真实目录。
+ctor = "0.8"
 tempfile.workspace = true

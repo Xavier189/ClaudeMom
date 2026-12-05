@@ -34,8 +34,8 @@ ClaudeMom 是一种**新的接入方式**：在本机把你的 API Key **变成�
 ## 功能
 
 - **登录模式体验**：Chat / Code / Cowork 三个页签都能用，是原版客户端，不是网页套壳
-- **多组上游**：每组一个 Base URL + Key（Anthropic 兼容，和 `ANTHROPIC_BASE_URL` 同语义），随时切换，可拉取模型列表
-- **一键导入**：cc-switch 的 Claude 供应商；也可以把 Magpie 的本机网关当上游
+- **多组上游**：每组一个 Base URL + Key，支持 Anthropic Messages 和 OpenAI Responses，随时切换，可拉取模型列表
+- **一键导入**：cc-switch 的 Claude / Claude Desktop 供应商和使用 API Key 的 Codex Responses 供应商；也可以把 Magpie 的本机网关当上游
 - **界面汉化**：完整中文界面
 - **语音输入**：本地离线听写（SenseVoice），音频不出本机
 - **电脑控制 / 后台模式**：较新的 macOS 上 Claude 会提示「暂不支持后台模式」，高级里有开关可以解除版本限制（默认关）
@@ -52,6 +52,19 @@ ClaudeMom 是一种**新的接入方式**：在本机把你的 API Key **变成�
 2. 打开 ClaudeMom，第一次按提示信任本地证书（只在本机生效）
 3. 添加上游（或从 cc-switch 导入），选默认模型
 4. 点「启动 Claude」，进去就是登录版界面
+
+### 上游协议
+
+在上游的「接口协议」中选择对应格式；已有配置默认使用 Anthropic Messages。
+
+| 接口协议 | Base URL 示例 | 模型请求地址 |
+| --- | --- | --- |
+| Anthropic Messages | `https://api.example.com`（不带 `/v1`） | `https://api.example.com/v1/messages` |
+| OpenAI Responses | `https://api.example.com` 或 `https://api.example.com/v1` | `https://api.example.com/v1/responses` |
+
+OpenAI Responses 在本机转换文本、图片、PDF、函数工具调用和流式回复，无需额外的协议转换代理。模型填写上游实际接受的模型 ID。导入 cc-switch 的 Claude Desktop Responses 配置时，会把 Claude 模型别名换成路由对应的实际模型；导入 Codex 配置时，读取当前供应商的地址、API Key 和模型。仅支持 API Key 配置，托管 OAuth 或官方账号登录条目会跳过。
+
+Responses 适配暂不支持 Anthropic 托管工具、`tool_reference` 内容块或非空 `stop_sequences`，遇到这些请求会明确报错。OpenAI Chat Completions 和 Gemini 协议不在此次支持范围内。
 
 欢迎提 issue 和 PR，一起把 Claude 桌面版用得更顺手！
 
@@ -75,6 +88,12 @@ node scripts/relaunch-local.mjs    # 构建并重启本地实例（在仓库根�
 
 核心的 Node 测试：`cd crates/claude-local/runtime && node --test managed.test.mjs proxy.test.mjs`
 （需要本地测试证书：`scripts/gen-ca.sh`）。
+
+协议转换和请求转发测试不需要证书，在 macOS / Windows 上均可运行：
+
+```bash
+node --test crates/claude-local/runtime/responses.test.mjs crates/claude-local/runtime/gateway.test.mjs
+```
 
 ## 个人 Fork 自动化维护规则
 
