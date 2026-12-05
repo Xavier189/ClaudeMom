@@ -422,8 +422,9 @@ export function createConversationService({
         }
         const context = projectContext(conv);
         const memoryText = memoryContext(conv);
+        const activeArtifacts = typeof artifacts === "function" ? artifacts() : artifacts;
         const follow = [];
-        let allowedTools = artifacts?.chatTools?.() || [];
+        let allowedTools = activeArtifacts?.chatTools?.() || [];
         const streamCallbacks = {
           onThinking: (delta) => {
             if (turn.complete || !delta) return;
@@ -485,7 +486,7 @@ export function createConversationService({
               throw error;
             }
           }
-          if (turn.complete || !artifacts || !result.toolCalls.length) break;
+          if (turn.complete || !activeArtifacts || !result.toolCalls.length) break;
           const assistantBlocks = [];
           if (result.text) assistantBlocks.push({ type: "text", text: result.text });
           for (const call of result.toolCalls) {
@@ -495,7 +496,7 @@ export function createConversationService({
           const toolResults = [];
           turn.toolCalls ||= [];
           for (const call of result.toolCalls) {
-            const outcome = artifacts.runChatTool(call.name, call.input);
+            const outcome = activeArtifacts.runChatTool(call.name, call.input);
             log?.(`artifact tool ${call.name} ok=${outcome.ok}`);
             turn.toolCalls.push({
               id: call.id,
