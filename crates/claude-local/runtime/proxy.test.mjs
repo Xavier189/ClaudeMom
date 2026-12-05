@@ -606,6 +606,8 @@ before(async () => {
       CLAUDE_LOCAL_CACHE_DIR: dictationCacheDir,
       CLAUDE_LOCAL_COWORK_PROMPT_FILE: coworkPromptFile,
       CLAUDE_LOCAL_STATE_FILE: path.join(dictationStateDir, "conversation-state.json"),
+      CLAUDE_LOCAL_ARTIFACT_ROOT: path.join(dictationStateDir, "artifacts"),
+      CLAUDE_LOCAL_FRAME_ROOT: path.join(dictationStateDir, "frame-runtime"),
       CODEX_PLUS_STATE_DIR: dictationStateDir,
     },
     stdio: ["ignore", "pipe", "pipe"],
@@ -962,7 +964,7 @@ test("Artifacts shared galleries receive frame arrays instead of load-error stat
   const frameArtifacts = await request("/api/frame/artifacts?rel=all&limit=100", { host: "claude.ai" });
   assert.equal(frameArtifacts.status, 200);
   assert.deepEqual(frameArtifacts.body.artifacts, []);
-  assert.deepEqual(frameArtifacts.body.frames, []);
+  assert.deepEqual(frameArtifacts.body.withheld, { kinds: [] });
 
   const gallery = await request("/api/frame/gallery?sort=new&limit=20", { host: "claude.ai" });
   assert.equal(gallery.status, 200);
@@ -1485,7 +1487,8 @@ test("a connector that needs sign-in goes through OAuth in the browser and hands
 test("frame type catalog and plugin registry return validated list shapes", async () => {
   const types = await request("/api/frame/types", { host: "claude.ai" });
   assert.equal(types.status, 200);
-  assert.deepEqual(types.body.types, []);
+  assert.ok(Array.isArray(types.body.types));
+  assert.deepEqual(types.body.types.map((t) => t.name), ["design", "slides", "docs"]);
   const registry = await request("/api/organizations/local/plugins/registry", { host: "claude.ai" });
   assert.equal(registry.status, 200);
   assert.deepEqual(registry.body.data, []);

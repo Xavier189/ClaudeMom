@@ -6,6 +6,12 @@ export type CommandStatus = "ok" | "failed" | string;
 export type CommandResult<T> = T & { status: CommandStatus; message: string };
 
 export type UpstreamSource = "manual" | "ccswitch" | "magpie" | "codexpp";
+export type ApiFormat = "anthropic" | "openai_responses";
+
+export const API_FORMAT_LABELS: Record<ApiFormat, string> = {
+  anthropic: "Anthropic Messages",
+  openai_responses: "OpenAI Responses",
+};
 
 /** 一组上游（与 core `claude_mom::UpstreamProfile` 字段一致）。 */
 export type UpstreamProfile = {
@@ -13,6 +19,7 @@ export type UpstreamProfile = {
   name: string;
   baseUrl: string;
   apiKey: string;
+  apiFormat: ApiFormat;
   model: string;
   smallModel: string;
   models: string[];
@@ -44,7 +51,7 @@ export type ClaudeConfig = {
   forceBackgroundMode?: boolean;
   /** 打开 Cowork 的总开关（默认开）。 */
   cowork?: boolean;
-  /** 用 Claude 的合并式主页：对话和 Cowork 合在一起，没有「对话 | Cowork」切换（默认关）。 */
+  /** 用 Claude 的合并式主页：对话和 Cowork 合在一起，没有「对话 | Cowork」切换（默认开）。 */
   hubHome?: boolean;
   /** 录制版用哪个录制版本（前端 build id）；空 = 最新。 */
   template?: string;
@@ -60,9 +67,59 @@ export type ClaudeConfig = {
   codeShareHome?: boolean;
   /** 启动前把命令行建的会话加进 Desktop 的会话列表。 */
   importCliSessions?: boolean;
+  /** 开启手机遥控（本地 Desktop Bridge + 手机 Web/PWA 遥控页）。 */
+  remoteControl?: boolean;
+  /** 手机遥控监听 0.0.0.0（允许同 Wi-Fi / Tailscale 手机直连）。 */
+  remoteControlLan?: boolean;
+  /** 手机遥控固定端口（0 表示自动分配）。 */
+  remoteControlPort?: number;
+  /** 后台自动接管直接双击启动的官方 Claude Desktop。 */
+  autoTakeover?: boolean;
 };
 
-/** 页面扩展（与 core `extensions::ExtensionInfo` 一致）。 */
+export type AutostartStatus = {
+  supported: boolean;
+  enabled: boolean;
+};
+
+export type RemoteControlInfo = {
+  enabled: boolean;
+  running?: boolean;
+  host?: string;
+  port?: number;
+  url?: string;
+  pairCode?: string;
+  environments?: Array<{ id: string; machineName?: string; directory?: string; online?: boolean }>;
+  sessions?: Array<{ id: string; title?: string; status?: string; pendingPermissions?: number }>;
+};
+
+/** 多语言文本：字符串，或 `{ en, zh, ... }`。 */
+export type LocalizedText = string | Record<string, string>;
+
+/** 拓展包声明的一个配置项（与 core `extensions::config::ExtensionConfigField` 一致）。 */
+export type ExtensionConfigField = {
+  key: string;
+  type: "string" | "text" | "number" | "boolean" | "select" | "array" | "object";
+  title: LocalizedText;
+  description: LocalizedText;
+  default: unknown;
+  options: Array<{ value: unknown; label: string }>;
+  /** 按密码框显示；读回来的值是打码的。 */
+  secret: boolean;
+  min?: number;
+  max?: number;
+};
+
+/** 页面上次加载一个拓展包的结果（页面运行时回报的）。 */
+export type ExtensionRuntime = {
+  status: "pending" | "loading" | "loaded" | "failed";
+  error: string;
+  /** 它用了、但在 Claude 里还没有的接口。 */
+  unsupported: string[];
+  loadedAt: string;
+};
+
+/** 页面扩展 / 拓展包（与 core `extensions::ExtensionInfo` 一致）。 */
 export type ExtensionInfo = {
   id: string;
   name: string;
@@ -73,7 +130,93 @@ export type ExtensionInfo = {
   enabled: boolean;
   /** 清单有问题时的原因：这样的扩展不会生效，也不能启用。 */
   error: string | null;
+  /** manifest：页面扩展（js / css）；codexpp：Codex++ 拓展包（带页面接口、配置、后台）。 */
+  format: "manifest" | "codexpp";
+  /** page / styles / backend / mods / codexOnly */
+  capabilities: string[];
+  notes: string[];
+  configSchema: ExtensionConfigField[];
+  /** 生效配置，密钥项已打码；没有配置项时为 null。 */
+  config: Record<string, unknown> | null;
+  runtime: ExtensionRuntime | null;
 };
+
+/** 密钥项读回来的打码值；原样传回去表示不改。 */
+export const SECRET_MASK = "******";
+
+/** 取多语言文本：先中文，再英文，再随便一个。 */
+export function localizedText(text: LocalizedText | null | undefined): string {
+  if (text == null) return "";
+  if (typeof text === "string") return text;
+  const pick = Object.keys(text).find((key) => /^zh/i.test(key)) ?? Object.keys(text).find((key) => /^en/i.test(key)) ?? Object.keys(text)[0];
+  return pick ? String(text[pick]) : "";
+}
+
+/** 一个拓展包在 Claude 页面里的运行情况，给列表里那一行用；页面扩展、没启用的不显示。 */
+export function extensionRuntimeNote(item: ExtensionInfo): { tone: "ok" | "error" | "muted"; text: string } | null {
+  if (item.format !== "codexpp" || !item.enabled || item.error) return null;
+  const runtime = item.runtime;
+  if (!runtime || runtime.status === "pending" || runtime.status === "loading") {
+    return { tone: "muted", text: "还没在 Claude 页面里运行过：刷新 Claude 页面后生效" };
+  }
+  const firstLine = (text: string) => text.split("\n")[0].slice(0, 300);
+  if (runtime.status === "failed") return { tone: "error", text: `加载失败：${firstLine(runtime.error) || "脚本没有执行"}` };
+  if (runtime.error) return { tone: "error", text: `已加载，运行中出错：${firstLine(runtime.error)}` };
+  if (runtime.unsupported.length) return { tone: "muted", text: `已加载；这些接口在 Claude 里还不可用：${runtime.unsupported.join("、")}` };
+  return { tone: "ok", text: "已加载" };
+}
+
+/** 配置项在输入框里的文字。 */
+export function configInputText(field: ExtensionConfigField, value: unknown): string {
+  if (field.type === "array" || field.type === "object") return JSON.stringify(value ?? (field.type === "array" ? [] : {}), null, 2);
+  return value == null ? "" : String(value);
+}
+
+/** 把输入框里的文字变回配置值；写得不对时返回原因。 */
+export function parseConfigInput(field: ExtensionConfigField, text: string): { value: unknown } | { error: string } {
+  const title = localizedText(field.title) || field.key;
+  switch (field.type) {
+    case "number": {
+      const value = Number(text);
+      if (text.trim() === "" || !Number.isFinite(value)) return { error: `「${title}」要填数字` };
+      if (field.min != null && value < field.min) return { error: `「${title}」不能小于 ${field.min}` };
+      if (field.max != null && value > field.max) return { error: `「${title}」不能大于 ${field.max}` };
+      return { value };
+    }
+    case "boolean":
+      return { value: text === "true" };
+    case "select": {
+      const option = field.options.find((item) => String(item.value) === text);
+      return option ? { value: option.value } : { error: `「${title}」要从给出的选项里选` };
+    }
+    case "array":
+    case "object":
+      try {
+        const value: unknown = JSON.parse(text);
+        const isArray = Array.isArray(value);
+        if (field.type === "array" ? !isArray : isArray || value === null || typeof value !== "object") {
+          return { error: `「${title}」要填 JSON ${field.type === "array" ? "数组" : "对象"}` };
+        }
+        return { value };
+      } catch {
+        return { error: `「${title}」不是合法的 JSON` };
+      }
+    default:
+      return { value: text };
+  }
+}
+
+/** 整张配置表单要保存的值；有一项写得不对就返回那一项的原因。 */
+export function configValues(schema: ExtensionConfigField[], draft: Record<string, string>): { values: Record<string, unknown> } | { error: string } {
+  const values: Record<string, unknown> = {};
+  for (const field of schema) {
+    if (!(field.key in draft)) continue;
+    const parsed = parseConfigInput(field, draft[field.key]);
+    if ("error" in parsed) return parsed;
+    values[field.key] = parsed.value;
+  }
+  return { values };
+}
 
 /** 扩展市场的条目（与 `market::MarketEntry` 一致）。 */
 export type MarketEntry = {
@@ -150,13 +293,13 @@ export const SOURCE_LABELS: Record<string, string> = {
 };
 
 export const IMPORT_SOURCES: Array<{ id: UpstreamSource; label: string; detail: string }> = [
-  { id: "ccswitch", label: "cc-switch", detail: "导入 cc-switch 里的 Claude 供应商" },
+  { id: "ccswitch", label: "cc-switch", detail: "导入 Claude / Desktop 和 Codex 的 Anthropic、Responses 节点" },
   { id: "magpie", label: "Magpie", detail: "把 Magpie 的本机网关当上游" },
   { id: "codexpp", label: "Codex++", detail: "把 Codex++ 的本机网关当上游" },
 ];
 
 export function emptyProfile(): UpstreamProfile {
-  return { id: "", name: "", baseUrl: "", apiKey: "", model: "", smallModel: "", models: [], contextWindow: null, modelNames: {}, source: "manual", sourceId: "" };
+  return { id: "", name: "", baseUrl: "", apiKey: "", apiFormat: "anthropic", model: "", smallModel: "", models: [], contextWindow: null, modelNames: {}, source: "manual", sourceId: "" };
 }
 
 export function hostOf(url: string): string {
@@ -179,6 +322,8 @@ export function profileProblem(profile: UpstreamProfile): string | null {
   }
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "Base URL 要以 http:// 或 https:// 开头";
   if (/\/v1\/messages\/?$/.test(parsed.pathname)) return "Base URL 只写到根地址，不要带 /v1/messages";
+  if (/\/responses\/?$/.test(parsed.pathname)) return "Base URL 不要带 /responses，请保留它前面的地址";
+  if ((profile.apiFormat ?? "anthropic") === "anthropic" && /\/v1\/?$/.test(parsed.pathname)) return "Anthropic Base URL 不要带 /v1";
   if (!profile.model.trim()) return "选一个默认模型";
   return null;
 }
@@ -221,7 +366,8 @@ export function restartMessage(status: ClaudeStatus | null): string | null {
 
 /** 启动前还差什么：按顺序列出，界面逐条给按钮。 */
 export function setupSteps(status: ClaudeStatus | null, active: UpstreamProfile | null): Array<{ id: "upstream" | "node" | "trust"; text: string }> {
-  if (!status || !status.supported) return [];
+  // 没认出 Claude 时其它缺项照样列出：顶栏只说「需要先安装」，Node 这类缺项不能被它盖住（#46）。
+  if (!status) return [];
   const steps: Array<{ id: "upstream" | "node" | "trust"; text: string }> = [];
   if (!active || profileProblem(active)) steps.push({ id: "upstream", text: "先添加一组上游并选好默认模型" });
   if (!status.nodeAvailable) steps.push({ id: "node", text: "需要 Node.js（支持 fetch 与 WebSocket 的版本）" });

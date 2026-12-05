@@ -18,7 +18,8 @@ const ALLOWED_HUMAN_NAMES = new Set(["Xavier189", "Xavier"]);
 const NOREPLY_IDENTITY_RE = /^([A-Za-z0-9-]+(?:\[bot\])?) <(?:\d+\+)?([A-Za-z0-9-]+(?:\[bot\])?)@users\.noreply\.github\.com>$/;
 const GITHUB_WEB_FLOW_RE = /^GitHub <noreply@github\.com>$/;
 
-const ALLOWED_MACOS_FIXTURE_USERS = new Set(["dana", "mac", "example", "user", "yourname"]);
+const ALLOWED_MACOS_FIXTURE_USERS = new Set(["dana", "mac", "me", "example", "user", "yourname"]);
+const ALLOWED_TEST_CREDENTIAL_FIXTURES = new Set(["sk-ant-oat01-real-oauth"]);
 const SECRET_PATTERNS = [
   { id: "Anthropic API Key", regex: /\bsk-ant-[A-Za-z0-9_-]{12,}/ },
   { id: "GitHub Classic Token", regex: /\bgh[pousr]_[A-Za-z0-9]{20,}/ },
@@ -50,7 +51,8 @@ export function validateGitIdentity(ident) {
 
 export function scanLineForLeaks(line) {
   for (const { id, regex } of SECRET_PATTERNS) {
-    if (regex.test(line)) {
+    const match = line.match(regex);
+    if (match && !ALLOWED_TEST_CREDENTIAL_FIXTURES.has(match[0])) {
       return `检测到疑似凭证 (${id})`;
     }
   }
@@ -107,13 +109,9 @@ export const PERSONAL_INVARIANTS = [
     mustContain: ["THEME_RENDERER_FEATURE_IDS", "enableLocalThemeRenderer(result)"],
     fix: "检查 crates/claude-local/runtime/proxy.mjs 的 resolvedBootstrap 是否仍调用 enableLocalThemeRenderer(result)。",
   },
-  {
-    id: "INV-CUSTOM-05",
-    title: "本地托管模式隐藏不可下载的云端示例 Skills",
-    file: "crates/claude-local/runtime/proxy.mjs",
-    mustContain: ['slug === "skills" && runtime.managed && !runtime.recordedDir', "Cloud skill archive is unavailable in local mode"],
-    fix: "检查 crates/claude-local/runtime/proxy.mjs 对托管模式云端 skills 空列表与 404 下载提示的处理。",
-  },
+  // 注：旧 INV-CUSTOM-05（托管模式隐藏不可下载云端示例 Skills）已由上游 v0.1.15 原生
+  // runtime/skills.mjs 等价覆盖并增强（自动禁用不可下载的云端示例技能、404 拦截，并开放本地 ~/.claude/skills 与 ZIP 上传），
+  // 由 crates/claude-local/runtime/skills.test.mjs 与 managed.test.mjs 回归守护。
   {
     id: "INV-CUSTOM-06",
     title: "流式连接中断销毁与关停连接池释放",
@@ -197,7 +195,12 @@ const GOVERNANCE_FILES = [
 ];
 
 function git(args, cwd = REPO_ROOT) {
-  return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  return execFileSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+    stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
 }
 
 function tryGit(args, cwd = REPO_ROOT) {

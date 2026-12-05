@@ -17,6 +17,8 @@ test("validateGitIdentity allows maintainer noreply and official GitHub bots onl
 
 test("scanLineForLeaks catches local home paths, keys, and tokens while allowing upstream fixtures", () => {
   assert.equal(scanLineForLeaks('const p = "/Users/dana/Documents/taxes";'), null);
+  assert.equal(scanLineForLeaks('const p = "/Users/me/app";'), null);
+  assert.equal(scanLineForLeaks('gatewayBetaHeader("oauth-2025-04-20", "sk-ant-oat01-real-oauth")'), null);
   assert.equal(scanLineForLeaks('assert_eq!(escape_cwd("/Users/mac/Desktop/reclaude2api"));'), null);
   assert.equal(scanLineForLeaks('pem.starts_with(b"-----BEGIN PRIVATE KEY-----")'), null);
 

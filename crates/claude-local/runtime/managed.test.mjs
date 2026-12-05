@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import { after, before, test } from "node:test";
 import { all, asBool, asInt, asMsg, asStr, decode, frame, get, ld, vi } from "./rpc.mjs";
 import { createOfficialAssets, loadCoworkSystemPrompt } from "./official-assets.mjs";
-import { createGatewayStreamParser, createStateStore, dropUnroutedModels, gatewayBody, gatewayHttpError, isLocalNetworkHost, isPrivateFile, gatewayModel, gatewayTarget, mergePoolModels, modelLabel, modelSelectors, modelWindow, normalizeCurrentUserAccess, opencodeSessionHeaders, planProfile, requestSessionId, runtimeConfig, withConversationCache } from "./runtime.mjs";
+import { createGatewayStreamParser, createStateStore, dropUnroutedModels, gatewayBetaHeader, gatewayBody, gatewayHttpError, isLocalNetworkHost, isPrivateFile, gatewayModel, gatewayTarget, localSessionKey, mergePoolModels, modelLabel, modelSelectors, modelWindow, normalizeCurrentUserAccess, opencodeSessionHeaders, planProfile, requestSessionId, runtimeConfig, withConversationCache } from "./runtime.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const testCaDir = process.env.CLAUDE_LOCAL_TEST_CA_DIR || path.join(here, "ca");
@@ -119,6 +119,10 @@ async function start(extra = {}, runtimeDir = path.join(root, "runtime")) {
       CLAUDE_LOCAL_READY_FILE: ready,
       CLAUDE_LOCAL_INSTANCE_ID: instanceId,
       CLAUDE_LOCAL_STATE_FILE: path.join(root, "state.json"),
+      CLAUDE_LOCAL_ARTIFACT_ROOT: path.join(root, "artifacts"),
+      CLAUDE_LOCAL_FRAME_ROOT: path.join(root, "frame-runtime"),
+      CLAUDE_LOCAL_SKILLS_ROOT: path.join(root, "skills"),
+      CLAUDE_LOCAL_SKILLS_SOURCES: "[]",
       CLAUDE_LOCAL_CACHE_DIR: path.join(root, "cache"),
       CLAUDE_LOCAL_WEB_I18N_DIR: path.join(root, "catalogs"),
       CLAUDE_LOCAL_GATEWAY_URL: `http://127.0.0.1:${gatewayPort}/gw/desktop`,
@@ -197,6 +201,7 @@ before(async () => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), "claude-managed-"));
   writeAsar(path.join(root, "desktop-resources"), {
     "index.html": '<!doctype html><html data-build-id="fixture-build"><head><meta charset="UTF-8"><link rel="preload" href="/assets/v1/main.js"><script>window.fixtureAppStarted = true;</script><script type="module" src="/assets/v1/main.js"></script></head><body><div id="root"></div></body></html>',
+    "frame-shell.html": '<!doctype html><html><head><meta charset="UTF-8"></head><body><div id="frame-slot"></div></body></html>',
     "assets/v1/main.js": "export const localOfficialAsset = true;",
     "i18n/en-US.json": JSON.stringify({ greeting: "Hello" }),
     "i18n/dynamic/en-US.json": JSON.stringify({ dynamic: "Hello" }),
@@ -204,7 +209,7 @@ before(async () => {
     "audio/tone.mp3": Buffer.from([0x49, 0x44, 0x33]),
   });
   fs.mkdirSync(path.join(root, "runtime", "scripts"), { recursive: true });
-  for (const file of ["proxy.mjs", "conversation-service.mjs", "rpc.mjs", "runtime.mjs", "official-assets.mjs", "extensions.mjs", "plugins.mjs", "connectors.mjs", "projects.mjs", "memory.mjs", "magpie-artifacts.mjs", "session-handoff.mjs", "scripts/patch-dictation-start.mjs"]) {
+  for (const file of ["proxy.mjs", "conversation-service.mjs", "rpc.mjs", "runtime.mjs", "gateway.mjs", "responses.mjs", "official-assets.mjs", "extensions.mjs", "page-api.mjs", "ext-backend.mjs", "ext-backend-runner.mjs", "plugins.mjs", "connectors.mjs", "projects.mjs", "memory.mjs", "magpie-artifacts.mjs", "session-handoff.mjs", "skills.mjs", "artifacts.mjs", "remote-bridge.mjs", "remote-ui.html", "scripts/patch-dictation-start.mjs"]) {
     fs.copyFileSync(path.join(here, file), path.join(root, "runtime", file));
   }
   fs.copyFileSync(
@@ -299,7 +304,7 @@ test("managed readiness reports an assigned port and health polling is not clien
   assert.equal(first.json.lastClientAt, null);
   assert.equal(second.json.lastClientAt, null);
   assert.equal(Object.hasOwn(first.json, "token"), false);
-  assert.equal(fs.statSync(service.readyFile).mode & 0o777, 0o600);
+  if (process.platform !== "win32") assert.equal(fs.statSync(service.readyFile).mode & 0o777, 0o600);
   await request(service, "/api/bootstrap", { host: "claude.ai" });
   const active = await request(service, "/__codex_claude_local/health");
   assert.equal(typeof active.json.lastClientAt, "string");
@@ -1013,42 +1018,6 @@ test("pass-through tunnels use the configured upstream proxy and abort when Clau
   }
 });
 
-test("managed cloud skills inventory excludes unavailable archives while explicit replay keeps recorded skills", async () => {
-  const inventoryPath = "/api/organizations/local/skills/list-skills";
-  const downloadPath = "/api/organizations/local/skills/download-dot-skill-file?skill_id=recorded-skill";
-  const synthetic = await request(service, inventoryPath, { host: "claude.ai" });
-  assert.equal(synthetic.status, 200);
-  assert.deepEqual(synthetic.json, { skills: [] });
-  const unavailable = await request(service, downloadPath, { host: "claude.ai" });
-  assert.equal(unavailable.status, 404);
-  assert.equal(unavailable.json.error.type, "not_found_error");
-
-  const runtimeDir = path.join(root, "skills-runtime");
-  fs.cpSync(path.join(root, "runtime"), runtimeDir, { recursive: true });
-  fs.mkdirSync(path.join(runtimeDir, ".cache"), { recursive: true });
-  fs.writeFileSync(path.join(runtimeDir, "mock", ".codex-plus-template"), "");
-  const recordedSkills = { skills: [{ id: "recorded-skill", name: "recorded-skill", enabled: true }] };
-  fs.writeFileSync(path.join(runtimeDir, "mock", "api", "skills.json"), JSON.stringify(recordedSkills));
-
-  for (const extra of [
-    {},
-    { CLAUDE_LOCAL_RECORDED_DIR: runtimeDir },
-    { CLAUDE_LOCAL_MANAGED: "0" },
-  ]) {
-    const instance = await start({ CLAUDE_LOCAL_CACHE_DIR: path.join(runtimeDir, ".cache"), ...extra }, runtimeDir);
-    try {
-      const production = !extra.CLAUDE_LOCAL_RECORDED_DIR && extra.CLAUDE_LOCAL_MANAGED !== "0";
-      const inventory = await request(instance, inventoryPath, { host: "claude.ai" });
-      assert.equal(inventory.status, 200);
-      assert.deepEqual(inventory.json, production ? { skills: [] } : recordedSkills);
-      const download = await request(instance, downloadPath, { host: "claude.ai" });
-      assert.equal(download.status, production ? 404 : 204);
-    } finally {
-      await stop(instance, extra.CLAUDE_LOCAL_MANAGED === "0");
-    }
-  }
-});
-
 test("clean managed runtime uses synthetic bootstrap and configured catalogs without private recordings", async () => {
   for (const pathname of ["/edge-api/bootstrap", "/api/bootstrap", "/api/bootstrap/local/app_start"]) {
     const result = await request(service, pathname, { host: "claude.ai" });
@@ -1060,7 +1029,11 @@ test("clean managed runtime uses synthetic bootstrap and configured catalogs wit
     for (const id of ["3829528001", "1253327512"]) {
       assert.deepEqual(result.json.org_growthbook.features[id], { defaultValue: true });
     }
-    assert.deepEqual(result.json.current_user_access.features, []);
+    assert.deepEqual(result.json.current_user_access.features, [
+      { feature: "cobalt_plinth", status: "available" },
+      { feature: "wiggle", status: "available" },
+      { feature: "mcp_artifacts", status: "available" },
+    ]);
     assert.equal(result.json.activeOrganization.uuid, result.json.resolved_org_uuid);
     assert.equal(result.json.activeOrganization.uuid, result.json.account.organization_uuid);
     assert.equal(result.json.account.memberships[0].organization.uuid, result.json.activeOrganization.uuid);
@@ -1199,19 +1172,90 @@ test("selected model falls back to the gateway default window instead of 200k", 
 test("gateway forwarding preserves the configured root, authentication and selected provider/model", async () => {
   for (const host of [undefined, "api.anthropic.com"]) {
     const result = await request(service, "/v1/messages?choice=1", {
-      host, body: { model: modelIds[2], messages: [{ role: "user", content: "test prompt" }], diagnostics: {}, metadata: { diagnostics: {}, user_id: "preserved" } },
+      host,
+      extraHeaders: { "anthropic-beta": "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14" },
+      body: { model: modelIds[2], messages: [{ role: "user", content: "test prompt" }], diagnostics: {}, metadata: { diagnostics: {}, user_id: "preserved" } },
     });
     assert.equal(result.status, 200);
     const call = received.at(-1);
     assert.equal(call.path, "/gw/desktop/v1/messages?choice=1");
     assert.equal(call.headers.authorization, "Bearer test-local-gateway-token");
     assert.equal(call.headers["x-api-key"], "test-local-gateway-token");
+    assert.equal(call.headers["anthropic-beta"], "claude-code-20250219,interleaved-thinking-2025-05-14");
     assert.equal(call.body.model, modelIds[2]);
     assert.equal(call.body.diagnostics, undefined);
     assert.deepEqual(call.body.metadata, { user_id: "preserved" });
   }
   const result = await request(service, "/v1/models");
   assert.deepEqual(result.json.data.map((entry) => entry.id), modelIds);
+});
+
+test("Code OAuth beta header is stripped for API keys and local sessionKey encodes the local account UUID (#45)", async () => {
+  assert.equal(gatewayBetaHeader("oauth-2025-04-20", "sk-ant-api03-test"), undefined);
+  assert.equal(
+    gatewayBetaHeader("claude-code-20250219, oauth-2025-04-20, effort-2025-11-24", "sk-relay-key"),
+    "claude-code-20250219,effort-2025-11-24",
+  );
+  assert.equal(
+    gatewayBetaHeader("claude-code-20250219,oauth-2025-04-20", "sk-ant-oat01-real-oauth"),
+    "claude-code-20250219,oauth-2025-04-20",
+  );
+
+  // 验证 Desktop 6.x 的 Qk(sessionKey) 算法能从 sk-ant-sid02- 前缀准确还原 ACCOUNT.uuid
+  const accountUuid = "c46bd1eb-fbbf-4e5a-9bb3-5ebe8521eb54";
+  const sid = localSessionKey(accountUuid);
+  assert.ok(sid.startsWith("sk-ant-sid02-"));
+  const decodedHex = Buffer.from(sid.slice(13, 35), "base64url").toString("hex");
+  const decodedUuid = `${decodedHex.slice(0, 8)}-${decodedHex.slice(8, 12)}-${decodedHex.slice(12, 16)}-${decodedHex.slice(16, 20)}-${decodedHex.slice(20)}`;
+  assert.equal(decodedUuid, accountUuid);
+
+  const bootstrap = await request(service, "/api/bootstrap", { host: "claude.ai" });
+  const cookies = bootstrap.headers["set-cookie"] ?? [];
+  const sessionCookie = cookies.find((cookie) => cookie.startsWith("sessionKey="));
+  const orgCookie = cookies.find((cookie) => cookie.startsWith("lastActiveOrg="));
+  assert.ok(sessionCookie?.includes(`sessionKey=${sid};`), `expected encoded sessionKey, got ${sessionCookie}`);
+  assert.ok(sessionCookie?.includes("Max-Age=34560000") && sessionCookie?.includes("HttpOnly") && sessionCookie?.includes("Secure"));
+  assert.ok(orgCookie?.includes("Max-Age=34560000"));
+
+  // api.anthropic.com OAuth 换票链与 CLI bootstrap 均在本地完成，不泄露假令牌到真官方
+  const scope = "user:inference user:profile user:sessions:claude_code";
+  const auth = await request(service, "/v1/oauth/e0e877d3-8475-44a1-a501-4fc431b085ab/authorize", {
+    host: "api.anthropic.com",
+    method: "POST",
+    body: { redirect_uri: "https://console.anthropic.com/oauth/code/callback", scope, state: "st1" },
+  });
+  assert.equal(auth.status, 200);
+  assert.ok(auth.json.code);
+
+  const exchanged = await request(service, "/v1/oauth/token", {
+    host: "api.anthropic.com",
+    method: "POST",
+    body: { grant_type: "authorization_code", code: auth.json.code },
+  });
+  assert.equal(exchanged.status, 200);
+  assert.equal(exchanged.json.scope, scope);
+  assert.ok(exchanged.json.access_token.startsWith("local-access-"));
+
+  const oauthProfile = await request(service, "/api/oauth/profile", { host: "api.anthropic.com" });
+  assert.equal(oauthProfile.status, 200);
+  assert.equal(oauthProfile.json.account.uuid, accountUuid);
+  assert.equal(oauthProfile.json.organization.organization_type, "claude_max");
+  assert.equal(oauthProfile.json.organization.rate_limit_tier, "default_claude_max_20x");
+
+  const oauthAccount = await request(service, "/api/oauth/account", { host: "api.anthropic.com" });
+  assert.equal(oauthAccount.status, 200);
+  assert.equal(oauthAccount.json.account.uuid, accountUuid);
+
+  const revoke = await request(service, "/v1/oauth/token/revoke", {
+    host: "api.anthropic.com",
+    method: "POST",
+    body: { token: exchanged.json.access_token },
+  });
+  assert.equal(revoke.status, 200);
+
+  const cliBootstrap = await request(service, "/api/claude_cli/bootstrap", { host: "api.anthropic.com" });
+  assert.equal(cliBootstrap.status, 200);
+  assert.equal(cliBootstrap.json.enabled, true);
 });
 
 test("remote HTTPS gateway requests route through the configured upstream proxy", async () => {
@@ -1373,7 +1417,7 @@ test("RPC sends preserve model choice, switching, complete history and restart s
   const saved = JSON.parse(fs.readFileSync(path.join(root, "state.json"), "utf8"));
   assert.equal(saved.conversations[0].turns[0].model, modelIds[1]);
   assert.equal(saved.conversations[0].model, modelIds[2]);
-  assert.equal(fs.statSync(path.join(root, "state.json")).mode & 0o777, 0o600);
+  if (process.platform !== "win32") assert.equal(fs.statSync(path.join(root, "state.json")).mode & 0o777, 0o600);
   service = await start();
   await rpc("SendAndSettle", send(conv, "third test"));
   assert.equal(received.at(-1).body.model, modelIds[2]);
@@ -1469,6 +1513,51 @@ test("REST completions show the upstream's error in the reply and end the stream
   assert.deepEqual(detail.json.chat_messages.map((m) => [m.sender, m.text]), [["human", "case:crlf"], ["assistant", "换行 ok"]]);
   assert.equal(detail.json.current_leaf_message_uuid, detail.json.chat_messages[1].uuid);
   assert.equal(service.output().includes("invalid x-api-key"), false, "受管模式不把上游错误细节写进日志");
+});
+
+test("Responses upstream serves Code, REST Chat and title requests through the managed proxy", async () => {
+  const seen = [];
+  const responses = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks));
+    seen.push({ path: req.url, body, auth: req.headers.authorization, anthropicKey: req.headers["x-api-key"] });
+    const output = { id: "resp_fixture", status: "completed", model: "gpt-fixture", output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Responses fixture OK" }] }], usage: { input_tokens: 3, output_tokens: 4 } };
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify(output));
+  });
+  responses.listen(0, "127.0.0.1");
+  await once(responses, "listening");
+  let instance;
+  try {
+    instance = await start({
+      CLAUDE_LOCAL_GATEWAY_URL: `http://127.0.0.1:${responses.address().port}/v1`,
+      CLAUDE_LOCAL_GATEWAY_API_FORMAT: "openai_responses",
+      CLAUDE_LOCAL_GATEWAY_MODEL: "gpt-fixture",
+      CLAUDE_LOCAL_GATEWAY_MODELS: '["gpt-fixture"]',
+    });
+    const code = await request(instance, "/v1/messages", { body: { model: "claude-opus-4-8", max_tokens: 64, messages: [{ role: "user", content: "code fixture" }] } });
+    assert.equal(code.status, 200);
+    assert.equal(code.json.content[0].text, "Responses fixture OK");
+    const chat = await request(instance, `/api/organizations/local/chat_conversations/${crypto.randomUUID()}/completion`, { host: "claude.ai", body: { prompt: "chat fixture" } });
+    assert.equal(chat.status, 200);
+    assert.match(chat.bytes.toString(), /Responses fixture OK/);
+    assert.equal(sseEvents(chat.bytes).at(-1).event, "message_stop");
+    const title = await request(instance, `/api/organizations/local/chat_conversations/${crypto.randomUUID()}/title`, { host: "claude.ai", body: { message_content: "title fixture" } });
+    assert.equal(title.json.title, "Responses fixture OK");
+    assert.ok(seen.length >= 3);
+    for (const call of seen) {
+      assert.equal(call.path, "/v1/responses");
+      assert.equal(call.body.model, "gpt-fixture");
+      assert.equal(call.body.store, false);
+      assert.equal(call.auth, "Bearer test-local-gateway-token");
+      assert.equal(call.anthropicKey, undefined);
+    }
+  } finally {
+    await stop(instance);
+    responses.closeAllConnections();
+    await new Promise((resolve) => responses.close(resolve));
+  }
 });
 
 test("REST chats reopen with the last selected model and use it for the next reply", async () => {
@@ -1676,6 +1765,152 @@ test("projects keep their instructions and knowledge, hand them to the model in 
   assert.equal(remaining.includes(rpcConv), true);
 });
 
+test("installed template lists its example skills as disabled so Claude does not download them", async () => {
+  // 技能内容只在 Anthropic 服务器上，本地装不上；标成已启用会让每次同步都失败（#16）。
+  const runtimeDir = path.join(root, "skills-runtime");
+  fs.cpSync(path.join(root, "runtime"), runtimeDir, { recursive: true });
+  fs.writeFileSync(path.join(runtimeDir, "mock", ".codex-plus-template"), "");
+  fs.writeFileSync(path.join(runtimeDir, "mock", "api", "skills.json"), JSON.stringify({
+    skills: [{ id: "morning", name: "morning", enabled: true }, { id: "learn", name: "learn", enabled: false }],
+  }));
+  const instance = await start({ CLAUDE_LOCAL_CACHE_DIR: path.join(runtimeDir, ".cache") }, runtimeDir);
+  try {
+    const list = await request(instance, "/api/organizations/local/skills/list-skills", { host: "claude.ai" });
+    assert.deepEqual(list.json.skills, [{ id: "morning", name: "morning", enabled: false }, { id: "learn", name: "learn", enabled: false }]);
+    const download = await request(instance, "/api/organizations/local/skills/download-dot-skill-file?skill_id=morning&entrypoint=local-agent", { host: "claude.ai" });
+    assert.equal(download.status, 404);
+    assert.equal(download.json.error.type, "not_found_error");
+  } finally {
+    await stop(instance);
+  }
+});
+
+test("1p recorded mode exposes local skills, serves .skill zips, and persists uploaded skill ZIPs across restarts", async () => {
+  const { buildZip, parseZip } = await import("./skills.mjs");
+  const skillsRoot = path.join(root, "skills-e2e-store");
+  const claudeHomeSkills = path.join(root, "skills-e2e-home");
+  const skillsPluginRoot = path.join(root, "skills-e2e-plugin");
+
+  // 1. 预置 ~/.claude/skills 里的本地技能
+  fs.mkdirSync(path.join(claudeHomeSkills, "code-review", "scripts"), { recursive: true });
+  fs.writeFileSync(
+    path.join(claudeHomeSkills, "code-review", "SKILL.md"),
+    "---\nname: code-review\ndescription: Local CLI review skill\n---\n\nAlways review diffs carefully.\n"
+  );
+  fs.writeFileSync(path.join(claudeHomeSkills, "code-review", "scripts", "lint.sh"), "#!/bin/sh\necho ok\n");
+
+  // 2. 预置 skills-plugin 里 magpie 同步的用户技能与桌面端内置技能（内置应被跳过）
+  const pluginOrg = path.join(skillsPluginRoot, "acc-1", "org-1");
+  fs.mkdirSync(path.join(pluginOrg, "skills", "magpie-helper"), { recursive: true });
+  fs.mkdirSync(path.join(pluginOrg, "skills", "setup-claude"), { recursive: true });
+  fs.writeFileSync(path.join(pluginOrg, "manifest.json"), JSON.stringify({
+    skills: [
+      { skillId: "magpie-1", name: "magpie-helper", creatorType: "user", enabled: true },
+      { skillId: "setup-claude", name: "setup-claude", creatorType: "anthropic", enabled: true },
+    ],
+  }));
+  fs.writeFileSync(
+    path.join(pluginOrg, "skills", "magpie-helper", "SKILL.md"),
+    "---\nname: magpie-helper\ndescription: Synced by magpie\n---\n\nMagpie body.\n"
+  );
+  fs.writeFileSync(
+    path.join(pluginOrg, "skills", "setup-claude", "SKILL.md"),
+    "---\nname: setup-claude\ndescription: Builtin\n---\n\nBuiltin.\n"
+  );
+
+  const env = {
+    CLAUDE_LOCAL_SKILLS_ROOT: skillsRoot,
+    CLAUDE_LOCAL_SKILLS_SOURCES: JSON.stringify([
+      { kind: "claude-home", path: claudeHomeSkills },
+      { kind: "skills-plugin", path: skillsPluginRoot },
+    ]),
+  };
+
+  let uploadedId = "";
+  const first = await start(env);
+  try {
+    // 列表与「自定义 → Skills → 我的」均可见本机已有技能且不含内置 setup-claude
+    const list = await request(first, "/api/organizations/local/skills/list-skills?include_wiggle_skills=true&entrypoint=local-agent", { host: "claude.ai" });
+    assert.equal(list.status, 200);
+    const names = list.json.skills.map((s) => s.name).sort();
+    assert.deepEqual(names, ["code-review", "magpie-helper"]);
+    const codeReview = list.json.skills.find((s) => s.name === "code-review");
+    assert.equal(codeReview.enabled, true);
+    assert.equal(codeReview.creator_type, "user");
+
+    const mine = await request(first, "/api/organizations/local/library/mine?kind=skill", { host: "claude.ai" });
+    assert.equal(mine.status, 200);
+    assert.deepEqual(mine.json.items.map((item) => item.name).sort(), ["code-review", "magpie-helper"]);
+    assert.equal(mine.json.items[0].viewer.installed.can_toggle, true);
+
+    // 下载 .skill 包给 Cowork 挂载
+    const dl = await request(first, `/api/organizations/local/skills/download-dot-skill-file?skill_id=${encodeURIComponent(codeReview.id)}&entrypoint=local-agent`, { host: "claude.ai" });
+    assert.equal(dl.status, 200);
+    assert.equal(dl.headers["content-type"], "application/zip");
+    const unpacked = parseZip(dl.bytes);
+    assert.equal(unpacked.commonTopDir, "code-review");
+    assert.ok(unpacked.files.some((f) => f.path === "SKILL.md"));
+    assert.ok(unpacked.files.some((f) => f.path === "scripts/lint.sh" && f.data.toString("utf8").includes("echo ok")));
+
+    // 通过「添加 Skill」上传自定义技能 ZIP（保留 SKILL.md、脚本与模板）
+    const zipBuf = buildZip([
+      { name: "deploy-pack/SKILL.md", data: Buffer.from("---\nname: deploy-pack\ndescription: Custom deploy pack\n---\n\nRun deploy script.\n") },
+      { name: "deploy-pack/scripts/deploy.sh", data: Buffer.from("#!/bin/sh\necho deploy\n"), mode: 0o755 },
+      { name: "deploy-pack/templates/release.md", data: Buffer.from("# Release {{version}}\n") },
+    ]);
+    const boundary = "----ClaudeMomSkillBoundary";
+    const multipartBody = Buffer.concat([
+      Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="deploy-pack.zip"\r\nContent-Type: application/zip\r\n\r\n`),
+      zipBuf,
+      Buffer.from(`\r\n--${boundary}--\r\n`),
+    ]);
+    const up = await request(first, "/api/organizations/local/skills/upload-skill?overwrite=false&only_if_contained=true", {
+      host: "claude.ai",
+      method: "POST",
+      type: `multipart/form-data; boundary=${boundary}`,
+      body: multipartBody,
+    });
+    assert.equal(up.status, 200);
+    assert.deepEqual(up.json.validation_errors, []);
+    assert.equal(up.json.only_if_contained, true);
+    assert.equal(up.json.skill.name, "deploy-pack");
+    assert.equal(up.json.skill.enabled, true);
+    uploadedId = up.json.skill.id;
+
+    // 关闭 code-review 开关，验证持久化
+    const dis = await request(first, "/api/organizations/local/skills/disable-skill", {
+      host: "claude.ai",
+      method: "POST",
+      body: { skill_id: codeReview.id },
+    });
+    assert.equal(dis.status, 200);
+    assert.equal(dis.json.skill.enabled, false);
+  } finally {
+    await stop(first);
+  }
+
+  // 重启本地服务后，上传的 ZIP 技能（含脚本和模板）与启停状态均保留
+  const second = await start(env);
+  try {
+    const list2 = await request(second, "/api/organizations/local/skills/list-skills", { host: "claude.ai" });
+    assert.equal(list2.status, 200);
+    const deploy = list2.json.skills.find((s) => s.id === uploadedId);
+    const review = list2.json.skills.find((s) => s.name === "code-review");
+    assert.ok(deploy, "uploaded skill must survive restart");
+    assert.equal(deploy.enabled, true);
+    assert.equal(review.enabled, false, "disabled toggle must survive restart");
+
+    const dl2 = await request(second, `/api/organizations/local/skills/download-dot-skill-file?skill_id=${encodeURIComponent(uploadedId)}`, { host: "claude.ai" });
+    assert.equal(dl2.status, 200);
+    const parsed2 = parseZip(dl2.bytes);
+    assert.deepEqual(
+      parsed2.files.map((f) => f.path).sort(),
+      ["SKILL.md", "scripts/deploy.sh", "templates/release.md"]
+    );
+  } finally {
+    await stop(second);
+  }
+});
 test("enabled extension packages are injected into the page shell and served same-origin", async () => {
   const resources = path.join(root, "desktop-resources-nonce");
   writeAsar(resources, {
@@ -1750,6 +1985,225 @@ test("enabled extension packages are injected into the page shell and served sam
     assert.doesNotMatch(await shellOf(instance), /__codex_plus\/ext\//);
   } finally {
     await stop(instance);
+  }
+});
+
+// 计划样本由 Rust 测试生成（src/extensions/plan.rs 的 the_plan_matches_the_fixture_the_node_tests_use），两边对同一份形状。
+function writePagePlan(planFile, packageRoot, { mode = 0o600, mutate = (plan) => plan } = {}) {
+  const text = fs.readFileSync(path.join(here, "fixtures", "page-plan.json"), "utf8")
+    .split("<ROOT>").join(JSON.stringify(packageRoot).slice(1, -1))
+    .split("<RUNTIME>").join("window.fixtureRuntime = true;");
+  fs.writeFileSync(planFile, JSON.stringify(mutate(JSON.parse(text))), { mode });
+  fs.chmodSync(planFile, mode);
+}
+
+test("codexpp packages get the page runtime, one script each, and a guarded way to call their backend", async () => {
+  const resources = path.join(root, "desktop-resources-codexpp");
+  writeAsar(resources, {
+    "index.html": '<!doctype html><html data-build-id="fixture-build"><head><meta charset="UTF-8"><script nonce="n1">window.fixtureAppStarted = true;</script></head><body></body></html>',
+  });
+  const home = path.join(root, "codexpp-home");
+  const dir = path.join(home, "extensions", "demo");
+  fs.mkdirSync(path.join(dir, "css"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "codexpp.json"), "{}");
+  // 文件夹里有 codexpp.json：即使同时放了 manifest.json 并启用，也不走旧格式那条注入。
+  fs.writeFileSync(path.join(dir, "manifest.json"), JSON.stringify({ id: "demo", name: "Demo", version: "1.0.0", scripts: ["main.js"] }));
+  fs.writeFileSync(path.join(dir, "main.js"), "window.demoRan = 1;");
+  fs.writeFileSync(path.join(dir, "css", "a.css"), "body { color: red; }");
+  fs.writeFileSync(path.join(dir, "backend.mjs"), `
+    export default function create(ctx) {
+      let count = 0;
+      return {
+        status: (params) => ({ count: ++count, params, host: ctx.host, extension: ctx.extension, cwd: process.cwd(), leaked: Object.keys(process.env).filter((name) => /^(CLAUDE_LOCAL_|CODEX_PLUS_)/.test(name)) }),
+        config: () => ctx.config,
+        fail: () => { throw new Error("boom"); },
+        tick: () => { ctx.emit("tick", { n: 1 }); return true; },
+        hidden: () => "not declared",
+      };
+    }`);
+  const state = path.join(home, "extensions.json");
+  fs.writeFileSync(state, JSON.stringify({ enabled: ["demo"] }));
+  const planFile = path.join(home, "page-plan.json");
+  const statusFile = path.join(home, "page-status.json");
+  writePagePlan(planFile, home);
+
+  const instance = await start({
+    CLAUDE_LOCAL_DESKTOP_RESOURCES: resources,
+    CLAUDE_LOCAL_EXTENSIONS_DIR: path.join(home, "extensions"),
+    CLAUDE_LOCAL_EXTENSIONS_STATE: state,
+    CLAUDE_LOCAL_PAGE_PLAN: planFile,
+    CLAUDE_LOCAL_PAGE_STATUS: statusFile,
+  });
+  const sameOrigin = { "sec-fetch-site": "same-origin" };
+  const get = (pathname, extraHeaders = sameOrigin) => request(instance, pathname, { host: "claude.ai", extraHeaders });
+  const shellOf = async () => (await request(instance, "/new", { host: "claude.ai" })).bytes.toString("utf8");
+  try {
+    const html = await shellOf();
+    assert.ok(html.includes(
+      '<script src="/__codex_plus/rt/runtime.js" nonce="n1" defer></script><script src="/__codex_plus/pkg/l-demo.js" nonce="n1" defer></script><script nonce="n1">',
+    ), html);
+    assert.doesNotMatch(html, /__codex_plus\/ext\/demo\//);
+    assert.equal((await get("/__codex_plus/ext/demo/main.js")).status, 404);
+
+    // 运行时带着令牌：只给同源请求，占位符换成本次启动的令牌。
+    const runtimeScript = await get("/__codex_plus/rt/runtime.js");
+    assert.equal(runtimeScript.status, 200);
+    assert.equal(runtimeScript.headers["content-type"], "text/javascript; charset=utf-8");
+    assert.equal(runtimeScript.headers["cache-control"], "no-store");
+    const source = runtimeScript.bytes.toString("utf8");
+    assert.doesNotMatch(source, /__CODEXPP_PAGE_TOKEN__/);
+    assert.ok(source.endsWith("window.fixtureRuntime = true;"));
+    const boot = JSON.parse(/^window\.__codexPlusClaudeBoot = (.*);$/m.exec(source)[1]);
+    assert.match(boot.token, /^[0-9a-f]{64}$/);
+    assert.deepEqual(boot.packages, [{ key: "local:demo", name: "Demo", slug: "l-demo" }]);
+    for (const headers of [{}, { "sec-fetch-site": "cross-site" }, { "sec-fetch-site": "same-site" }]) {
+      assert.equal((await get("/__codex_plus/rt/runtime.js", headers)).status, 404);
+      assert.equal((await get("/__codex_plus/pkg/l-demo.js", headers)).status, 404);
+    }
+
+    // 包脚本：样式变成字符串字面量，脚本现读；密钥不在里面。
+    const packageScript = (await get("/__codex_plus/pkg/l-demo.js")).bytes.toString("utf8");
+    assert.ok(packageScript.includes('runtime.addStyle(meta.key, "css/a.css", "body { color: red; }");'), packageScript);
+    assert.ok(packageScript.includes("window.demoRan = 1;"));
+    assert.doesNotMatch(packageScript, /sk-fixture/);
+    assert.doesNotThrow(() => new Function(packageScript));
+    fs.writeFileSync(path.join(dir, "main.js"), "window.demoRan = 2;");
+    assert.ok((await get("/__codex_plus/pkg/l-demo.js")).bytes.toString("utf8").includes("window.demoRan = 2;"));
+    for (const pathname of ["/__codex_plus/pkg/l-other.js", "/__codex_plus/pkg/l-demo", "/__codex_plus/pkg/..%2fl-demo.js", "/__codex_plus/rt/other.js"]) {
+      assert.equal((await get(pathname)).status, 404, pathname);
+    }
+
+    // 页面接口第一层：同源、来源、令牌、JSON、POST，缺一个都不行。
+    const good = { ...sameOrigin, origin: "https://claude.ai", "x-codex-plus-ext": boot.token };
+    const api = (op, body, extraHeaders = good, options = {}) =>
+      request(instance, `/__codex_plus/api/v1/${op}`, { host: "claude.ai", body, extraHeaders, ...options });
+    const call = { key: "local:demo", method: "status", params: { a: 1 } };
+    for (const [label, headers, status] of [
+      ["没有令牌", { ...good, "x-codex-plus-ext": "" }, 403],
+      ["令牌不对", { ...good, "x-codex-plus-ext": "0".repeat(64) }, 403],
+      ["跨站", { ...good, "sec-fetch-site": "cross-site" }, 403],
+      ["别的来源", { ...good, origin: "https://evil.example" }, 403],
+      ["没有来源", { ...sameOrigin, "x-codex-plus-ext": boot.token }, 403],
+    ]) {
+      const refused = await api("call", call, headers);
+      assert.equal(refused.status, status, label);
+      assert.equal(refused.json.ok, false, label);
+    }
+    assert.equal((await api("call", call, good, { type: "text/plain" })).status, 415);
+    assert.equal((await api("call", undefined, good, { method: "GET" })).status, 405);
+    assert.equal((await api("nope", call)).status, 404);
+    assert.equal((await api("call", Buffer.from("{bad"))).status, 400);
+    assert.equal((await api("call", { ...call, params: "x".repeat(1024 * 1024) })).status, 413);
+    assert.equal(fs.existsSync(path.join(home, "extension-data")), false, "被拒的调用不该把后台拉起来");
+
+    // 第二层：只有启用中的包、声明过的方法和路由。
+    assert.equal((await api("call", { ...call, key: "local:other" })).json.code, "not_enabled");
+    for (const method of ["hidden", "__proto__", "constructor", ""]) {
+      const refused = await api("call", { ...call, method });
+      assert.deepEqual([refused.status, refused.json.code], [403, "unsupported"], method);
+    }
+    const first = await api("call", call);
+    assert.equal(first.status, 200, JSON.stringify(first.json));
+    assert.deepEqual(first.json.result.params, { a: 1 });
+    assert.deepEqual([first.json.result.count, first.json.result.host, first.json.result.extension], [1, "claudeDesktop", "demo"]);
+    assert.equal(fs.realpathSync(first.json.result.cwd), fs.realpathSync(path.join(home, "extension-data", "demo")));
+    assert.deepEqual(first.json.result.leaked, [], "后台进程拿不到本地服务的环境变量（里面有上游的 Key）");
+    assert.equal((await api("call", call)).json.result.count, 2, "后台常驻，两次调用是同一个实例");
+    assert.deepEqual((await api("call", { key: "local:demo", method: "config" })).json.result, { minutes: 5, token: "sk-fixture" });
+    const failed = await api("call", { key: "local:demo", method: "fail" });
+    assert.equal(failed.status, 502);
+    assert.match(failed.json.error, /boom/);
+
+    // 事件：从队尾开始订阅，之后长轮询取走新事件。
+    const latest = await api("events", { key: "local:demo", since: "latest" });
+    assert.deepEqual([latest.json.result.events.length, latest.json.result.running], [0, true]);
+    assert.equal((await api("call", { key: "local:demo", method: "tick" })).json.result, true);
+    const events = await api("events", { key: "local:demo", since: latest.json.result.next, waitMs: 2000 });
+    assert.deepEqual(events.json.result.events.map((item) => [item.event, item.payload]), [["tick", { n: 1 }]]);
+    assert.deepEqual((await api("stop", { key: "local:demo" })).json.result, { stopped: false });
+
+    // 路由：要既在 Claude 开放的路由里，又在清单 permissions.routes 里。
+    assert.equal((await api("route", { key: "local:demo", route: "/backend/status" })).json.result.host, "claudeDesktop");
+    assert.equal((await api("route", { key: "local:demo", route: "/usage/history" })).json.code, "unsupported");
+    assert.equal((await api("route", { key: "local:demo", route: "/diagnostics/log" })).json.code, "unsupported");
+    assert.equal((await api("config", { key: "local:demo", values: {} })).json.code, "unsupported");
+
+    // 页面回报的加载结果落盘，只留认识的字段。
+    const saved = await api("status", { scripts: { "local:demo": { status: "failed", error: "x".repeat(9000), unsupported: ["registerSlot:a", 3], extra: 1 } }, mounts: { rail: "ok", bad: {} } });
+    assert.equal(saved.status, 200);
+    const status = JSON.parse(fs.readFileSync(statusFile, "utf8"));
+    assert.deepEqual(Object.keys(status.scripts["local:demo"]).sort(), ["error", "loadedAt", "status", "unsupported"]);
+    assert.equal(status.scripts["local:demo"].error.length, 4000);
+    assert.deepEqual([status.scripts["local:demo"].unsupported, status.mounts], [["registerSlot:a"], { rail: "ok" }]);
+
+    // 计划变了不用重启：停用后页面上什么都不加，脚本和接口都关上，后台随下一次回报停掉。
+    writePagePlan(planFile, home, { mutate: (plan) => ({ ...plan, runtime: null, packages: [] }) });
+    assert.doesNotMatch(await shellOf(), /__codex_plus\/(rt|pkg)\//);
+    assert.equal((await get("/__codex_plus/rt/runtime.js")).status, 404);
+    assert.equal((await api("call", call)).json.code, "not_enabled");
+    await api("status", { scripts: {} });
+    writePagePlan(planFile, home);
+    assert.equal((await api("call", call)).json.result.count, 1, "停用再启用后是新的后台实例");
+
+    // 别人也能读的计划文件不认（里面有给后台的配置）。
+    if (process.platform !== "win32") {
+      writePagePlan(planFile, home, { mode: 0o644 });
+      assert.doesNotMatch(await shellOf(), /__codex_plus\/(rt|pkg)\//);
+    }
+  } finally {
+    await stop(instance);
+  }
+});
+
+test("with an external host the backend calls are forwarded instead of spawning a backend here", async () => {
+  const home = path.join(root, "codexpp-forward");
+  fs.mkdirSync(path.join(home, "extensions", "demo"), { recursive: true });
+  const planFile = path.join(home, "page-plan.json");
+  writePagePlan(planFile, home);
+  const seen = [];
+  const hostToken = crypto.randomUUID();
+  const externalHost = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      seen.push({ url: req.url, token: req.headers["x-codex-plus-claude-ext"], body });
+      const reply = body.method === "fail" ? { ok: false, error: "host says no", code: "unsupported" } : { ok: true, result: { from: "host", op: req.url } };
+      res.writeHead(reply.ok ? 200 : 403, { "content-type": "application/json" });
+      res.end(JSON.stringify(reply));
+    });
+  });
+  externalHost.listen(0, "127.0.0.1");
+  await once(externalHost, "listening");
+  const receipt = path.join(home, "claude-ext-host.json");
+  fs.writeFileSync(receipt, JSON.stringify({ port: externalHost.address().port, token: hostToken }), { mode: 0o600 });
+  const instance = await start({ CLAUDE_LOCAL_PAGE_PLAN: planFile, CLAUDE_LOCAL_EXT_HOST_RECEIPT: receipt });
+  try {
+    const source = (await request(instance, "/__codex_plus/rt/runtime.js", { host: "claude.ai", extraHeaders: { "sec-fetch-site": "same-origin" } })).bytes.toString("utf8");
+    const token = JSON.parse(/^window\.__codexPlusClaudeBoot = (.*);$/m.exec(source)[1]).token;
+    const api = (op, body) => request(instance, `/__codex_plus/api/v1/${op}`, {
+      host: "claude.ai", body, extraHeaders: { "sec-fetch-site": "same-origin", origin: "https://claude.ai", "x-codex-plus-ext": token },
+    });
+    const called = await api("call", { key: "local:demo", method: "status", params: { a: 1 }, instance: "page-1" });
+    assert.deepEqual(called.json, { ok: true, result: { from: "host", op: "/claude-ext/v1/call" } });
+    assert.deepEqual(seen[0], { url: "/claude-ext/v1/call", token: hostToken, body: { key: "local:demo", method: "status", params: { a: 1 }, instance: "page-1" } });
+    assert.equal(fs.existsSync(path.join(home, "extension-data")), false);
+    assert.equal((await api("events", { key: "local:demo", since: 3, waitMs: 0 })).json.result.op, "/claude-ext/v1/events");
+    assert.equal((await api("config", { key: "local:demo", values: { minutes: 1 } })).json.result.op, "/claude-ext/v1/config");
+    const refused = await api("call", { key: "local:demo", method: "fail" });
+    assert.deepEqual([refused.status, refused.json.error, refused.json.code], [403, "host says no", "unsupported"]);
+    // 声明约束仍在本地先查一遍：没声明的方法到不了托管方。
+    const before = seen.length;
+    assert.equal((await api("call", { key: "local:demo", method: "hidden" })).status, 403);
+    assert.equal(seen.length, before);
+    // 托管方不在线：给出明确的原因，不会卡住。
+    fs.rmSync(receipt);
+    const offline = await api("call", { key: "local:demo", method: "status" });
+    assert.deepEqual([offline.status, offline.json.code], [503, "host_offline"]);
+    assert.match(offline.json.error, /Codex\+\+/);
+  } finally {
+    await stop(instance);
+    externalHost.close();
   }
 });
 
@@ -2072,13 +2526,13 @@ test("free-tier recorded templates unlock local user access features and v6 desk
     const bootstrap = (await request(defaultInstance, "/edge-api/bootstrap", { host: "claude.ai" })).json;
     const access = (await request(defaultInstance, "/api/bootstrap/local/current_user_access", { host: "claude.ai" })).json;
     for (const features of [bootstrap.current_user_access.features, access.features]) {
-      for (const localFeature of ["cowork", "cowork_browser_pane", "browser_data_import", "cowork_watch_record", "work_across_apps", "omelette", "computer_use"]) {
+      for (const localFeature of ["cowork", "cowork_browser_pane", "browser_data_import", "cowork_watch_record", "work_across_apps", "omelette", "computer_use", "cobalt_plinth", "wiggle", "mcp_artifacts"]) {
         assert.equal(statusOf(features, localFeature), "available", localFeature);
       }
       for (const cloudOnly of ["claude_code_fast_mode", "claude_code_remote_control", "cowork_remote_control", "claude_code_routines", "claude_code_security"]) {
         assert.equal(statusOf(features, cloudOnly), "blocked_by_org_tier", cloudOnly);
       }
-      for (const cloudFrame of ["cobalt_plinth", "cobalt_plinth_presence", "cobalt_plinth_juniper"]) {
+      for (const cloudFrame of ["cobalt_plinth_presence", "cobalt_plinth_juniper"]) {
         assert.equal(statusOf(features, cloudFrame), "blocked_by_platform", cloudFrame);
       }
     }
@@ -2151,12 +2605,14 @@ test("free-tier recorded templates unlock local user access features and v6 desk
       { feature: "dramatic_shrimp", status: "available" },
       { feature: "marble_heron", status: "available" },
       { feature: "cobalt_plinth", status: "available" },
+      { feature: "cobalt_plinth_presence", status: "available" },
       { feature: "cowork", status: "blocked_by_org_tier" },
     ],
   }, runtimeConfig({ CLAUDE_LOCAL_COWORK: "1" })).features;
   assert.equal(statusOf(blockedBridge, "dramatic_shrimp"), "blocked_by_platform");
   assert.equal(statusOf(blockedBridge, "marble_heron"), "blocked_by_platform");
-  assert.equal(statusOf(blockedBridge, "cobalt_plinth"), "blocked_by_platform");
+  assert.equal(statusOf(blockedBridge, "cobalt_plinth"), "available");
+  assert.equal(statusOf(blockedBridge, "cobalt_plinth_presence"), "blocked_by_platform");
   assert.equal(statusOf(blockedBridge, "cowork"), "available");
 });
 
@@ -3035,4 +3491,220 @@ test("gatewayBody zero-copy fast path, withConversationCache breakpoints, and mo
   const sel = modelSelectors(cfg);
   const effortIds = sel.model_selector_config[0].models[0].thinking.effort_options.map((o) => o.id);
   assert.deepEqual(effortIds, ["low", "medium", "high", "xhigh", "max"]);
+});
+
+test("Code Projects (/v1/code/channels) share projects.mjs storage, filter sessions, and clean blobs/conversations on DELETE", async () => {
+  // 空名称必须 400
+  const invalid = await request(service, "/v1/code/channels", {
+    host: "claude.ai",
+    body: { name: "   " },
+  });
+  assert.equal(invalid.status, 400);
+
+  // 通过 /v1/code/channels 创建项目，同时在 /api/organizations/:org/projects/:id 可见
+  const created = await request(service, "/v1/code/channels", {
+    host: "claude.ai",
+    body: { name: "Code Space", topic: "Workspace notes", icon: "Folder", color: "blue" },
+  });
+  assert.equal(created.status, 201);
+  const channelId = created.json.channel.id;
+  assert.equal(created.json.channel.name, "Code Space");
+  assert.equal(created.json.channel.icon, "Folder");
+  assert.equal(created.json.channel.color, "blue");
+
+  const projectView = await request(service, `/api/organizations/local/projects/${channelId}`, { host: "claude.ai" });
+  assert.equal(projectView.status, 200);
+  assert.equal(projectView.json.name, "Code Space");
+  assert.equal(projectView.json.description, "Workspace notes");
+
+  // 挂一份知识文档和一条会话（经 chat_project_id），并在 /v1/code/sessions?chat_project_id= 下可见
+  const docRes = await request(service, `/api/organizations/local/projects/${channelId}/docs`, {
+    host: "claude.ai",
+    body: { file_name: "spec.md", content: "Project spec body" },
+  });
+  assert.equal(docRes.status, 201);
+  const blobDir = path.join(root, "project-files");
+  assert.ok(fs.readdirSync(blobDir).length >= 1);
+
+  const convRes = await request(service, "/api/organizations/local/chat_conversations", {
+    host: "claude.ai",
+    body: { name: "Channel Task", chat_project_id: channelId },
+  });
+  assert.equal(convRes.status, 201);
+  assert.equal(convRes.json.project_uuid, channelId);
+  assert.equal(convRes.json.chat_project_id, channelId);
+
+  const sessions = await request(service, `/v1/code/sessions?chat_project_id=${channelId}`, { host: "claude.ai" });
+  assert.equal(sessions.status, 200);
+  assert.equal(sessions.json.sessions.length, 1);
+  assert.equal(sessions.json.sessions[0].id, convRes.json.uuid);
+
+  // 归档 / 取消归档
+  const archived = await request(service, `/v1/code/channels/${channelId}/archive`, { host: "claude.ai", body: {} });
+  assert.equal(archived.status, 200);
+  assert.equal(archived.json.channel.archived, true);
+  const unarchived = await request(service, `/v1/code/channels/${channelId}/unarchive`, { host: "claude.ai", body: {} });
+  assert.equal(unarchived.status, 200);
+  assert.equal(unarchived.json.channel.archived, false);
+
+  // 删除 channel 必须走 deleteProject，清理知识库 blob 与关联会话
+  const deleted = await request(service, `/v1/code/channels/${channelId}`, { host: "claude.ai", method: "DELETE" });
+  assert.equal(deleted.status, 204);
+
+  const afterSessions = await request(service, `/v1/code/sessions?chat_project_id=${channelId}`, { host: "claude.ai" });
+  assert.equal(afterSessions.json.sessions.length, 0);
+  assert.equal(
+    (await request(service, `/api/organizations/local/projects/${channelId}`, { host: "claude.ai" })).status,
+    404,
+  );
+  assert.equal(fs.readdirSync(blobDir).length, 0);
+});
+
+test("Artifacts proxy enforces MCP origin/subdomain auth, raw preview isolation, and serves viewer shell", async () => {
+  // 内容子域调 MCP -> 404
+  const fromContentHost = await request(service, "/api/artifacts/mcp", {
+    host: "demo.claudeusercontent.com",
+    body: { jsonrpc: "2.0", id: 1, method: "tools/list" },
+  });
+  assert.equal(fromContentHost.status, 404);
+
+  // 外部浏览器 Origin 调 MCP -> 403
+  const fromForeignOrigin = await request(service, "/api/artifacts/mcp", {
+    host: "claude.ai",
+    extraHeaders: { origin: "https://evil.example" },
+    body: { jsonrpc: "2.0", id: 1, method: "tools/list" },
+  });
+  assert.equal(fromForeignOrigin.status, 403);
+
+  // 主站同源调 MCP -> 200 创建 + 发布作品
+  const created = await request(service, "/api/artifacts/mcp", {
+    host: "claude.ai",
+    extraHeaders: { origin: "https://claude.ai" },
+    body: {
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "create_from_type", arguments: { type_slug: "design", title: "Local Card" } },
+    },
+  });
+  assert.equal(created.status, 200);
+  const { slug } = JSON.parse(created.json.result.content[0].text);
+
+  await request(service, "/api/artifacts/mcp", {
+    host: "claude.ai",
+    body: {
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: {
+        name: "publish_version",
+        arguments: { slug, files: [{ path: "project/index.html", content: "<!doctype html><h1>Card</h1>" }] },
+      },
+    },
+  });
+
+  // user_artifacts & count 反映本地作品
+  const count = await request(service, "/api/organizations/local/user_artifacts/count", { host: "claude.ai" });
+  assert.equal(count.status, 200);
+  assert.ok(count.json.count >= 1);
+
+  // raw 预览在主站必须 404，在内容子域返回 200 + sandbox CSP
+  const rawMain = await request(service, `/__claude_local/artifacts/${slug}/raw`, { host: "claude.ai" });
+  assert.equal(rawMain.status, 404);
+  const rawSub = await request(service, `/__claude_local/artifacts/${slug}/raw`, { host: `${slug}.claudeusercontent.com` });
+  assert.equal(rawSub.status, 200);
+  assert.match(rawSub.headers["content-security-policy"], /^sandbox;/);
+
+  // 查看器外壳注入 data-frame-uuid 与 data-frame-uchost
+  const viewer = await request(service, `/code/artifact/${slug}?product=viewer`, { host: "claude.ai" });
+  assert.equal(viewer.status, 200);
+  assert.match(viewer.bytes.toString("utf8"), new RegExp(`data-frame-uuid="${slug}"`));
+  assert.match(viewer.bytes.toString("utf8"), new RegExp(`data-frame-uchost="${slug}\\.claudeusercontent\\.com"`));
+});
+
+test("Remote Control bridge enables opt-in mobile server, exposes pairing info, and routes Desktop bridge APIs", async () => {
+  // 默认实例未开启 CLAUDE_LOCAL_REMOTE_CONTROL：/__codex_claude_local/remote 回 enabled: false
+  const disabled = await request(service, "/__codex_claude_local/remote");
+  assert.equal(disabled.status, 200);
+  assert.equal(disabled.json.enabled, false);
+
+  // 开启 CLAUDE_LOCAL_REMOTE_CONTROL=1 启动独立受管实例
+  const remoteInst = await start({
+    CLAUDE_LOCAL_REMOTE_CONTROL: "1",
+    CLAUDE_LOCAL_REMOTE_PORT: "0",
+    CLAUDE_LOCAL_REMOTE_POLL_MS: "300",
+    CLAUDE_LOCAL_STATE_FILE: path.join(root, "state-remote.json"),
+  });
+  try {
+    // 开启后 bootstrap 与 desktop/features 自动放开 Remote Control 与 Cowork Dispatch 开关
+    const boot = await request(remoteInst, "/api/bootstrap", { host: "claude.ai" });
+    assert.equal(boot.status, 200);
+    const featNames = boot.json.current_user_access.features.map((f) => f.feature);
+    assert.ok(featNames.includes("claude_code_remote_control"));
+    assert.ok(featNames.includes("cowork_remote_control"));
+    const desktopFeats = await request(remoteInst, "/api/desktop/features", { host: "claude.ai" });
+    assert.equal(desktopFeats.status, 200);
+    assert.equal(desktopFeats.json.features["2216414644"]?.value, true);
+    assert.equal(desktopFeats.json.features["939257113"]?.value, true);
+
+    // /__codex_claude_local/remote 返回配对码和本地端口
+    const info = await request(remoteInst, "/__codex_claude_local/remote");
+    assert.equal(info.status, 200);
+    assert.equal(info.json.enabled, true);
+    assert.ok(info.json.port > 0);
+    assert.ok(info.json.pairCode);
+
+    // Desktop 走 api.anthropic.com 注册环境
+    const reg = await request(remoteInst, "/v1/environments/bridge", {
+      host: "api.anthropic.com",
+      body: { machine_name: "Test-Mac", directory: "/tmp/demo" },
+    });
+    assert.equal(reg.status, 200);
+    const envId = reg.json.environment_id;
+    assert.match(envId, /^env_[0-9a-f]+$/);
+
+    // 手机通过配对码登录并在该环境发起任务，Desktop 经 api.anthropic.com work/poll 收到任务
+    const mobilePort = info.json.port;
+    const pairRes = await new Promise((resolve, reject) => {
+      const body = JSON.stringify({ code: info.json.pairCode });
+      const req = http.request({
+        hostname: "127.0.0.1",
+        port: mobilePort,
+        path: "/api/remote/pair",
+        method: "POST",
+        headers: { "content-type": "application/json", "content-length": Buffer.byteLength(body) },
+      }, (res) => {
+        res.resume();
+        res.on("end", () => resolve({ status: res.statusCode, cookie: res.headers["set-cookie"][0].split(";")[0] }));
+      });
+      req.on("error", reject);
+      req.end(body);
+    });
+    assert.equal(pairRes.status, 200);
+
+    const pollP = request(remoteInst, `/v1/environments/${envId}/work/poll`, { host: "api.anthropic.com" });
+    const createRes = await new Promise((resolve, reject) => {
+      const body = JSON.stringify({ environmentId: envId, title: "Mobile Task", prompt: "hello desktop" });
+      const req = http.request({
+        hostname: "127.0.0.1",
+        port: mobilePort,
+        path: "/api/remote/sessions",
+        method: "POST",
+        headers: { "content-type": "application/json", "content-length": Buffer.byteLength(body), cookie: pairRes.cookie },
+      }, (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => resolve({ status: res.statusCode, json: JSON.parse(Buffer.concat(chunks).toString("utf8")) }));
+      });
+      req.on("error", reject);
+      req.end(body);
+    });
+    assert.equal(createRes.status, 201);
+
+    const polled = await pollP;
+    assert.equal(polled.status, 200);
+    assert.equal(polled.json.data.id, createRes.json.session.id);
+  } finally {
+    await stop(remoteInst);
+  }
 });

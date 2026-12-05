@@ -511,11 +511,11 @@ export function createProjectApi({ projects, blobs, account, changed, conversati
       return true;
     }
 
-    // 把会话移进 / 移出项目。
-    if (method === "POST" && route === "chat_conversations/move_many") {
+    // 把会话移进 / 移出项目（新路径 chat_conversations/move_many 与旧路径 projects/move_conversations 共用）。
+    if (method === "POST" && (route === "chat_conversations/move_many" || route === "projects/move_conversations")) {
       readBody(req, (raw) => {
         const body = decodeJsonBody(req, raw);
-        const target = body.project_uuid ?? null;
+        const target = typeof body.project_uuid === "string" && body.project_uuid ? body.project_uuid : null;
         if (target !== null && !projects.has(target)) return notFound(res);
         const ids = new Set(Array.isArray(body.conversation_uuids) ? body.conversation_uuids : []);
         const moved = [];
@@ -528,6 +528,10 @@ export function createProjectApi({ projects, blobs, account, changed, conversati
         json(res, { moved, failed: [...ids].filter((id) => !moved.includes(id)).map((uuid) => ({ uuid, reason: "not_found" })) });
       });
       return true;
+    }
+
+    if (route === "projects/request_haystack" && method === "POST") {
+      return readBody(req, () => json(res, {})), true;
     }
 
     if (route === "projects/count" && method === "GET") {
@@ -758,6 +762,169 @@ export function createProjectApi({ projects, blobs, account, changed, conversati
     if (method === "GET" && sub === "activity_v2") {
       return json(res, { data: [], pagination: { has_more: false, limit: 30, offset: 0, total: 0 } }), true;
     }
+    if (method === "POST" && sub === "report") return readBody(req, () => json(res, { ok: true })), true;
+    return false;
+  }
+
+  /** Code 面板 6.x 的 channel 行形状（与本地 project 存储共用同一份实体）。 */
+  function channelView(project) {
+    return {
+      id: project.uuid,
+      channel_id: project.uuid,
+      name: project.name,
+      visibility: project.is_private ? "private" : "public",
+      is_private: project.is_private !== false,
+      topic: project.description || "",
+      icon: project.settings?.channel_icon ?? null,
+      color: project.settings?.channel_color ?? null,
+      archived: Boolean(project.archived_at),
+      is_archived: Boolean(project.archived_at),
+      created_at: project.created_at,
+      updated_at: project.updated_at,
+      creator: creator(),
+      created_by_account_id: account.uuid,
+      caller_relations: ["owner"],
+      caller_through_group: false,
+      // 侧栏与详情页通过 members 判断当前账号是否已加入该 channel。
+      members: [{ account_id: account.uuid, role: "owner", through_group: false }],
+      members_truncated: false,
+      member_count: 1,
+      group_count: 0,
+      context_sources: [],
+      unavailable_actions: [],
+      space_id: null,
+      has_unread: false,
+      unread_count: 0,
+    };
+  }
+
+  /**
+   * Code 面板（6.x）的 Projects 接口 `/v1/code/channels*`。
+   * 与 Chat Projects 共用同一份 `projects` 存储和 `deleteProject` 清理逻辑，
+   * 不会出现双份存储或删项目残留知识文件 / 悬空会话引用的问题。
+   */
+  function handleChannels(req, res, url, p) {
+    const match = /^\/v1\/code\/channels(?:\/([^/]+))?(\/.*)?$/.exec(p);
+    if (!match) return false;
+    const method = req.method;
+    let id = null;
+    if (match[1]) {
+      try {
+        id = decodeURIComponent(match[1]);
+      } catch {
+        return notFound(res), true;
+      }
+    }
+    const sub = match[2] || "";
+
+    if (!id) {
+      if (method === "GET") {
+        const includeArchived = url.searchParams.get("include_archived") === "true";
+        const rows = [...projects.values()]
+          .filter((project) => includeArchived || !project.archived_at)
+          .sort((a, b) => lastActivity(b).localeCompare(lastActivity(a)))
+          .map(channelView);
+        json(res, { channels: rows, data: rows, items: rows, has_more: false, next_cursor: null });
+        return true;
+      }
+      if (method === "POST") {
+        readBody(req, (raw) => {
+          const body = decodeJsonBody(req, raw);
+          const name = typeof body.name === "string" ? body.name.trim().slice(0, 1024) : "";
+          if (!name) {
+            return json(res, { type: "error", error: { type: "invalid_request_error", message: "Project name is required" } }, 400);
+          }
+          const at = now();
+          const settings = {};
+          if (typeof body.icon === "string" && body.icon.length <= 64) settings.channel_icon = body.icon;
+          if (typeof body.color === "string" && body.color.length <= 64) settings.channel_color = body.color;
+          const project = {
+            uuid: crypto.randomUUID(),
+            name,
+            description: "",
+            prompt_template: "",
+            is_private: body.visibility !== "public",
+            is_starred: false,
+            type: null,
+            subtype: null,
+            created_at: at,
+            updated_at: at,
+            archived_at: null,
+            settings,
+            docs: [],
+            files: [],
+          };
+          update(project, { description: typeof body.topic === "string" ? body.topic : body.description });
+          projects.set(project.uuid, project);
+          changed();
+          json(res, { channel: channelView(project) }, 201);
+        });
+        return true;
+      }
+      return false;
+    }
+
+    const project = projects.get(id);
+    if (sub === "/config") return json(res, { channel_id: id, default_environment_id: null }), true;
+    if (sub === "/remote-control-preapproval") return json(res, { folders: [], paths: [] }), true;
+    if (sub === "/threads" || sub === "/timeline") {
+      return json(res, { data: [], items: [], threads: [], has_more: false, next_cursor: null }), true;
+    }
+    if (!project) return notFound(res), true;
+
+    if (sub === "/archive" || sub === "/unarchive") {
+      if (method === "POST") {
+        readBody(req, () => {
+          project.archived_at = sub === "/archive" ? now() : null;
+          if (sub === "/archive") project.is_starred = false;
+          project.updated_at = now();
+          changed();
+          json(res, { channel: channelView(project) });
+        });
+        return true;
+      }
+      return false;
+    }
+    if (sub) return false;
+
+    if (method === "GET") {
+      const view = channelView(project);
+      return json(res, { ...view, channel: view }), true;
+    }
+    if (method === "PATCH" || method === "PUT") {
+      readBody(req, (raw) => {
+        const body = decodeJsonBody(req, raw);
+        if (body.name !== undefined) {
+          const name = typeof body.name === "string" ? body.name.trim().slice(0, 1024) : "";
+          if (!name) {
+            return json(res, { type: "error", error: { type: "invalid_request_error", message: "Project name is required" } }, 400);
+          }
+          project.name = name;
+        }
+        const description = typeof body.topic === "string" ? body.topic : body.description;
+        const patch = {
+          ...(typeof description === "string" ? { description } : {}),
+          ...(body.visibility !== undefined ? { is_private: body.visibility !== "public" } : {}),
+        };
+        if (body.icon !== undefined) {
+          project.settings = { ...project.settings, channel_icon: typeof body.icon === "string" ? body.icon.slice(0, 64) : null };
+        }
+        if (body.color !== undefined) {
+          project.settings = { ...project.settings, channel_color: typeof body.color === "string" ? body.color.slice(0, 64) : null };
+        }
+        update(project, patch);
+        changed();
+        json(res, { channel: channelView(project) });
+      });
+      return true;
+    }
+    if (method === "DELETE") {
+      deleteProject(project);
+      changed();
+      res.writeHead(204, { "content-length": 0 });
+      res.end();
+      return true;
+    }
     return false;
   }
 
@@ -795,5 +962,5 @@ export function createProjectApi({ projects, blobs, account, changed, conversati
     return { system: parts.length ? `Project: ${project.name}\n\n${parts.join("\n\n")}` : "", blocks };
   }
 
-  return { handle, context, has: (uuid) => projects.has(uuid) };
+  return { handle, handleChannels, context, has: (uuid) => projects.has(uuid), remove: deleteProject };
 }
