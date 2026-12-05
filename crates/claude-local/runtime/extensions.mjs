@@ -79,6 +79,10 @@ export function createExtensions({ dirs, stateFile }) {
   const enabled = () => enabledIds().map(load).filter(Boolean);
 
   return {
+    /** 查询某内置/用户扩展当前是否处于启用状态（复用 stateFile 的 mtimeMs 缓存）。 */
+    isEnabled(id) {
+      return typeof id === "string" && ID.test(id) && enabledIds().includes(id);
+    },
     /** 要插进页面的标签，按扩展 id 排序；每个扩展先样式后脚本，按清单顺序。 */
     assets() {
       return enabled().flatMap(({ id, scripts, styles }) => [

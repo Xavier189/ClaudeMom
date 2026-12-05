@@ -3708,3 +3708,60 @@ test("Remote Control bridge enables opt-in mobile server, exposes pairing info, 
     await stop(remoteInst);
   }
 });
+
+test("magpie-artifacts extension suppresses Chat frame tool bloat dynamically and disabled remote-control skips bridge interception", async () => {
+  // 默认未开启 CLAUDE_LOCAL_REMOTE_CONTROL 时，remoteBridge 不初始化也不拦截 /v1/environments/bridge
+  const bridgeWhenOff = await request(service, "/v1/environments/bridge", {
+    host: "claude.ai",
+    body: { machine_name: "Off-Mac", directory: "/tmp/off" },
+  });
+  assert.equal(bridgeWhenOff.status, 200);
+  assert.equal(bridgeWhenOff.json.environment_id, undefined);
+
+  const extRoot = path.join(root, "chat-frame-gate-ext");
+  const builtinDir = path.join(extRoot, "builtin");
+  const magpieDir = path.join(builtinDir, "magpie-artifacts");
+  fs.mkdirSync(magpieDir, { recursive: true });
+  fs.writeFileSync(path.join(magpieDir, "manifest.json"), JSON.stringify({
+    id: "magpie-artifacts",
+    name: "Magpie Artifacts",
+    version: "1.0.0",
+    scripts: ["magpie-artifacts.js"],
+  }));
+  fs.writeFileSync(path.join(magpieDir, "magpie-artifacts.js"), "window.__magpieFixture = true;");
+  const extState = path.join(extRoot, "extensions.json");
+  fs.writeFileSync(extState, JSON.stringify({ enabled: ["magpie-artifacts"] }));
+
+  const inst = await start({
+    CLAUDE_LOCAL_BUILTIN_EXTENSIONS_DIR: builtinDir,
+    CLAUDE_LOCAL_EXTENSIONS_DIR: path.join(extRoot, "user"),
+    CLAUDE_LOCAL_EXTENSIONS_STATE: extState,
+    CLAUDE_LOCAL_STATE_FILE: path.join(extRoot, "state.json"),
+  });
+  try {
+    const rpc = (convId, prompt) => request(inst, "/claudeai-rpc/anthropic.bard.api.v1alpha.ConversationService/SendAndSettle", {
+      host: "claude.ai",
+      body: send(convId, prompt, modelIds[0]),
+      type: "application/proto",
+    });
+
+    // 1. 启用 magpie-artifacts 时：Chat 请求不注入 7 个上游 mcp__claude-artifacts__* 工具与 ARTIFACT_SYSTEM
+    const beforeCount = received.length;
+    const res1 = await rpc("c1c1c1c1-1111-4111-8111-111111111111", "plain question");
+    assert.equal(res1.status, 200);
+    assert.equal(received.length, beforeCount + 1);
+    const req1 = received.at(-1).body;
+    assert.equal(req1.tools, undefined);
+    assert.doesNotMatch(JSON.stringify(req1.system ?? ""), /mcp__claude-artifacts__/);
+
+    // 2. 运行中停用 magpie-artifacts（无需重启）：自动接棒开启上游 Chat Frame Artifacts 工具
+    fs.writeFileSync(extState, JSON.stringify({ enabled: [] }));
+    const res2 = await rpc("c2c2c2c2-2222-4222-8222-222222222222", "build a page");
+    assert.equal(res2.status, 200);
+    const req2 = received.at(-1).body;
+    assert.ok(Array.isArray(req2.tools) && req2.tools.some((t) => t.name === "mcp__claude-artifacts__create_from_type"));
+    assert.match(JSON.stringify(req2.system ?? ""), /mcp__claude-artifacts__create_from_type/);
+  } finally {
+    await stop(inst);
+  }
+});

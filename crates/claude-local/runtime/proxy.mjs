@@ -757,27 +757,40 @@ const REMOTE_CONTROL_ENABLED = process.env.CLAUDE_LOCAL_REMOTE_CONTROL === "1";
 const remoteStateFile = process.env.CLAUDE_LOCAL_STATE_FILE
   ? path.join(path.dirname(process.env.CLAUDE_LOCAL_STATE_FILE), "remote-bridge-state.json")
   : null;
-const remoteBridge = createRemoteBridge({
-  apiBaseUrl: "https://api.anthropic.com",
-  ...(remoteStateFile ? { stateFile: remoteStateFile } : {}),
-  getModels: () => ({
-    defaultModel: runtime.model,
-    models: runtime.models.map((id) => ({
-      id,
-      name: runtime.modelNames?.[id]?.name || id,
-    })),
-  }),
-  ...(process.env.CLAUDE_LOCAL_REMOTE_TOKEN ? { accessToken: process.env.CLAUDE_LOCAL_REMOTE_TOKEN } : {}),
-  ...(process.env.CLAUDE_LOCAL_REMOTE_POLL_MS ? { pollTimeoutMs: Number(process.env.CLAUDE_LOCAL_REMOTE_POLL_MS) } : {}),
-  log,
-});
-if (REMOTE_CONTROL_ENABLED) {
+// 默认关闭手机遥控时不初始化 remoteBridge，避免在 /v1/messages 热路径产生额外 JSON.parse 与无关 /v1/* 路由拦截。
+const remoteBridge = REMOTE_CONTROL_ENABLED
+  ? createRemoteBridge({
+      apiBaseUrl: "https://api.anthropic.com",
+      ...(remoteStateFile ? { stateFile: remoteStateFile } : {}),
+      getModels: () => ({
+        defaultModel: runtime.model,
+        models: runtime.models.map((id) => ({
+          id,
+          name: runtime.modelNames?.[id]?.name || id,
+        })),
+      }),
+      ...(process.env.CLAUDE_LOCAL_REMOTE_TOKEN ? { accessToken: process.env.CLAUDE_LOCAL_REMOTE_TOKEN } : {}),
+      ...(process.env.CLAUDE_LOCAL_REMOTE_POLL_MS ? { pollTimeoutMs: Number(process.env.CLAUDE_LOCAL_REMOTE_POLL_MS) } : {}),
+      log,
+    })
+  : null;
+if (remoteBridge) {
   const remotePort = Number(process.env.CLAUDE_LOCAL_REMOTE_PORT ?? 0);
   const remoteHost = process.env.CLAUDE_LOCAL_REMOTE_HOST || "127.0.0.1";
   remoteBridge.startMobileServer({
     port: Number.isFinite(remotePort) && remotePort >= 0 ? remotePort : 0,
     host: remoteHost,
   }).catch((error) => console.error(`remote-bridge mobile server failed: ${error.message}`));
+}
+
+function chatArtifactsService() {
+  const mode = process.env.CLAUDE_LOCAL_CHAT_FRAME_TOOLS;
+  if (mode === "1") return artifactService;
+  if (mode === "0") return null;
+  // 启用内置 magpie-artifacts 扩展时，避免每轮 Chat 额外注入 1.87 KB 上游 Frame 工具定义与系统提示词，
+  // 兼顾 TTFT 速度与画廊一致性；停用 magpie-artifacts 时自动回退启用上游原生 Frame Artifacts 工具循环。
+  if (extensions?.isEnabled?.("magpie-artifacts")) return null;
+  return artifactService;
 }
 
 function ensureConv(uuid) {
@@ -824,7 +837,7 @@ const conversationService = createConversationService({
       model: turn.model,
     });
   },
-  artifacts: artifactService,
+  artifacts: chatArtifactsService,
 });
 
 function pushMessage(conv, msg) {
@@ -2355,7 +2368,7 @@ function forcedDesktopFeature(value) {
     });
   }
   if (projectApi.handleChannels(req, res, url, p)) return;
-  if (remoteBridge.handleBridgeApi(req, res, url, "https://api.anthropic.com")) return;
+  if (remoteBridge?.handleBridgeApi(req, res, url, "https://api.anthropic.com")) return;
   // 兜底其他 /v1/* EventSource，避免误回 application/json 中断桌面端连接。
   const wantsSse = req.headers.accept?.includes("text/event-stream");
   if (wantsSse && /^\/v1\//.test(p)) {
@@ -3077,23 +3090,26 @@ function forwardGateway(req, res, requestPath, raw) {
   let body = raw;
   const requested = new URL(requestPath, "http://localhost");
   if (req.method === "POST" && requested.pathname === "/v1/messages") {
-    const cliSid = requestSessionId(req.headers, raw);
-    const overrideModel = remoteBridge.resolveModelOverride(cliSid);
+    let overrideModel = "";
     let nextRaw = raw;
-    if (overrideModel) {
-      try {
-        const parsed = JSON.parse(raw.toString("utf8"));
-        if (parsed && typeof parsed === "object") {
-          const prevModel = parsed.model || "";
-          const friendly = runtime.modelNames?.[overrideModel]?.name || overrideModel;
-          parsed.model = overrideModel;
-          if (parsed.system) {
-            parsed.system = rewriteSystemModelHint(parsed.system, overrideModel, friendly);
+    if (remoteBridge) {
+      const cliSid = requestSessionId(req.headers, raw);
+      overrideModel = remoteBridge.resolveModelOverride(cliSid);
+      if (overrideModel) {
+        try {
+          const parsed = JSON.parse(raw.toString("utf8"));
+          if (parsed && typeof parsed === "object") {
+            const prevModel = parsed.model || "";
+            const friendly = runtime.modelNames?.[overrideModel]?.name || overrideModel;
+            parsed.model = overrideModel;
+            if (parsed.system) {
+              parsed.system = rewriteSystemModelHint(parsed.system, overrideModel, friendly);
+            }
+            nextRaw = Buffer.from(JSON.stringify(parsed));
+            log(`remote model override (${cliSid || "single"}): ${prevModel} -> ${overrideModel} (${friendly})`);
           }
-          nextRaw = Buffer.from(JSON.stringify(parsed));
-          log(`remote model override (${cliSid || "single"}): ${prevModel} -> ${overrideModel} (${friendly})`);
-        }
-      } catch {}
+        } catch {}
+      }
     }
     try { body = gatewayBody(overrideModel ? { ...runtime, model: overrideModel } : runtime, nextRaw); }
     catch { return json(res, { error: "Invalid model request" }, 400); }
@@ -4337,7 +4353,7 @@ function handle(req, res, hostHeader) {
         return readBody(req, (raw) => forwardGateway(req, res, url.pathname + url.search, raw));
       }
       if (projectApi.handleChannels(req, res, url, url.pathname.replace(/\/+$/, ""))) return;
-      if (remoteBridge.handleBridgeApi(req, res, url, "https://api.anthropic.com")) return;
+      if (remoteBridge?.handleBridgeApi(req, res, url, "https://api.anthropic.com")) return;
       if (req.method === "GET" && url.pathname === "/v1/code/github/org-connection/installations-status") {
         return json(res, { installations: [], org_connection: null, connected: false, viewer: null });
       }
@@ -4765,10 +4781,10 @@ const outer = http.createServer((req, res) => {
   if (artifactService.handleFrameApi(req.method, u, req, res)) return;
   if (projectApi.handleChannels(req, res, u, u.pathname.replace(/\/+$/, ""))) return;
   if (req.method === "GET" && u.pathname === "/__codex_claude_local/remote") {
-    const info = remoteBridge.pairingInfo();
+    const info = remoteBridge?.pairingInfo();
     return json(res, info ? { enabled: true, ...info } : { enabled: false });
   }
-  if (remoteBridge.handleBridgeApi(req, res, u, `http://127.0.0.1:${listeningPort}`)) return;
+  if (remoteBridge?.handleBridgeApi(req, res, u, `http://127.0.0.1:${listeningPort}`)) return;
   // 会话 apiHost=127.0.0.1:8899 时，托管设置/policy 也会打到这里：本地 mock，别转 magpie
   if (/^\/api\/claude_cli\/bootstrap/.test(u.pathname)) {
     return json(res, { client_data: {}, settings: {}, config: {}, enabled: true, environments: [], sessions: [], plugins: [], items: [], data: [] });
@@ -4932,7 +4948,7 @@ function shutdown() {
   backendHost?.stopAll();
   frameAssets?.close();
   officialAssets?.close();
-  remoteBridge.close();
+  remoteBridge?.close();
   outer.close(() => process.exit(0));
   for (const socket of clientSockets) socket.destroy();
   setTimeout(() => process.exit(0), 1000).unref();
