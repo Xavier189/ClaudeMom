@@ -1306,11 +1306,14 @@ function allowProjectImages(result, template) {
 // - 4112513247 (frontend_preview_external_domains)：内置浏览器外站浏览与 URL 地址栏（缺失会降级为 legacyPreview、无地址栏）
 // - 1658632017 / 1868684740 / 3625719812 (yukon_silver_thinking / settings / folders)：Cowork 思考模式、设置页与多目录选择
 const LOCAL_WEB_CODE_FEATURE_IDS = ["520984675", "1709592054"];
-const LOCAL_WEB_COWORK_FEATURE_IDS = ["4112513247", "1658632017", "1868684740", "3625719812"];
+const LOCAL_WEB_BROWSER_FEATURE_IDS = ["4112513247"];
+const LOCAL_WEB_COWORK_FEATURE_IDS = ["1658632017", "1868684740", "3625719812"];
 function enableLocalWebFeatures(result, template) {
   if (!runtime.managed || !template?.org_growthbook?.features || !result.org_growthbook?.features) return;
+  const browserEnabled = runtime.cowork && runtime.builtinBrowser;
   const overrides = Object.fromEntries([
     ...LOCAL_WEB_CODE_FEATURE_IDS.map((id) => [id, { defaultValue: true }]),
+    ...LOCAL_WEB_BROWSER_FEATURE_IDS.map((id) => [id, { defaultValue: browserEnabled }]),
     ...LOCAL_WEB_COWORK_FEATURE_IDS.map((id) => [id, { defaultValue: runtime.cowork }]),
   ]);
   result.org_growthbook = {
@@ -2076,18 +2079,19 @@ function mockApi(req, res, url) {
   if (method === "GET" && /^\/api\/organizations\/[^/]+\/kyc_status$/.test(p)) {
     return json(res, { status: "not_required", should_poll: false });
   }
-function forcedDesktopFeature(value) {
-  const on = Boolean(value);
+function forcedDesktopFeature(value, on = Boolean(value)) {
   return { value, on, off: !on, source: "force", experiment: null, experimentResult: null };
 }
 
   // 原生桌面使用已求值的 GrowthBook 结果；用户开关和系统权限仍由客户端检查。
   if (method === "GET" && p === "/api/desktop/features") {
+    const watchRecordOn = runtime.computerUse && runtime.watchRecord;
     const features = {
       "1291166712": forcedDesktopFeature({
         enabled: runtime.computerUse,
         appScopedEnabled: runtime.computerUse && runtime.backgroundMode,
-      }),
+        ...(watchRecordOn ? { watchRecordEnabled: true, watchRecordOutputMode: "trajectory" } : {}),
+      }, runtime.computerUse),
       // Windows 上计算机使用的另一道门：Claude 里是 `process.platform==="win32"&&!X("40173473")` 就不给开，
       // 设置页显示「您的账户尚未启用计算机使用功能」。macOS 不读它。
       "40173473": forcedDesktopFeature(runtime.computerUse),
@@ -2096,13 +2100,19 @@ function forcedDesktopFeature(value) {
       // 连接器登录在应用内完成（见 connectors.mjs）：关着时桌面端不报这个能力，页面会改走经过真 claude.ai 的登录。
       "600735300": forcedDesktopFeature(true),
     };
-    features["1291166712"].on = runtime.computerUse;
-    features["1291166712"].off = !runtime.computerUse;
     if (runtime.managed) {
-      // Claude Desktop v6 内置浏览器 / Cowork 浏览器面板与 Bridge Computer Use 桌面门控。
-      // 1310399734 / 1856403889 为内置浏览器策略与敏感字段保护；3868149774 / 4137635339 为站点 UA 兼容与标签页聚焦。
-      for (const id of ["17519066", "3990395613", "2464731750", "1310399734", "1856403889", "3868149774", "4137635339"]) {
-        features[id] = forcedDesktopFeature(runtime.cowork);
+      // Claude Desktop 18.x 内置浏览器 / Cowork 浏览器面板桌面门控（合并官方 forcedFor: builtinBrowser 完整组与本分支增强）：
+      // - 17519066 / 3990395613 / 519660009：内置浏览器主开关、Cowork 浏览器与普通 Cowork 会话准入
+      // - 1310399734 / 1856403889 / 82412199：策略校验与标签页敏感字段脱敏保护
+      // - 3424452980：Cowork 容器内 localhost 预览（isContainerLocalhostEnabled）
+      // - 2464731750 / 3868149774 / 4137635339：站点权限请求、UA 兼容回退与标签页聚焦
+      // （刻意不下发上游的 1951152674 isRemoteBrowserGateOpen：其仅用于允许云端会话操控本机浏览器，无官方云端账号时不需要）
+      const browserEnabled = runtime.cowork && runtime.builtinBrowser;
+      for (const id of [
+        "17519066", "82412199", "519660009", "3990395613", "3424452980",
+        "2464731750", "1310399734", "1856403889", "3868149774", "4137635339",
+      ]) {
+        features[id] = forcedDesktopFeature(browserEnabled);
       }
       for (const id of ["2486083521", "36693946", "2461748452"]) {
         features[id] = forcedDesktopFeature(runtime.computerUse);
@@ -2116,7 +2126,7 @@ function forcedDesktopFeature(value) {
       // - 34744562：关闭主进程 stallWatchBeat 采样开销（官方 3P 强制开启）
       // - 714014285 / 66187241 / 1412563253：工具参数细粒度实时流式展示、工具调用语义摘要与交互问答 HTML 预览
       // - 1129419822 / 478602036 / 1192160640 / 2487484738：自动工具搜索、冗余内置工具裁剪、本地 MCP 延迟接入与低内存后台 Shell 自动回收
-      // - 2371478310 / 162211072 / 2120747855 / 3531779070：Side Sessions、提示词建议与思考摘要
+      // - 162211072 / 2120747855 / 3531779070：提示词建议与思考摘要
       //   （云端 Frame Artifacts `cobalt_plinth` 在无账号本地模式下无托管后端，不再强开 2115990222；
       //     16GB 内存机器不开 2543758118 Spare 预热池，避免内存压力下与 CliGovernor 反复驱逐颠簸）
       for (const id of [
@@ -2125,16 +2135,60 @@ function forcedDesktopFeature(value) {
         "613003975", "3584135426",
         "714014285", "66187241", "1412563253",
         "1129419822", "478602036", "1192160640", "2487484738",
-        "2371478310",
         "162211072", "2120747855", "3531779070",
       ]) {
         features[id] = forcedDesktopFeature(true);
+      }
+      // 并行子会话（sideSessions，默认开，可按需关闭）。
+      for (const id of ["2371478310", "134538538"]) {
+        features[id] = forcedDesktopFeature(runtime.sideSessions);
       }
     }
     // 后台模式的 macOS 版本上限（Claude 内置默认 26.x，系统更新就提示「暂不支持」）。
     // 强制开启时把上限抬到 99，新系统也放行。
     if (runtime.forceBackgroundMode) {
       features["1346958739"] = forcedDesktopFeature({ major: 99, minor: 9999 });
+    }
+    // Watch & Record（录屏示教）的麦克风口述通道（coworkCopperHeron）。
+    if (watchRecordOn) {
+      features["2661075028"] = forcedDesktopFeature(true);
+    }
+    // Quick Write（sableOtter）：任意应用光标语音听写与 AI 改写 HUD（不设 path:"server"，走本地代理 /v1/messages 直连路径）。
+    // 客户端校验 model 正则 /^[a-z0-9.-]{1,64}$/，不合规则传兼容名由本地代理映射回当前上游默认模型。
+    // （刻意不下发上游的 1366886390 hushedHeron：与 sableOtter 无关且在 Claude.app 18.35363.2 中其宿主句柄恒为 null 不生效）
+    if (runtime.quickWrite) {
+      const quickWriteModel = /^[a-z0-9.-]{1,64}$/.test(runtime.model)
+        ? runtime.model
+        : "claude-sonnet-4-6";
+      features["982984741"] = forcedDesktopFeature({
+        enabled: true,
+        model: quickWriteModel,
+        max_tokens: 4096,
+      });
+    }
+    // 内置 iOS 模拟器（Claude iOS Sim.app）与 Android 模拟器（emulator-grpc-worker）控制 MCP。
+    if (runtime.simulator) {
+      for (const id of [
+        "3577536076", // iOS Simulator (kR)
+        "1403324732", // Android Emulator (AR)
+        "3608536666", // iOS Simulator logs
+        "2852146080", // iOS Simulator auto-restart
+        "1110694084", // Simulator clipboard
+        "3892734450", // Android Emulator setup
+        "2784298314", // Android Emulator logs
+        "1328180239", // Simulator auto-mode rules
+        "596004596",  // Simulator screenshot editor
+        "705531665",  // Simulator screenshot flight
+        "114137935",  // Simulator session scope
+      ]) {
+        features[id] = forcedDesktopFeature(true);
+      }
+    }
+    // ArtifactApps：将原生 Frame Artifact 安装为独立 macOS .app（1=安装、2=权限、3=完整访问）。
+    if (runtime.artifactApps) {
+      for (const id of ["2701212339", "3983690295", "3574866070"]) {
+        features[id] = forcedDesktopFeature(true);
+      }
     }
     // 开启手机遥控时同时放开桌面端 Remote Control (rc-serve / rcAutoEnable) 与 Cowork Dispatch 开关：
     // 1183214304=isServeGateOn, 3764441751=isAcceptGateOn, 592261068=cardFolderPickerOn,

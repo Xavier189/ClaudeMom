@@ -3765,3 +3765,80 @@ test("magpie-artifacts extension suppresses Chat frame tool bloat dynamically an
     await stop(inst);
   }
 });
+
+test("managed desktop features unlock Quick Write, Watch Record, Simulator, ArtifactApps, BuiltinBrowser, and SideSessions while excluding cloud/dead flags", async () => {
+  const inst = await start({
+    CLAUDE_LOCAL_GATEWAY_MODEL: "provider/custom-model",
+    CLAUDE_LOCAL_COMPUTER_USE: "1",
+    CLAUDE_LOCAL_WATCH_RECORD: "1",
+    CLAUDE_LOCAL_QUICK_WRITE: "1",
+    CLAUDE_LOCAL_SIMULATOR: "1",
+    CLAUDE_LOCAL_ARTIFACT_APPS: "1",
+  });
+  try {
+    const res = await request(inst, "/api/desktop/features", { host: "claude.ai" });
+    assert.equal(res.status, 200);
+    const f = res.json.features;
+    // Watch & Record + mic narration
+    assert.equal(f["1291166712"].value.enabled, true);
+    assert.equal(f["1291166712"].value.watchRecordEnabled, true);
+    assert.equal(f["1291166712"].value.watchRecordOutputMode, "trajectory");
+    assert.equal(f["2661075028"].value, true);
+    // Quick Write (sableOtter): model with "/" falls back to regex-valid model name; dead unrelated 1366886390 is omitted
+    assert.equal(f["982984741"].value.enabled, true);
+    assert.match(f["982984741"].value.model, /^[a-z0-9.-]{1,64}$/);
+    assert.equal(f["1366886390"], undefined);
+    // Simulator (iOS + Android + logs/clipboard/editor)
+    for (const id of ["3577536076", "1403324732", "3608536666", "2852146080", "1110694084", "3892734450", "2784298314", "1328180239", "596004596", "705531665", "114137935"]) {
+      assert.equal(f[id].value, true, `simulator flag ${id} should be on`);
+    }
+    // ArtifactApps tiers 1-3
+    for (const id of ["2701212339", "3983690295", "3574866070"]) {
+      assert.equal(f[id].value, true, `artifactApps flag ${id} should be on`);
+    }
+    // Built-in browser defaults on with merged upstream + fork flags, excluding cloud-only 1951152674
+    for (const id of ["17519066", "82412199", "519660009", "3990395613", "3424452980", "2464731750", "1310399734", "1856403889", "3868149774", "4137635339"]) {
+      assert.equal(f[id].value, true, `builtinBrowser flag ${id} should default on`);
+    }
+    assert.equal(f["1951152674"], undefined, "remote cloud browser gate 1951152674 stays omitted");
+    // Side sessions default on
+    assert.equal(f["2371478310"].value, true);
+    assert.equal(f["134538538"].value, true);
+  } finally {
+    await stop(inst);
+  }
+
+  // Independent opt-out of BuiltinBrowser and SideSessions while Cowork stays enabled
+  const optOut = await start({
+    CLAUDE_LOCAL_COWORK: "1",
+    CLAUDE_LOCAL_BUILTIN_BROWSER: "0",
+    CLAUDE_LOCAL_SIDE_SESSIONS: "0",
+  });
+  try {
+    const f = (await request(optOut, "/api/desktop/features", { host: "claude.ai" })).json.features;
+    for (const id of ["17519066", "82412199", "519660009", "3990395613", "3424452980", "2464731750", "1310399734", "1856403889", "3868149774", "4137635339", "2371478310", "134538538"]) {
+      assert.equal(f[id].value, false, `flag ${id} should disable independently`);
+      assert.equal(f[id].on, false, `flag ${id} on should be false`);
+    }
+    const access = normalizeCurrentUserAccess({
+      features: [
+        { feature: "cowork", status: "blocked_by_org_tier" },
+        { feature: "cowork_browser_pane", status: "blocked_by_org_tier" },
+        { feature: "browser_data_import", status: "blocked_by_org_tier" },
+      ],
+    }, runtimeConfig({ CLAUDE_LOCAL_COWORK: "1", CLAUDE_LOCAL_BUILTIN_BROWSER: "0" }));
+    assert.equal(access.features.find((e) => e.feature === "cowork").status, "available");
+    assert.equal(access.features.find((e) => e.feature === "cowork_browser_pane").status, "blocked_by_org_tier");
+    assert.equal(access.features.find((e) => e.feature === "browser_data_import").status, "available");
+    const liveAccess = (await request(optOut, "/api/bootstrap/local/current_user_access", { host: "claude.ai" })).json;
+    const browserEntry = liveAccess.features?.find((e) => e.feature === "cowork_browser_pane");
+    if (browserEntry) assert.equal(browserEntry.status, "blocked_by_org_tier");
+    const bootstrap = (await request(optOut, "/edge-api/bootstrap", { host: "claude.ai" })).json;
+    if (bootstrap.org_growthbook?.features?.["4112513247"]) {
+      assert.deepEqual(bootstrap.org_growthbook.features["4112513247"], { defaultValue: false });
+      assert.deepEqual(bootstrap.org_growthbook.features["1658632017"], { defaultValue: true });
+    }
+  } finally {
+    await stop(optOut);
+  }
+});

@@ -1,5 +1,16 @@
 # 更新日志
 
+## 0.1.16 - 2026-12-07
+
+- 全新界面设计：重构为四栏布局（上游 / 能力解锁 / 扩展 / 设置），将各项本地解锁能力集中为带状态摘要的卡片网格；优化 macOS 标题栏拖动与红绿灯排布，禁止界面正文误选，并将所有开关收窄为仅点击右侧开关按钮触发。
+- 解锁 6 项 Claude Desktop 18.x 实验能力（均默认关闭，按需在「能力解锁」中开启，重启 Claude 生效）：
+  - **录屏示教（Watch & Record）**：在对话 / Cowork 输入框菜单解锁「录制 Skill」，支持录屏、键鼠轨迹与麦克风口述示教（开启时自动连带启用电脑控制）。
+  - **内置浏览器与扩展**：解锁 Code 会话内嵌 Chromium 浏览器面板（「与 Claude 一起浏览」）、开发服务器预览与 Chrome 扩展安装能力。
+  - **并行子会话（Side Sessions）**：解锁「侧边对话」面板，可在主任务进行中随时旁开不污染主上下文的临时追问。
+  - **全局快捷写作 HUD（Quick Write）**：解锁任意 macOS 应用光标处的语音听写与 AI 改写悬浮卡片，启动登录模式时自动同步写入 `claude_desktop_config.json` 中的 `preferences.sableOtterEnabled`（需授予 Claude 辅助功能权限）。
+  - **移动模拟器控制**：解锁内置 iOS 模拟器（需完整 Xcode）与 Android 模拟器控制能力及 `claude-simulator://` 协议。
+  - **Artifact 独立 App（ArtifactApps）**：解锁将 Artifact / Frame 安装为独立 macOS 桌面应用的能力。
+
 ## 0.1.15 - 2026-12-04
 
 - 手机遥控（实验）：设置页新增「手机遥控」开关，本地接管 Claude Remote Control / Dispatch 桥接，手机浏览器扫码即可发任务、实时看输出、切模型/权限模式并审批工具权限，支持桌面与微信风双样式及添加到主屏幕作为 PWA 使用。（#51）

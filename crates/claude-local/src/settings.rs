@@ -56,6 +56,18 @@ pub struct ClaudeLocalSettings {
     /// 自动接管原版 Claude Desktop：ClaudeMom 在后台运行时，发现用户直接双击启动了未带代理参数的
     /// 官方 Claude，且上游与证书均已就绪时，自动优雅关闭并改由本地服务重新拉起（默认关）。
     pub auto_takeover: bool,
+    /// Quick Write（内部代号 sableOtter）：系统级任意应用光标语音听写 / AI 改写悬浮 HUD（默认关）。
+    pub quick_write: bool,
+    /// Watch & Record（录屏示教）：录制屏幕、键鼠操作与麦克风口述轨迹供电脑控制学习（默认关，打开时连带开启电脑控制）。
+    pub watch_record: bool,
+    /// iOS 模拟器 & Android 模拟器内置控制 MCP（默认关）。
+    pub simulator: bool,
+    /// 允许把 Artifact / Frame 安装为独立 macOS 桌面应用（ArtifactApps，默认关）。
+    pub artifact_apps: bool,
+    /// 内置 Chromium 浏览器面板与 Chrome 扩展（builtinBrowser，默认开以延续本分支既有行为，可按需关闭以节省内存）。
+    pub builtin_browser: bool,
+    /// 并行子会话（sideSessions，主任务旁可同时开多个子会话，默认开以延续本分支既有行为）。
+    pub side_sessions: bool,
 }
 
 impl Default for ClaudeLocalSettings {
@@ -84,6 +96,12 @@ impl Default for ClaudeLocalSettings {
             remote_control_lan: true,
             remote_control_port: 0,
             auto_takeover: false,
+            quick_write: false,
+            watch_record: false,
+            simulator: false,
+            artifact_apps: false,
+            builtin_browser: true,
+            side_sessions: true,
         }
     }
 }

@@ -1,17 +1,103 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { ask, open } from "@tauri-apps/plugin-dialog";
-import { Check, ChevronDown, Copy, Download, Eye, EyeOff, FolderOpen, Loader2, PackagePlus, Play, Plus, Puzzle, RefreshCw, Server, ShieldCheck, SlidersHorizontal, Smartphone, Square, Star, Trash2, X } from "lucide-react";
+import {
+  AppWindow,
+  Check,
+  ChevronDown,
+  Copy,
+  Download,
+  Eye,
+  EyeOff,
+  FolderOpen,
+  GitBranch,
+  Globe,
+  Languages,
+  LayoutGrid,
+  Loader2,
+  Mic,
+  MousePointerClick,
+  PackagePlus,
+  Play,
+  Plus,
+  Puzzle,
+  RefreshCw,
+  Search,
+  Server,
+  ShieldCheck,
+  SlidersHorizontal,
+  Smartphone,
+  Sparkles,
+  Square,
+  Star,
+  Trash2,
+  Wand2,
+  X,
+  Zap,
+} from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { API_FORMAT_LABELS, IMPORT_SOURCES, SOURCE_LABELS, WINDOW_PRESETS, claudeState, compareVersions, configInputText, configValues, emptyProfile, extensionRuntimeNote, formatWindow, hostOf, isOk, localizedText, modelLabel, normalizeModels, profileProblem, restartMessage, setupSteps, type ApiFormat, type AutostartStatus, type ClaudeConfig, type ClaudeStatus, type CommandResult, type ExtensionConfigField, type ExtensionInfo, type MarketEntry, type RemoteControlInfo, type UpstreamBook, type UpstreamModel, type UpstreamProfile, templateLabel } from "./model";
+import {
+  API_FORMAT_LABELS,
+  IMPORT_SOURCES,
+  SOURCE_LABELS,
+  WINDOW_PRESETS,
+  claudeState,
+  compareVersions,
+  configInputText,
+  configValues,
+  emptyProfile,
+  extensionRuntimeNote,
+  formatWindow,
+  hostOf,
+  isOk,
+  localizedText,
+  modelLabel,
+  normalizeModels,
+  profileProblem,
+  restartMessage,
+  setupSteps,
+  templateLabel,
+  type ApiFormat,
+  type AutostartStatus,
+  type ClaudeConfig,
+  type ClaudeStatus,
+  type CommandResult,
+  type ExtensionConfigField,
+  type ExtensionInfo,
+  type MarketEntry,
+  type RemoteControlInfo,
+  type UpstreamBook,
+  type UpstreamModel,
+  type UpstreamProfile,
+} from "./model";
 import { qrSvgData } from "./qr";
 import { checkForUpdate, currentVersion, installUpdate, type UpdateState } from "./updates";
 
-type Tab = "upstream" | "claude" | "extensions";
+type Tab = "upstream" | "capabilities" | "extensions" | "settings";
 type Notice = { text: string; tone: "ok" | "error" } | null;
 type ClaudeAction = "launch" | "stop" | "trust" | "untrust" | "trust_machine" | "prepare" | "sync_sessions";
 
 const errorText = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause));
+
+function countUnlockedCapabilities(config: ClaudeConfig | undefined): number {
+  if (!config) return 0;
+  const oneP = !config.threePMode;
+  const coworkOn = (config.cowork ?? true) && oneP;
+  const flags = [
+    config.localization && oneP,
+    config.voiceInput && oneP,
+    coworkOn,
+    (config.hubHome ?? true) && oneP,
+    config.computerUse && oneP,
+    config.quickWrite === true && oneP,
+    config.simulator === true && oneP,
+    config.artifactApps === true && oneP,
+    (config.builtinBrowser ?? true) && coworkOn,
+    (config.sideSessions ?? true) && oneP,
+    config.remoteControl === true,
+  ];
+  return flags.filter(Boolean).length;
+}
 
 export function ClaudeMomApp() {
   const [book, setBook] = useState<UpstreamBook>({ profiles: [], activeId: null });
@@ -24,16 +110,15 @@ export function ClaudeMomApp() {
   const pending = useRef(false);
 
   const say = (text: string, tone: "ok" | "error" = "ok") => setNotice(text ? { text, tone } : null);
-  // 提示过一会儿自己消失：成功的 5 秒，出错的 12 秒。
   useEffect(() => {
     if (!notice) return;
     const timer = setTimeout(() => setNotice(null), notice.tone === "error" ? 12000 : 5000);
     return () => clearTimeout(timer);
   }, [notice]);
+
   const [version, setVersion] = useState("");
   const [update, setUpdate] = useState<UpdateState>({ phase: "idle" });
 
-  // 启动时静默查一次更新：只在有新版本时提示，查不到（离线、限流）不打扰。
   useEffect(() => {
     void currentVersion().then(setVersion);
     const timer = setTimeout(() => {
@@ -53,10 +138,10 @@ export function ClaudeMomApp() {
 
   const runInstall = async () => {
     if (update.phase !== "available") return;
-    const { update: pending, version: target } = update;
+    const { update: pendingUpdate, version: target } = update;
     setUpdate({ phase: "downloading", version: target, percent: null });
     try {
-      await installUpdate(pending, (percent) => setUpdate({ phase: "downloading", version: target, percent }));
+      await installUpdate(pendingUpdate, (percent) => setUpdate({ phase: "downloading", version: target, percent }));
     } catch (cause) {
       setUpdate({ phase: "failed", message: errorText(cause) });
       say(`更新失败：${errorText(cause)}`, "error");
@@ -64,10 +149,17 @@ export function ClaudeMomApp() {
   };
 
   const acceptBook = useCallback((result: CommandResult<UpstreamBook>, keepSelection?: string | null) => {
-    const next = { profiles: (result.profiles ?? []).map((profile) => ({ ...profile, apiFormat: profile.apiFormat ?? "anthropic" as const })), activeId: result.activeId ?? null };
+    const next = {
+      profiles: (result.profiles ?? []).map((profile) => ({ ...profile, apiFormat: profile.apiFormat ?? ("anthropic" as const) })),
+      activeId: result.activeId ?? null,
+    };
     setBook(next);
     const wanted = keepSelection ?? null;
-    const target = next.profiles.find((profile) => profile.id === wanted) ?? next.profiles.find((profile) => profile.id === next.activeId) ?? next.profiles[0] ?? null;
+    const target =
+      next.profiles.find((profile) => profile.id === wanted) ??
+      next.profiles.find((profile) => profile.id === next.activeId) ??
+      next.profiles[0] ??
+      null;
     setSelectedId(target?.id ?? null);
     setDraft(target ? { ...target } : null);
   }, []);
@@ -82,7 +174,6 @@ export function ClaudeMomApp() {
     }
   }, []);
 
-  // 启动：读上游（同时切到完整功能模式、把选中的上游交给本地服务），再读 Claude 状态。
   useEffect(() => {
     void (async () => {
       try {
@@ -96,7 +187,6 @@ export function ClaudeMomApp() {
     })();
   }, [acceptBook, refreshStatus]);
 
-  // 后台自动接管触发后立刻刷新状态。
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | null = null;
@@ -104,24 +194,24 @@ export function ClaudeMomApp() {
       if (disposed) return;
       void refreshStatus();
       say("已自动接管 Claude Desktop。");
-    }).then((fn) => {
-      if (disposed) fn();
-      else unlisten = fn;
-    }).catch(() => {});
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
     return () => {
       disposed = true;
       unlisten?.();
     };
   }, [refreshStatus]);
 
-  // Claude 开着或本地服务在跑时每 3 秒刷新一次状态；闲着不轮询（检测要查进程和证书）。
   useEffect(() => {
     if ((!status?.running && !status?.claudeRunning) || busy) return;
     const timer = setInterval(() => void refreshStatus(), 3000);
     return () => clearInterval(timer);
   }, [status?.running, status?.claudeRunning, busy, refreshStatus]);
 
-  /** 同一时间只做一件事；结束后刷新状态。 */
   const run = async <T,>(label: string, task: () => Promise<T>): Promise<T | undefined> => {
     if (pending.current) return undefined;
     pending.current = true;
@@ -153,7 +243,6 @@ export function ClaudeMomApp() {
       else say(result.message, "error");
     });
 
-  // 原生听写：Claude 开关、听写总开关、本地 SenseVoice 一起改（见 claude_mom_set_voice）。
   const setVoice = (enabled: boolean) =>
     run("voice", async () => {
       const result = await invoke<CommandResult<ClaudeStatus>>("claude_mom_set_voice", { enabled });
@@ -197,7 +286,6 @@ export function ClaudeMomApp() {
     if (problem) return say(problem, "error");
     const profile = { ...draft, models: normalizeModels(draft.models, draft.model) };
     const result = await bookCall("save", "claude_mom_save_profile", { profile, activate }, draft.id || undefined);
-    // 新增的条目保存后才有 id：选中刚存的那条（列表最后一条或同名那条）。
     if (result && isOk(result) && !draft.id) {
       const created = [...(result.profiles ?? [])].reverse().find((item) => item.baseUrl === profile.baseUrl.trim().replace(/\/+$/, ""));
       if (created) {
@@ -210,7 +298,11 @@ export function ClaudeMomApp() {
   const fetchModels = () =>
     run("models", async () => {
       if (!draft) return;
-      const result = await invoke<CommandResult<{ models: UpstreamModel[] }>>("claude_mom_fetch_models", { baseUrl: draft.baseUrl, apiKey: draft.apiKey, apiFormat: draft.apiFormat });
+      const result = await invoke<CommandResult<{ models: UpstreamModel[] }>>("claude_mom_fetch_models", {
+        baseUrl: draft.baseUrl,
+        apiKey: draft.apiKey,
+        apiFormat: draft.apiFormat,
+      });
       if (!isOk(result)) return say(result.message, "error");
       const ids = result.models.map((model) => model.id);
       setDraft((current) => {
@@ -227,14 +319,15 @@ export function ClaudeMomApp() {
   const steps = setupSteps(status, active);
   const canLaunch = Boolean(status?.supported && status.nodeAvailable && (status.caTrusted || status.config.threePMode) && active && !profileProblem(active));
   const showStop = Boolean(status?.running || status?.localProcess);
+  const unlockedCount = countUnlockedCapabilities(status?.config);
 
   const upstreamList = (
     <div className="cm-sublist">
       <div className="cm-sublist-head">
-        <span>上游</span>
-        <span className="cm-field-hint">「使用中」的那组生效</span>
+        <span>上游列表</span>
+        <span className="cm-field-hint">双击切换</span>
       </div>
-      <nav className="cm-list" aria-label="上游">
+      <nav aria-label="上游" className="cm-list">
         {book.profiles.map((profile) => (
           <button
             aria-current={profile.id === selectedId ? "true" : undefined}
@@ -242,61 +335,92 @@ export function ClaudeMomApp() {
             key={profile.id}
             onClick={() => select(profile.id)}
             onDoubleClick={() => void bookCall("activate", "claude_mom_set_active", { id: profile.id }, profile.id)}
-            title="双击设为当前"
+            title="双击设为当前使用"
             type="button"
           >
-            <span className="cm-radio" data-on={profile.id === book.activeId || undefined} />
-            <span className="cm-item-text">
+            <span className="cm-item-top">
+              <span className="cm-radio" data-on={profile.id === book.activeId || undefined} />
               <span className="cm-item-name">{profile.name || hostOf(profile.baseUrl)}</span>
-              <span className="cm-item-sub">{profile.model ? modelLabel(profile, profile.model) : hostOf(profile.baseUrl)}</span>
             </span>
-            {profile.apiFormat === "openai_responses" ? <span className="cm-tag">Responses</span> : profile.source !== "manual" ? <span className="cm-tag">{SOURCE_LABELS[profile.source] ?? profile.source}</span> : null}
+            <span className="cm-item-bottom">
+              <span className="cm-item-sub">{profile.model ? modelLabel(profile, profile.model) : hostOf(profile.baseUrl)}</span>
+              {profile.apiFormat === "openai_responses" ? (
+                <span className="cm-tag">Responses</span>
+              ) : profile.source !== "manual" ? (
+                <span className="cm-tag">{SOURCE_LABELS[profile.source] ?? profile.source}</span>
+              ) : null}
+            </span>
           </button>
         ))}
         {draft && !draft.id ? (
-          <div className="cm-item" aria-current="true">
-            <span className="cm-radio" />
-            <span className="cm-item-text"><span className="cm-item-name">新上游</span><span className="cm-item-sub">未保存</span></span>
+          <div aria-current="true" className="cm-item">
+            <span className="cm-item-top">
+              <span className="cm-radio" />
+              <span className="cm-item-name">新上游</span>
+            </span>
+            <span className="cm-item-bottom">
+              <span className="cm-item-sub">未保存</span>
+            </span>
           </div>
         ) : null}
-        {!book.profiles.length && !draft ? <p className="cm-empty">还没有上游。手动添加，或从 cc-switch / Magpie / Codex++ 导入。</p> : null}
+        {!book.profiles.length && !draft ? (
+          <p className="cm-empty">还没有上游。点下方添加，或从 cc-switch / Magpie / Codex++ 一键导入。</p>
+        ) : null}
       </nav>
       <div className="cm-sublist-foot">
-        <button className="cm-btn cm-btn-quiet" onClick={addProfile} type="button"><Plus />添加</button>
+        <button className="cm-btn cm-btn-quiet cm-btn-small" onClick={addProfile} type="button"><Plus />添加</button>
         <ImportMenu disabled={busy !== null} onPick={(source) => void bookCall("import", "claude_mom_import", { source }, selectedId)} />
       </div>
     </div>
   );
 
-  const nav: { id: Tab; label: string; icon: ReactNode }[] = [
-    { id: "upstream", label: "上游", icon: <Server /> },
-    { id: "claude", label: "Claude 设置", icon: <SlidersHorizontal /> },
+  const nav: { id: Tab; label: string; icon: ReactNode; badge?: string }[] = [
+    { id: "upstream", label: "上游", icon: <Server />, badge: book.profiles.length ? String(book.profiles.length) : undefined },
+    { id: "capabilities", label: "能力解锁", icon: <Sparkles />, badge: status ? String(unlockedCount) : undefined },
     { id: "extensions", label: "扩展", icon: <Puzzle /> },
+    { id: "settings", label: "设置", icon: <SlidersHorizontal /> },
   ];
 
   return (
     <div className="cm-shell">
       <aside className="cm-side">
         <div className="cm-side-head" data-tauri-drag-region>
+          <span aria-hidden="true" className="cm-brand-mark"><Zap /></span>
           <span className="cm-brand">ClaudeMom</span>
         </div>
-        <nav className="cm-nav" aria-label="页面">
+        <nav aria-label="页面" className="cm-nav">
           {nav.map((item) => (
-            <button aria-current={tab === item.id ? "page" : undefined} className="cm-nav-item" key={item.id} onClick={() => setTab(item.id)} type="button">
-              {item.icon}{item.label}
+            <button
+              aria-current={tab === item.id ? "page" : undefined}
+              className="cm-nav-item"
+              key={item.id}
+              onClick={() => setTab(item.id)}
+              type="button"
+            >
+              {item.icon}
+              <span className="cm-nav-label">{item.label}</span>
+              {item.badge ? <span className="cm-nav-badge">{item.badge}</span> : null}
             </button>
           ))}
         </nav>
         <div className="cm-side-foot">
-          <span>ClaudeMom {version}</span>
-          {status?.version ? <span>Claude {status.version}</span> : null}
+          <div className="cm-side-foot-row">
+            <span>ClaudeMom</span>
+            <span>{version ? `v${version}` : "—"}</span>
+          </div>
+          {status?.version ? (
+            <div className="cm-side-foot-row">
+              <span>Claude</span>
+              <span>{status.version}</span>
+            </div>
+          ) : null}
           {update.phase === "available" ? (
             <button className="cm-update-chip" onClick={() => void runInstall()} type="button">更新到 {update.version}</button>
           ) : update.phase === "downloading" ? (
             <span className="cm-update-chip">正在更新{update.percent != null ? ` · ${update.percent}%` : "…"}</span>
           ) : (
             <button className="cm-link" disabled={update.phase === "checking"} onClick={() => void runUpdateCheck()} type="button">
-              {update.phase === "checking" ? "检查中…" : update.phase === "latest" ? "已是最新" : "检查更新"}
+              {update.phase === "checking" ? "检查更新中…" : update.phase === "latest" ? "已是最新版本" : "检查更新"}
             </button>
           )}
         </div>
@@ -304,21 +428,48 @@ export function ClaudeMomApp() {
 
       <main className="cm-main">
         <header className="cm-toolbar" data-tauri-drag-region>
-          <span className="cm-dot" data-tone={state.tone} />
-          <div className="cm-toolbar-text" data-tauri-drag-region>
-            <strong>{state.text}</strong>
-            <span>
-              {!status?.supported && status ? "需要先安装官方 Claude Desktop" : active ? `当前上游：${active.name} · ${active.model ? modelLabel(active, active.model) : "未选模型"}` : "还没有上游"}
-            </span>
+          <span className="cm-status-pill" data-tone={state.tone}>
+            <span className="cm-dot" data-tone={state.tone} />
+            {state.text}
+          </span>
+          <div className="cm-toolbar-meta" data-tauri-drag-region>
+            {!status?.supported && status ? (
+              <span>需要先安装官方 Claude Desktop</span>
+            ) : active ? (
+              <>
+                <strong>{active.name || hostOf(active.baseUrl)}</strong>
+                <span className="cm-toolbar-meta-sep">·</span>
+                <span className="cm-toolbar-meta-model" title={active.model ? modelLabel(active, active.model) : "未选模型"}>
+                  {active.model ? modelLabel(active, active.model) : "未选模型"}
+                </span>
+              </>
+            ) : (
+              <span>还没有配置上游</span>
+            )}
           </div>
           <div className="cm-toolbar-actions">
-            <button aria-label="重新检测" className="cm-icon" disabled={busy !== null} onClick={() => void run("detect", refreshStatus)} title="重新检测" type="button">
+            <button
+              aria-label="重新检测"
+              className="cm-icon"
+              disabled={busy !== null}
+              onClick={() => void run("detect", refreshStatus)}
+              title="重新检测状态"
+              type="button"
+            >
               <RefreshCw className={busy === "detect" ? "cm-spin" : undefined} />
             </button>
             {showStop ? (
-              <button className="cm-btn" disabled={busy !== null} onClick={() => void claudeAction("stop")} type="button"><Square />停止</button>
+              <button className="cm-btn" disabled={busy !== null} onClick={() => void claudeAction("stop")} type="button">
+                <Square />停止
+              </button>
             ) : null}
-            <button className="cm-btn cm-btn-primary" disabled={busy !== null || !canLaunch || Boolean(status?.claudeRunning)} onClick={() => void claudeAction("launch")} title={status?.claudeRunning ? "先完全退出 Claude 再启动" : undefined} type="button">
+            <button
+              className="cm-btn cm-btn-primary"
+              disabled={busy !== null || !canLaunch || Boolean(status?.claudeRunning)}
+              onClick={() => void claudeAction("launch")}
+              title={status?.claudeRunning ? "先完全退出 Claude 再启动" : undefined}
+              type="button"
+            >
               {busy === "launch" ? <Loader2 className="cm-spin" /> : <Play />}启动 Claude
             </button>
           </div>
@@ -330,21 +481,33 @@ export function ClaudeMomApp() {
               <div className="cm-banner" key={step.id}>
                 <span>{step.text}</span>
                 {step.id === "trust" ? (
-                  <button className="cm-btn cm-btn-small" disabled={busy !== null} onClick={() => void claudeAction("trust")} type="button"><ShieldCheck />信任证书</button>
+                  <button className="cm-btn cm-btn-small" disabled={busy !== null} onClick={() => void claudeAction("trust")} type="button">
+                    <ShieldCheck />信任证书
+                  </button>
                 ) : step.id === "upstream" && !draft ? (
-                  <button className="cm-btn cm-btn-small" onClick={addProfile} type="button"><Plus />添加上游</button>
+                  <button className="cm-btn cm-btn-small" onClick={addProfile} type="button">
+                    <Plus />添加上游
+                  </button>
                 ) : null}
               </div>
             ))}
-            {status?.needsRestart ? <div className="cm-banner" data-tone="info"><span>{restartMessage(status)}</span></div> : null}
-            {status?.warning && !steps.length ? <div className="cm-banner"><span>{status.warning}</span></div> : null}
+            {status?.needsRestart ? (
+              <div className="cm-banner" data-tone="info">
+                <span>{restartMessage(status)}</span>
+              </div>
+            ) : null}
+            {status?.warning && !steps.length ? (
+              <div className="cm-banner">
+                <span>{status.warning}</span>
+              </div>
+            ) : null}
           </div>
         ) : null}
 
         {tab === "upstream" ? (
           <div className="cm-split">
             {upstreamList}
-            <section className="cm-body">
+            <section className="cm-body" key={tab}>
               {draft ? (
                 <UpstreamEditor
                   active={draft.id !== "" && draft.id === book.activeId}
@@ -364,23 +527,32 @@ export function ClaudeMomApp() {
                 />
               ) : (
                 <div className="cm-placeholder">
-                  <p>选一组上游，或者新建一组。</p>
-                  <button className="cm-btn" onClick={addProfile} type="button"><Plus />添加上游</button>
+                  <p>选一组上游查看详情，或者新建一组。</p>
+                  <button className="cm-btn cm-btn-primary" onClick={addProfile} type="button"><Plus />添加上游</button>
                 </div>
               )}
             </section>
           </div>
         ) : (
-          <section className="cm-body">
-            {tab === "extensions" ? (
+          <section className="cm-body" key={tab}>
+            {tab === "capabilities" ? (
+              <CapabilitiesPage
+                busy={busy}
+                onAction={(action) => void claudeAction(action)}
+                onConfigure={(patch) => void configure(patch)}
+                onSwitchToRecorded={() => void configure({ threePMode: false })}
+                onVoice={(enabled) => void setVoice(enabled)}
+                status={status}
+                unlockedCount={unlockedCount}
+              />
+            ) : tab === "extensions" ? (
               <Extensions onNotice={say} threePMode={Boolean(status?.config.threePMode)} />
             ) : (
-              <ClaudeSettings
+              <SystemSettings
                 busy={busy}
                 onAction={(action) => void claudeAction(action)}
                 onConfigure={(patch) => void configure(patch)}
                 onNotice={say}
-                onVoice={(enabled) => void setVoice(enabled)}
                 status={status}
               />
             )}
@@ -388,10 +560,14 @@ export function ClaudeMomApp() {
         )}
 
         <footer className="cm-status">
-          <span>{status?.port ? `本地服务 · 端口 ${status.port}` : "本地服务未运行"}</span>
+          <span className="cm-status-port">
+            <span className="cm-status-port-dot" data-on={Boolean(status?.port)} />
+            {status?.port ? `本地服务 · 127.0.0.1:${status.port}` : "本地服务未运行"}
+          </span>
+          {status?.config.threePMode ? <span>本机版（3P）</span> : <span>录制版（登录模式）</span>}
           {notice ? (
             <span className="cm-notice" data-tone={notice.tone} role={notice.tone === "error" ? "alert" : "status"}>
-              {notice.text}
+              <span>{notice.text}</span>
               <button aria-label="关闭提示" onClick={() => setNotice(null)} type="button"><X /></button>
             </span>
           ) : null}
@@ -402,15 +578,15 @@ export function ClaudeMomApp() {
 }
 
 function ImportMenu({ disabled, onPick }: { disabled: boolean; onPick: (source: string) => void }) {
-  const [open, setOpen] = useState(false);
+  const [openMenu, setOpenMenu] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    if (!open) return;
+    if (!openMenu) return;
     const close = (event: MouseEvent) => {
-      if (!ref.current?.contains(event.target as Node)) setOpen(false);
+      if (!ref.current?.contains(event.target as Node)) setOpenMenu(false);
     };
     const escape = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setOpen(false);
+      if (event.key === "Escape") setOpenMenu(false);
     };
     document.addEventListener("mousedown", close);
     document.addEventListener("keydown", escape);
@@ -418,16 +594,22 @@ function ImportMenu({ disabled, onPick }: { disabled: boolean; onPick: (source: 
       document.removeEventListener("mousedown", close);
       document.removeEventListener("keydown", escape);
     };
-  }, [open]);
+  }, [openMenu]);
   return (
     <div className="cm-menu-anchor" ref={ref}>
-      <button aria-expanded={open} className="cm-btn cm-btn-quiet" disabled={disabled} onClick={() => setOpen((value) => !value)} type="button">
+      <button
+        aria-expanded={openMenu}
+        className="cm-btn cm-btn-quiet cm-btn-small"
+        disabled={disabled}
+        onClick={() => setOpenMenu((value) => !value)}
+        type="button"
+      >
         <Download />导入<ChevronDown className="cm-chevron" />
       </button>
-      {open ? (
+      {openMenu ? (
         <div className="cm-menu" role="menu">
           {IMPORT_SOURCES.map((source) => (
-            <button key={source.id} onClick={() => { setOpen(false); onPick(source.id); }} role="menuitem" type="button">
+            <button key={source.id} onClick={() => { setOpenMenu(false); onPick(source.id); }} role="menuitem" type="button">
               <strong>{source.label}</strong>
               <span>{source.detail}</span>
             </button>
@@ -448,15 +630,17 @@ function Field({ label, hint, children }: { label: string; hint?: string; childr
   );
 }
 
-/** 全局页的标题：写明对所有上游生效，免得以为跟着左边选的上游走。 */
-function PageHead({ title, hint, children }: { title: string; hint: string; children?: ReactNode }) {
+function PageHead({ title, hint, badge, children }: { title: string; hint: string; badge?: string; children?: ReactNode }) {
   return (
     <header className="cm-page-head">
       <div className="cm-grow">
-        <h2>{title}<span className="cm-tag">所有上游通用</span></h2>
+        <h2>
+          {title}
+          {badge ? <span className="cm-tag">{badge}</span> : null}
+        </h2>
         <p className="cm-field-hint">{hint}</p>
       </div>
-      {children}
+      {children ? <div className="cm-page-actions">{children}</div> : null}
     </header>
   );
 }
@@ -475,7 +659,6 @@ function UpstreamEditor({ draft, active, dirty, busy, onChange, onSave, onActiva
 }) {
   const [showKey, setShowKey] = useState(false);
   const [newModel, setNewModel] = useState("");
-  // 地址和 Key 填好以后很少改：默认收成一行，新建或没填时才展开。
   const [editConnection, setEditConnection] = useState(!draft.id || !draft.baseUrl);
   useEffect(() => setEditConnection(!draft.id || !draft.baseUrl), [draft.id]);
   const set = (patch: Partial<UpstreamProfile>) => onChange({ ...draft, ...patch });
@@ -490,25 +673,62 @@ function UpstreamEditor({ draft, active, dirty, busy, onChange, onSave, onActiva
   return (
     <div className="cm-editor">
       <div className="cm-editor-head">
-        <input aria-label="名称" className="cm-title-input" onChange={(event) => set({ name: event.currentTarget.value })} placeholder={hostOf(draft.baseUrl) || "新上游"} value={draft.name} />
-        {active ? <span className="cm-tag" data-tone="ok"><Check />使用中</span> : null}
+        <input
+          aria-label="名称"
+          className="cm-title-input"
+          onChange={(event) => set({ name: event.currentTarget.value })}
+          placeholder={hostOf(draft.baseUrl) || "新上游"}
+          value={draft.name}
+        />
+        {active ? (
+          <span className="cm-tag" data-tone="ok"><Check />使用中</span>
+        ) : draft.id ? (
+          <span className="cm-tag">未启用</span>
+        ) : (
+          <span className="cm-tag" data-tone="accent">新建</span>
+        )}
       </div>
 
       <section className="cm-card">
-        <div className="cm-card-label">连接</div>
+        <div className="cm-card-head">
+          <span className="cm-card-label">连接</span>
+          {!editConnection ? (
+            <button className="cm-link" onClick={() => setEditConnection(true)} type="button">修改连接</button>
+          ) : null}
+        </div>
         {editConnection ? (
           <div className="cm-form">
             <Field label="接口协议">
-              <select value={draft.apiFormat ?? "anthropic"} onChange={(event) => set({ apiFormat: event.currentTarget.value as ApiFormat })}>
+              <select onChange={(event) => set({ apiFormat: event.currentTarget.value as ApiFormat })} value={draft.apiFormat ?? "anthropic"}>
                 {Object.entries(API_FORMAT_LABELS).map(([id, label]) => <option key={id} value={id}>{label}</option>)}
               </select>
             </Field>
             <Field label="Base URL">
-              <input autoComplete="off" onChange={(event) => set({ baseUrl: event.currentTarget.value })} placeholder="https://api.example.com" spellCheck={false} value={draft.baseUrl} />
+              <input
+                autoComplete="off"
+                onChange={(event) => set({ baseUrl: event.currentTarget.value })}
+                placeholder="https://api.example.com"
+                spellCheck={false}
+                value={draft.baseUrl}
+              />
             </Field>
-            <Field label="Key">
-              <input autoComplete="off" onChange={(event) => set({ apiKey: event.currentTarget.value })} placeholder="sk-…" spellCheck={false} type={showKey ? "text" : "password"} value={draft.apiKey} />
-              <button aria-label={showKey ? "隐藏 Key" : "显示 Key"} className="cm-icon" onClick={() => setShowKey((value) => !value)} type="button">{showKey ? <EyeOff /> : <Eye />}</button>
+            <Field label="API Key">
+              <input
+                autoComplete="off"
+                onChange={(event) => set({ apiKey: event.currentTarget.value })}
+                placeholder="sk-…"
+                spellCheck={false}
+                type={showKey ? "text" : "password"}
+                value={draft.apiKey}
+              />
+              <button
+                aria-label={showKey ? "隐藏 Key" : "显示 Key"}
+                className="cm-icon"
+                onClick={() => setShowKey((value) => !value)}
+                type="button"
+              >
+                {showKey ? <EyeOff /> : <Eye />}
+              </button>
             </Field>
           </div>
         ) : (
@@ -516,13 +736,15 @@ function UpstreamEditor({ draft, active, dirty, busy, onChange, onSave, onActiva
             <span className="cm-mono cm-ellipsis" title={draft.baseUrl}>{draft.baseUrl}</span>
             <span className="cm-tag">{API_FORMAT_LABELS[draft.apiFormat ?? "anthropic"]}</span>
             {draft.source !== "manual" ? <span className="cm-tag">来自 {SOURCE_LABELS[draft.source] ?? draft.source}</span> : null}
-            <button className="cm-link" onClick={() => setEditConnection(true)} type="button">修改</button>
           </div>
         )}
       </section>
 
       <section className="cm-card">
-        <div className="cm-card-label">模型</div>
+        <div className="cm-card-head">
+          <span className="cm-card-label">默认模型</span>
+          <span className="cm-tag">{formatWindow(draft.contextWindow)} 上下文</span>
+        </div>
         <div className="cm-card-line">
           {options.length ? (
             <select aria-label="默认模型" className="cm-grow" onChange={(event) => set({ model: event.currentTarget.value })} value={draft.model}>
@@ -530,17 +752,33 @@ function UpstreamEditor({ draft, active, dirty, busy, onChange, onSave, onActiva
               {options.map((model) => <option key={model} value={model}>{modelLabel(draft, model)}</option>)}
             </select>
           ) : (
-            <input aria-label="默认模型" className="cm-grow" onChange={(event) => set({ model: event.currentTarget.value })} placeholder="先拉取模型，或直接填模型名" spellCheck={false} value={draft.model} />
+            <input
+              aria-label="默认模型"
+              className="cm-grow"
+              onChange={(event) => set({ model: event.currentTarget.value })}
+              placeholder="先拉取模型，或直接填模型名"
+              spellCheck={false}
+              value={draft.model}
+            />
           )}
-          <button aria-label="拉取模型" className="cm-icon" disabled={busy !== null || !draft.baseUrl.trim()} onClick={onFetchModels} title="从上游拉取模型列表" type="button">
-            {busy === "models" ? <Loader2 className="cm-spin" /> : <RefreshCw />}
+          <button
+            aria-label="拉取模型"
+            className="cm-btn cm-btn-small"
+            disabled={busy !== null || !draft.baseUrl.trim()}
+            onClick={onFetchModels}
+            title="从上游拉取模型列表"
+            type="button"
+          >
+            {busy === "models" ? <Loader2 className="cm-spin" /> : <RefreshCw />}拉取模型
           </button>
         </div>
-        {draft.models.length > 1 ? <p className="cm-field-hint">在 Claude 里还能切换另外 {draft.models.length - 1} 个模型。</p> : null}
+        {draft.models.length > 1 ? (
+          <span className="cm-toggle-desc">在 Claude 桌面版模型选择器里还能切换另外 {draft.models.length - 1} 个模型。</span>
+        ) : null}
       </section>
 
       <details className="cm-more">
-        <summary>高级</summary>
+        <summary>模型池与高级选项</summary>
         <div className="cm-form">
           <Field hint="标题生成等小任务用，留空同默认模型" label="快速模型">
             <select onChange={(event) => set({ smallModel: event.currentTarget.value })} value={draft.smallModel}>
@@ -549,7 +787,10 @@ function UpstreamEditor({ draft, active, dirty, busy, onChange, onSave, onActiva
             </select>
           </Field>
           <Field label="上下文窗口">
-            <select onChange={(event) => set({ contextWindow: event.currentTarget.value === "" ? null : Number(event.currentTarget.value) })} value={draft.contextWindow == null ? "" : String(draft.contextWindow)}>
+            <select
+              onChange={(event) => set({ contextWindow: event.currentTarget.value === "" ? null : Number(event.currentTarget.value) })}
+              value={draft.contextWindow == null ? "" : String(draft.contextWindow)}
+            >
               {WINDOW_PRESETS.map((item) => <option key={item.label} value={item.value == null ? "" : String(item.value)}>{item.label}</option>)}
               {!preset && draft.contextWindow ? <option value={String(draft.contextWindow)}>{formatWindow(draft.contextWindow)}</option> : null}
             </select>
@@ -560,15 +801,26 @@ function UpstreamEditor({ draft, active, dirty, busy, onChange, onSave, onActiva
               {draft.models.map((model) => (
                 <span className="cm-chip" data-primary={model === draft.model || undefined} key={model}>
                   <button onClick={() => set({ model })} title={`${model}（点一下设为默认）`} type="button">{modelLabel(draft, model)}</button>
-                  <button aria-label={`移除 ${model}`} onClick={() => set({ models: draft.models.filter((item) => item !== model), model: draft.model === model ? "" : draft.model })} type="button"><X /></button>
+                  <button
+                    aria-label={`移除 ${model}`}
+                    onClick={() => set({ models: draft.models.filter((item) => item !== model), model: draft.model === model ? "" : draft.model })}
+                    type="button"
+                  >
+                    <X />
+                  </button>
                 </span>
               ))}
               <input
                 aria-label="添加模型"
                 className="cm-chip-input"
                 onChange={(event) => setNewModel(event.currentTarget.value)}
-                onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); addModel(); } }}
-                placeholder="添加模型，回车"
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    addModel();
+                  }
+                }}
+                placeholder="输入模型 ID 回车添加"
                 spellCheck={false}
                 value={newModel}
               />
@@ -576,7 +828,9 @@ function UpstreamEditor({ draft, active, dirty, busy, onChange, onSave, onActiva
           </div>
           {draft.id ? (
             <div className="cm-row-actions">
-              <button className="cm-btn cm-btn-small cm-btn-danger" disabled={busy !== null} onClick={onDelete} type="button"><Trash2 />删除这组上游</button>
+              <button className="cm-btn cm-btn-small cm-btn-danger" disabled={busy !== null} onClick={onDelete} type="button">
+                <Trash2 />删除这组上游
+              </button>
             </div>
           ) : null}
         </div>
@@ -586,8 +840,10 @@ function UpstreamEditor({ draft, active, dirty, busy, onChange, onSave, onActiva
         <div className="cm-editor-foot">
           <span className="cm-spacer" />
           {dirty ? <button className="cm-btn cm-btn-quiet" disabled={busy !== null} onClick={onDiscard} type="button">放弃修改</button> : null}
-          {!dirty && draft.id && !active ? <button className="cm-btn cm-btn-primary" disabled={busy !== null} onClick={onActivate} type="button">使用这组</button> : null}
-          {dirty ? <button className="cm-btn" disabled={busy !== null} onClick={() => onSave(false)} type="button">保存</button> : null}
+          {!dirty && draft.id && !active ? (
+            <button className="cm-btn cm-btn-primary" disabled={busy !== null} onClick={onActivate} type="button">设为当前上游</button>
+          ) : null}
+          {dirty ? <button className="cm-btn" disabled={busy !== null} onClick={() => onSave(false)} type="button">仅保存</button> : null}
           {dirty ? <button className="cm-btn cm-btn-primary" disabled={busy !== null} onClick={() => onSave(true)} type="button">保存并使用</button> : null}
         </div>
       ) : null}
@@ -595,16 +851,272 @@ function UpstreamEditor({ draft, active, dirty, busy, onChange, onSave, onActiva
   );
 }
 
-function Toggle({ label, detail, hint, checked, disabled, onChange }: { label: string; detail?: string; hint?: string; checked: boolean; disabled?: boolean; onChange: (next: boolean) => void }) {
+function Toggle({ label, detail, hint, badge, checked, disabled, onChange }: {
+  label: string;
+  detail?: string;
+  hint?: string;
+  badge?: string;
+  checked: boolean;
+  disabled?: boolean;
+  onChange: (next: boolean) => void;
+}) {
+  const desc = hint ?? detail;
   return (
-    <label className="cm-toggle-row" title={detail}>
+    <div className="cm-toggle-row">
       <span className="cm-toggle-text">
-        <span>{label}</span>
-        {hint ? <span className="cm-field-hint">{hint}</span> : null}
+        <span className="cm-toggle-title">
+          {label}
+          {badge ? <span className="cm-tag">{badge}</span> : null}
+        </span>
+        {desc ? <span className="cm-toggle-desc">{desc}</span> : null}
       </span>
-      <input checked={checked} disabled={disabled} onChange={(event) => onChange(event.currentTarget.checked)} type="checkbox" />
-      <span aria-hidden="true" className="cm-switch" />
-    </label>
+      <label aria-label={label} className="cm-switch-wrap">
+        <input checked={checked} disabled={disabled} onChange={(event) => onChange(event.currentTarget.checked)} type="checkbox" />
+        <span aria-hidden="true" className="cm-switch" />
+      </label>
+    </div>
+  );
+}
+
+function FeatureCard({ icon, title, desc, badge, badgeTone, checked, disabled, span, onChange, children }: {
+  icon: ReactNode;
+  title: string;
+  desc: string;
+  badge?: string;
+  badgeTone?: "ok" | "accent" | "warn";
+  checked: boolean;
+  disabled?: boolean;
+  span?: 2;
+  onChange: (next: boolean) => void;
+  children?: ReactNode;
+}) {
+  return (
+    <div className="cm-feat-card" data-active={checked || undefined} data-span={span}>
+      <div className="cm-feat-top">
+        <span className="cm-feat-icon">{icon}</span>
+        <span className="cm-feat-body">
+          <span className="cm-feat-title">
+            {title}
+            {badge ? <span className="cm-tag" data-tone={badgeTone}>{badge}</span> : null}
+          </span>
+          <span className="cm-feat-desc">{desc}</span>
+        </span>
+        <label aria-label={title} className="cm-switch-wrap">
+          <input checked={checked} disabled={disabled} onChange={(event) => onChange(event.currentTarget.checked)} type="checkbox" />
+          <span aria-hidden="true" className="cm-switch" />
+        </label>
+      </div>
+      {children ? <div className="cm-feat-sub">{children}</div> : null}
+    </div>
+  );
+}
+
+function MiniToggle({ title, desc, checked, disabled, onChange }: {
+  title: string;
+  desc: string;
+  checked: boolean;
+  disabled?: boolean;
+  onChange: (next: boolean) => void;
+}) {
+  return (
+    <div className="cm-mini-toggle" data-active={checked || undefined}>
+      <span className="cm-toggle-text">
+        <strong>{title}</strong>
+        <span>{desc}</span>
+      </span>
+      <label aria-label={title} className="cm-switch-wrap">
+        <input checked={checked} disabled={disabled} onChange={(event) => onChange(event.currentTarget.checked)} type="checkbox" />
+        <span aria-hidden="true" className="cm-switch" />
+      </label>
+    </div>
+  );
+}
+
+function CapabilitiesPage({ status, busy, unlockedCount, onConfigure, onAction, onVoice, onSwitchToRecorded }: {
+  status: ClaudeStatus | null;
+  busy: string | null;
+  unlockedCount: number;
+  onConfigure: (patch: Partial<ClaudeConfig>) => void;
+  onAction: (action: ClaudeAction) => void;
+  onVoice: (enabled: boolean) => void;
+  onSwitchToRecorded: () => void;
+}) {
+  if (!status) return <div className="cm-placeholder"><Loader2 className="cm-spin" /></div>;
+  const config = status.config;
+  const disabled = busy !== null || !status.supported;
+  const threeP = Boolean(config.threePMode);
+
+  return (
+    <div className="cm-settings">
+      <PageHead badge="所有上游通用" hint="用自己的 API Key 解锁 Claude 桌面版登录态与 18.x 内置能力，改完重启 Claude 生效。" title="能力解锁" />
+
+      <div className="cm-summary-strip">
+        <div className="cm-summary-main">
+          <span className="cm-summary-icon"><Sparkles /></span>
+          <div className="cm-summary-text">
+            <strong>已开启 {unlockedCount} 项桌面能力</strong>
+            <span>{threeP ? "当前处于本机版（3P）模式，大部分登录态能力已暂停" : "录制版登录模式就绪，所有开关对当前上游生效"}</span>
+          </div>
+        </div>
+        {threeP ? (
+          <button className="cm-btn cm-btn-small cm-btn-primary" disabled={disabled} onClick={onSwitchToRecorded} type="button">
+            切回录制版
+          </button>
+        ) : (
+          <>
+            <span className="cm-tag" data-tone={status.caTrusted ? "ok" : "warn"}>
+              {status.caTrusted ? "证书已信任" : "证书未信任"}
+            </span>
+            <span className="cm-tag" data-tone={status.dictationReady ? "ok" : undefined}>
+              {status.dictationReady ? "SenseVoice 就绪" : "语音模型未下载"}
+            </span>
+          </>
+        )}
+      </div>
+
+      <div className="cm-section-title"><span>核心体验</span></div>
+      <div className="cm-feat-grid">
+        <FeatureCard
+          badge="中文"
+          checked={config.localization}
+          desc={threeP ? "本机版不支持：安装包语言包不含中文。" : "完整中文界面词表，覆盖 Chat / Code / Cowork 与设置页。"}
+          disabled={disabled || threeP}
+          icon={<Languages />}
+          onChange={(next) => onConfigure({ localization: next })}
+          title="界面汉化"
+        />
+        <FeatureCard
+          badge="离线 SenseVoice"
+          badgeTone={status.dictationReady ? "ok" : undefined}
+          checked={config.voiceInput}
+          desc={threeP ? "本机版暂不支持听写。" : "输入框麦克风使用本机 SenseVoice 离线转写，音频不出本机。"}
+          disabled={disabled || threeP}
+          icon={<Mic />}
+          onChange={onVoice}
+          title="本地语音输入"
+        >
+          {config.voiceInput && !threeP && !status.dictationReady ? <VoiceModel onReady={() => onAction("prepare")} /> : null}
+        </FeatureCard>
+        <FeatureCard
+          checked={config.cowork ?? true}
+          desc="解锁 Cowork 本地协作任务面板与桌面虚拟机（平台条件仍由 Claude 检查）。"
+          disabled={disabled || threeP}
+          icon={<Sparkles />}
+          onChange={(next) => onConfigure({ cowork: next })}
+          title="Cowork 协作"
+        >
+          {(config.cowork ?? true) && status.caMachineSupported && !status.caMachineTrusted ? (
+            <div className="cm-row-actions">
+              <span className="cm-field-hint cm-grow">Cowork 虚拟机需安装系统级根证书（需管理员授权）。</span>
+              <button className="cm-btn cm-btn-small" disabled={busy !== null} onClick={() => onAction("trust_machine")} type="button">
+                <ShieldCheck />安装系统证书
+              </button>
+            </div>
+          ) : null}
+        </FeatureCard>
+        <FeatureCard
+          badge="默认开"
+          checked={config.hubHome ?? true}
+          desc="对话与 Cowork 合并在同一个主页输入框；关掉后恢复经典切换标签。"
+          disabled={disabled || threeP}
+          icon={<LayoutGrid />}
+          onChange={(next) => onConfigure({ hubHome: next })}
+          title="合并式主页"
+        />
+      </div>
+
+      <div className="cm-section-title"><span>桌面增强（Claude Desktop 18.x 实验能力）</span></div>
+      <div className="cm-feat-grid">
+        <FeatureCard
+          badge="电脑控制套件"
+          badgeTone={config.computerUse ? "accent" : undefined}
+          checked={config.computerUse}
+          desc="允许 Claude 截屏并操控桌面应用（需要 Spotlight 与系统辅助功能/录屏权限）。"
+          disabled={disabled || threeP}
+          icon={<MousePointerClick />}
+          onChange={(next) =>
+            onConfigure(next ? { computerUse: true } : { computerUse: false, backgroundMode: false, forceBackgroundMode: false, watchRecord: false })
+          }
+          span={2}
+          title="电脑控制"
+        >
+          <div className="cm-feat-sub-grid">
+            <MiniToggle
+              checked={config.backgroundMode}
+              desc="应用级后台操作，不抢占前台焦点。"
+              disabled={disabled || threeP}
+              onChange={(next) => onConfigure(next ? { backgroundMode: true } : { backgroundMode: false, forceBackgroundMode: false })}
+              title="后台模式"
+            />
+            <MiniToggle
+              checked={config.forceBackgroundMode ?? false}
+              desc="解除新 macOS 版本上限提示。"
+              disabled={disabled || threeP}
+              onChange={(next) => onConfigure({ forceBackgroundMode: next })}
+              title="新系统也开后台"
+            />
+            <MiniToggle
+              checked={config.watchRecord ?? false}
+              desc="录屏 + 键鼠轨迹 + 口述教 Claude 做流程。"
+              disabled={disabled || threeP}
+              onChange={(next) => onConfigure({ watchRecord: next })}
+              title="录屏示教"
+            />
+          </div>
+        </FeatureCard>
+
+        <FeatureCard
+          badge="Quick Write"
+          badgeTone="accent"
+          checked={config.quickWrite ?? false}
+          desc="任意 macOS 应用光标处：按住右 Cmd 听写、右 Opt 呼出改写卡片、右 Cmd+Opt 语音下指令（启动时自动同步配置，需给 Claude 授辅助功能权限）。"
+          disabled={disabled || threeP}
+          icon={<Wand2 />}
+          onChange={(next) => onConfigure({ quickWrite: next })}
+          title="全局快捷写作 HUD"
+        />
+        <FeatureCard
+          badge="iOS / Android"
+          checked={config.simulator ?? false}
+          desc="解锁内置 iOS 模拟器（需完整 Xcode）与 Android 模拟器 MCP：截图、点按、滑动、构建与日志。"
+          disabled={disabled || threeP}
+          icon={<Smartphone />}
+          onChange={(next) => onConfigure({ simulator: next })}
+          title="移动模拟器控制"
+        />
+        <FeatureCard
+          badge="macOS .app"
+          checked={config.artifactApps ?? false}
+          desc="允许将原生 Frame Artifact 安装为独立桌面应用（停用 magpie-artifacts 扩展后在 Chat 中使用原生 Frame 时生效）。"
+          disabled={disabled || threeP}
+          icon={<AppWindow />}
+          onChange={(next) => onConfigure({ artifactApps: next })}
+          title="Artifact 独立 App"
+        />
+        <FeatureCard
+          badge="默认开"
+          checked={config.builtinBrowser ?? true}
+          desc="解锁应用内嵌浏览器面板（含地址栏与策略放行）、Cowork 浏览器与容器 localhost 预览；不需要时可关闭以减少内存占用。"
+          disabled={disabled || threeP}
+          icon={<Globe />}
+          onChange={(next) => onConfigure({ builtinBrowser: next })}
+          title="内置浏览器与扩展"
+        />
+        <FeatureCard
+          badge="默认开"
+          checked={config.sideSessions ?? true}
+          desc="主任务进行中可随时旁开多个并行子会话或临时追问会话，互不打断上下文。"
+          disabled={disabled || threeP}
+          icon={<GitBranch />}
+          onChange={(next) => onConfigure({ sideSessions: next })}
+          span={2}
+          title="并行子会话"
+        />
+      </div>
+
+      <div className="cm-section-title"><span>跨设备协同</span></div>
+      <RemoteControlSection config={config} disabled={disabled} onConfigure={onConfigure} running={status.running} />
+    </div>
   );
 }
 
@@ -612,7 +1124,6 @@ type ExtensionsResult = CommandResult<{ extensions: ExtensionInfo[] }>;
 type MarketResult = CommandResult<{ entries: MarketEntry[] }>;
 const MARKET_REPO_URL = "https://github.com/BigPizzaV3/claude-mom-extensions";
 
-/** 一个拓展包的配置表单：清单里声明了哪些项就画哪些。密钥项读回来是打码的，不动它就保留原值。 */
 function ExtensionConfig({ item, busy, onSave, onNotice }: {
   item: ExtensionInfo;
   busy: boolean;
@@ -622,7 +1133,6 @@ function ExtensionConfig({ item, busy, onSave, onNotice }: {
   const saved = JSON.stringify(item.config ?? {});
   const fromSaved = () => Object.fromEntries(item.configSchema.map((field) => [field.key, configInputText(field, item.config?.[field.key])]));
   const [draft, setDraft] = useState<Record<string, string>>(fromSaved);
-  // 保存后列表带回新的生效值：表单跟上。别的操作刷新列表时值没变，不动正在填的内容。
   useEffect(() => setDraft(fromSaved()), [saved]);
   const set = (key: string, text: string) => setDraft((current) => ({ ...current, [key]: text }));
   const save = () => {
@@ -669,10 +1179,6 @@ function ExtensionConfig({ item, busy, onSave, onNotice }: {
   );
 }
 
-/**
- * 扩展：注入 Claude 页面的包，本地导入或从市场装。两种格式在同一个列表里：页面扩展（manifest.json，js / css），
- * 和 Codex++ 拓展包（codexpp.json，带页面接口、配置和后台）。开关、安装、删除、改设置都是刷新 Claude 页面就生效。
- */
 function Extensions({ threePMode, onNotice }: { threePMode: boolean; onNotice: (text: string, tone?: "ok" | "error") => void }) {
   const [items, setItems] = useState<ExtensionInfo[] | null>(null);
   const [market, setMarket] = useState<MarketEntry[] | null>(null);
@@ -710,9 +1216,7 @@ function Extensions({ threePMode, onNotice }: { threePMode: boolean; onNotice: (
     void invoke<ExtensionsResult>("claude_local_extensions")
       .then((result) => setItems(result.extensions ?? []))
       .catch((cause) => onNotice(errorText(cause), "error"));
-    // 市场也顺手读一次：已安装的扩展据此提示更新；读不到只在市场页里说。
     void loadMarket();
-    // 只在打开这一页时读一次；之后每个操作都会带回最新列表。
   }, []);
 
   const importPackage = async () => {
@@ -726,7 +1230,6 @@ function Extensions({ threePMode, onNotice }: { threePMode: boolean; onNotice: (
   };
 
   const toggle = async (item: ExtensionInfo, enabled: boolean) => {
-    // 带后台的拓展包：启用前说清楚它会在本机运行什么。
     if (enabled && item.capabilities.includes("backend")) {
       const yes = await ask(
         `「${item.name}」带后台进程：启用后，Claude 页面用到它时会以你的身份在本机运行包里的 Node 脚本，它能读写文件、联网。\n\n只启用自己写的或信得过的拓展。确定启用？`,
@@ -760,39 +1263,65 @@ function Extensions({ threePMode, onNotice }: { threePMode: boolean; onNotice: (
 
   if (!items) return <div className="cm-placeholder"><Loader2 className="cm-spin" /></div>;
   const installed = new Map(items.map((item) => [item.id, item]));
-  const updates = new Map((market ?? [])
-    .filter((entry) => {
-      const local = installed.get(entry.id);
-      // 市场里收的是页面扩展；手动导入的同名拓展包不拿市场的版本来比。
-      return local && !local.builtin && local.format === "manifest" && compareVersions(entry.version, local.version) > 0;
-    })
-    .map((entry) => [entry.id, entry]));
+  const updates = new Map(
+    (market ?? [])
+      .filter((entry) => {
+        const local = installed.get(entry.id);
+        return local && !local.builtin && local.format === "manifest" && compareVersions(entry.version, local.version) > 0;
+      })
+      .map((entry) => [entry.id, entry]),
+  );
   const needle = query.trim().toLowerCase();
-  const shown = (market ?? []).filter((entry) => !needle || [entry.name, entry.id, entry.author, entry.description, entry.repo].some((text) => text.toLowerCase().includes(needle)));
+  const shown = (market ?? []).filter(
+    (entry) => !needle || [entry.name, entry.id, entry.author, entry.description, entry.repo].some((text) => text.toLowerCase().includes(needle)),
+  );
 
   return (
     <div className="cm-settings">
-      <PageHead hint="注入 Claude 页面的脚本、样式和 Codex++ 拓展包。开关、安装、删除、改设置后刷新 Claude 页面（Cmd/Ctrl+R）生效。" title="扩展">
-        <button className="cm-btn" disabled={busy !== null} onClick={() => void call("open", "claude_local_extension_open_folder")} type="button"><FolderOpen />打开文件夹</button>
-        <button className="cm-btn" disabled={busy !== null} onClick={() => void importPackage()} type="button">
-          {busy === "import" ? <Loader2 className="cm-spin" /> : <PackagePlus />}导入扩展包
+      <PageHead badge="所有上游通用" hint="注入 Claude 页面的脚本、样式和 Codex++ 拓展包。改动后刷新 Claude 页面（Cmd/Ctrl+R）生效。" title="扩展">
+        <button className="cm-btn cm-btn-small" disabled={busy !== null} onClick={() => void call("open", "claude_local_extension_open_folder")} type="button">
+          <FolderOpen />打开目录
+        </button>
+        <button className="cm-btn cm-btn-small cm-btn-primary" disabled={busy !== null} onClick={() => void importPackage()} type="button">
+          {busy === "import" ? <Loader2 className="cm-spin" /> : <PackagePlus />}导入扩展
         </button>
       </PageHead>
-      {threePMode ? <p className="cm-warn-text">当前是本机版界面：它不经本地服务，扩展不会生效。换回录制版界面后可用。</p> : null}
+
+      {threePMode ? <p className="cm-warn-text">当前是本机版界面：它不经本地服务，扩展不会生效。换回录制版后可用。</p> : null}
+
       <div className="cm-card-line">
         <div className="cm-seg" role="tablist">
           <button aria-selected={view === "installed"} onClick={() => setView("installed")} role="tab" type="button">
             已安装<span className="cm-seg-count">{items.length}</span>
           </button>
           <button aria-selected={view === "market"} onClick={() => setView("market")} role="tab" type="button">
-            市场{updates.size ? <span className="cm-seg-count" data-tone="accent">{updates.size} 个更新</span> : null}
+            扩展市场{updates.size ? <span className="cm-seg-count" data-tone="accent">{updates.size} 个更新</span> : null}
           </button>
         </div>
         <span className="cm-spacer" />
         {view === "market" ? (
           <>
-            <input aria-label="搜索扩展" className="cm-search" onChange={(event) => setQuery(event.currentTarget.value)} placeholder="搜索名称、作者、说明" value={query} />
-            <button aria-label="刷新市场" className="cm-icon" disabled={busy !== null} onClick={() => { setMarket(null); void loadMarket(); }} title="刷新市场" type="button">
+            <span className="cm-search-wrap">
+              <Search />
+              <input
+                aria-label="搜索扩展"
+                className="cm-search"
+                onChange={(event) => setQuery(event.currentTarget.value)}
+                placeholder="搜索名称、作者、说明"
+                value={query}
+              />
+            </span>
+            <button
+              aria-label="刷新市场"
+              className="cm-icon"
+              disabled={busy !== null}
+              onClick={() => {
+                setMarket(null);
+                void loadMarket();
+              }}
+              title="刷新市场"
+              type="button"
+            >
               <RefreshCw className={market === null && !marketError ? "cm-spin" : undefined} />
             </button>
           </>
@@ -801,36 +1330,40 @@ function Extensions({ threePMode, onNotice }: { threePMode: boolean; onNotice: (
 
       {view === "installed" ? (
         <>
-          <p className="cm-field-hint">扩展在官方脚本之前运行，能读到页面里的一切（包括对话内容）。只装自己写的或信得过的。</p>
+          <p className="cm-toggle-desc">扩展在官方脚本之前运行，能读到页面里的全部内容。只装自己写的或信得过的包。</p>
           {items.map((item) => {
             const update = updates.get(item.id);
             const running = extensionRuntimeNote(item);
             return (
               <section className="cm-card" key={item.id}>
-                <label className="cm-toggle-row">
+                <div className="cm-toggle-row">
                   <span className="cm-toggle-text">
                     <span className="cm-card-line">
                       <strong className="cm-ext-name">{item.name}</strong>
                       {item.version ? <span className="cm-tag cm-mono">v{item.version}</span> : null}
                       {item.builtin ? <span className="cm-tag">内置</span> : null}
-                      {item.format === "codexpp" ? <span className="cm-tag">拓展包</span> : null}
+                      {item.format === "codexpp" ? <span className="cm-tag" data-tone="accent">拓展包</span> : null}
                       {item.capabilities.includes("backend") ? <span className="cm-tag">带后台</span> : null}
                     </span>
-                    {item.error
-                      ? <span className="cm-warn-text cm-ext-desc">清单有问题：{item.error}</span>
-                      : <span className="cm-field-hint cm-ext-desc">{item.description || "没有说明"}</span>}
+                    {item.error ? (
+                      <span className="cm-warn-text cm-ext-desc">清单有问题：{item.error}</span>
+                    ) : (
+                      <span className="cm-toggle-desc cm-ext-desc">{item.description || "没有说明"}</span>
+                    )}
                     {running ? <span className="cm-ext-note" data-tone={running.tone}>{running.text}</span> : null}
                     {item.notes.map((note) => <span className="cm-ext-note" data-tone="muted" key={note}>{note}</span>)}
                   </span>
-                  <input
-                    checked={item.enabled}
-                    disabled={busy !== null || (Boolean(item.error) && !item.enabled)}
-                    onChange={(event) => void toggle(item, event.currentTarget.checked)}
-                    type="checkbox"
-                  />
-                  <span aria-hidden="true" className="cm-switch" />
-                </label>
-                <div className="cm-card-line cm-field-hint">
+                  <label aria-label={item.name} className="cm-switch-wrap">
+                    <input
+                      checked={item.enabled}
+                      disabled={busy !== null || (Boolean(item.error) && !item.enabled)}
+                      onChange={(event) => void toggle(item, event.currentTarget.checked)}
+                      type="checkbox"
+                    />
+                    <span aria-hidden="true" className="cm-switch" />
+                  </label>
+                </div>
+                <div className="cm-card-line cm-toggle-desc">
                   <span className="cm-mono">{item.id}</span>
                   {item.author ? <span>· {item.author}</span> : null}
                   <span className="cm-spacer" />
@@ -840,7 +1373,9 @@ function Extensions({ threePMode, onNotice }: { threePMode: boolean; onNotice: (
                       className="cm-btn cm-btn-small"
                       onClick={() => setConfigOpen(configOpen === item.id ? null : item.id)}
                       type="button"
-                    ><SlidersHorizontal />设置</button>
+                    >
+                      <SlidersHorizontal />配置
+                    </button>
                   ) : null}
                   {update ? (
                     <button className="cm-btn cm-btn-small cm-btn-primary" disabled={busy !== null} onClick={() => void install(update, true)} type="button">
@@ -848,7 +1383,9 @@ function Extensions({ threePMode, onNotice }: { threePMode: boolean; onNotice: (
                     </button>
                   ) : null}
                   {item.builtin ? null : (
-                    <button className="cm-btn cm-btn-small cm-btn-danger" disabled={busy !== null} onClick={() => void remove(item)} type="button"><Trash2 />删除</button>
+                    <button className="cm-btn cm-btn-small cm-btn-danger" disabled={busy !== null} onClick={() => void remove(item)} type="button">
+                      <Trash2 />删除
+                    </button>
                   )}
                 </div>
                 {configOpen === item.id && item.configSchema.length ? (
@@ -862,11 +1399,8 @@ function Extensions({ threePMode, onNotice }: { threePMode: boolean; onNotice: (
               </section>
             );
           })}
-          <p className="cm-field-hint">
-            扩展包是一个文件夹：manifest.json 写 id、name、version、author、description，以及要注入的 scripts（.js）和 styles（.css）。可以直接导入文件夹里的 manifest.json，或把文件夹打成 .zip 导入。
-          </p>
-          <p className="cm-field-hint">
-            也可以导入 Codex++ 的拓展包（文件夹里是 codexpp.json）：页面部分写在 claudeDesktop 的 renderer、styles、methods 里，脚本里能用 codexPlus 接口、读配置、调自己的后台。包里只对 Codex 生效的部分在这里不运行。
+          <p className="cm-toggle-desc">
+            支持页面扩展（<code className="cm-mono">manifest.json</code> 或 <code className="cm-mono">.zip</code>）以及 Codex++ 拓展包（<code className="cm-mono">codexpp.json</code>）。
           </p>
         </>
       ) : (
@@ -874,12 +1408,14 @@ function Extensions({ threePMode, onNotice }: { threePMode: boolean; onNotice: (
           {marketError ? (
             <div className="cm-card">
               <span className="cm-warn-text">{marketError}</span>
-              <div className="cm-row-actions"><button className="cm-btn cm-btn-small" onClick={() => void loadMarket()} type="button"><RefreshCw />重试</button></div>
+              <div className="cm-row-actions">
+                <button className="cm-btn cm-btn-small" onClick={() => void loadMarket()} type="button"><RefreshCw />重试</button>
+              </div>
             </div>
           ) : market === null ? (
             <div className="cm-placeholder cm-market-loading"><Loader2 className="cm-spin" /></div>
           ) : !shown.length ? (
-            <p className="cm-field-hint">{needle ? "没有找到匹配的扩展。" : "市场里还没有扩展。"}</p>
+            <p className="cm-toggle-desc">{needle ? "没有找到匹配的扩展。" : "市场里还没有扩展。"}</p>
           ) : (
             shown.map((entry) => {
               const local = installed.get(entry.id);
@@ -889,10 +1425,14 @@ function Extensions({ threePMode, onNotice }: { threePMode: boolean; onNotice: (
                   <div className="cm-card-line">
                     <strong className="cm-ext-name">{entry.name}</strong>
                     <span className="cm-tag cm-mono">v{entry.version}</span>
-                    {entry.source === "official"
-                      ? <span className="cm-tag" data-tone="ok"><ShieldCheck />官方审核</span>
-                      : <span className="cm-tag">社区</span>}
-                    {entry.source === "community" && entry.stars ? <span className="cm-field-hint"><Star className="cm-star" />{entry.stars}</span> : null}
+                    {entry.source === "official" ? (
+                      <span className="cm-tag" data-tone="ok"><ShieldCheck />官方审核</span>
+                    ) : (
+                      <span className="cm-tag">社区</span>
+                    )}
+                    {entry.source === "community" && entry.stars ? (
+                      <span className="cm-toggle-desc"><Star className="cm-star" />{entry.stars}</span>
+                    ) : null}
                     <span className="cm-spacer" />
                     {local?.builtin ? (
                       <span className="cm-tag">已内置</span>
@@ -908,8 +1448,8 @@ function Extensions({ threePMode, onNotice }: { threePMode: boolean; onNotice: (
                       </button>
                     )}
                   </div>
-                  <span className="cm-field-hint cm-ext-desc">{entry.description || "没有说明"}</span>
-                  <div className="cm-card-line cm-field-hint">
+                  <span className="cm-toggle-desc cm-ext-desc">{entry.description || "没有说明"}</span>
+                  <div className="cm-card-line cm-toggle-desc">
                     <span className="cm-mono">{entry.id}</span>
                     {entry.author ? <span>· {entry.author}</span> : null}
                     <span className="cm-spacer" />
@@ -919,9 +1459,9 @@ function Extensions({ threePMode, onNotice }: { threePMode: boolean; onNotice: (
               );
             })
           )}
-          <p className="cm-field-hint">
-            「官方审核」的扩展收在 claude-mom-extensions 仓库里，合并前看过代码；「社区」扩展来自作者自己的仓库，没人审核过。
-            想上架自己的扩展？<button className="cm-link" onClick={() => openPage(MARKET_REPO_URL)} type="button">看看怎么做</button>
+          <p className="cm-toggle-desc">
+            「官方审核」扩展收在 claude-mom-extensions 仓库里；「社区」扩展来自作者自己的仓库，安装前请确认来源。
+            <button className="cm-link" onClick={() => openPage(MARKET_REPO_URL)} style={{ marginLeft: 6 }} type="button">了解上架方式</button>
           </p>
         </>
       )}
@@ -931,7 +1471,6 @@ function Extensions({ threePMode, onNotice }: { threePMode: boolean; onNotice: (
 
 type ModelState = { modelReady: boolean; phase?: string; completedBytes?: number; totalBytes?: number; message?: string };
 
-/** 本地 SenseVoice 模型：状态、下载（约 230MB，和 Codex++ 共用 ~/.codex/speech-to-text）。 */
 function RemoteControlSection({ config, disabled, running, onConfigure }: {
   config: ClaudeConfig;
   disabled: boolean;
@@ -985,24 +1524,26 @@ function RemoteControlSection({ config, disabled, running, onConfigure }: {
   const sessionCount = info?.sessions?.length ?? 0;
 
   return (
-    <section className="cm-card">
-      <Toggle
-        checked={enabled}
-        detail="在本地接管 Claude Remote Control / Dispatch 桥接，手机浏览器扫码即可发任务、看实时输出并审批工具权限（改完重启 Claude 生效）。"
-        disabled={disabled}
-        label="手机遥控（实验）"
-        onChange={(next) => onConfigure({ remoteControl: next })}
-      />
+    <FeatureCard
+      badge="PWA 扫码"
+      badgeTone={enabled ? "accent" : undefined}
+      checked={enabled}
+      desc="在本地接管 Claude Remote Control / Dispatch 桥接，手机浏览器扫码即可发任务、看实时输出并审批工具权限。"
+      disabled={disabled}
+      icon={<Smartphone />}
+      onChange={(next) => onConfigure({ remoteControl: next })}
+      title="手机遥控（实验）"
+    >
       {enabled ? (
         <>
           <Toggle
             checked={config.remoteControlLan ?? true}
-            detail="开：监听 0.0.0.0，同一 Wi-Fi 或 Tailscale 下的手机扫码直连。关：仅监听 127.0.0.1，配合自建隧道使用。"
+            detail="开：监听 0.0.0.0，同 Wi-Fi 或 Tailscale 手机扫码直连；关：仅监听 127.0.0.1 配合自建隧道。"
             disabled={disabled}
             label="允许局域网扫码连接"
             onChange={(next) => onConfigure({ remoteControlLan: next })}
           />
-          <Field hint="留 0 表示每次自动分配端口；若配置 Tailscale / 隧道转发可填固定端口（如 8787）。" label="遥控端口">
+          <Field hint="留 0 自动分配端口；配置 Tailscale 或隧道转发时可固定端口（如 8787）。" label="遥控端口">
             <input
               defaultValue={String(config.remoteControlPort ?? 0)}
               disabled={disabled}
@@ -1014,7 +1555,9 @@ function RemoteControlSection({ config, disabled, running, onConfigure }: {
                 const next = Number.isFinite(parsed) && parsed >= 0 && parsed <= 65535 ? parsed : 0;
                 if (next !== (config.remoteControlPort ?? 0)) onConfigure({ remoteControlPort: next });
               }}
-              onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }}
+              onKeyDown={(event) => {
+                if (event.key === "Enter") event.currentTarget.blur();
+              }}
               type="number"
             />
           </Field>
@@ -1033,10 +1576,8 @@ function RemoteControlSection({ config, disabled, running, onConfigure }: {
               ) : null}
               <div className="cm-remote-meta">
                 <div className="cm-row-actions">
-                  <span className="cm-field-hint cm-grow">
-                    <Smartphone style={{ width: 13, height: 13, verticalAlign: "-2px", marginRight: 4 }} />
-                    在线环境 {onlineEnvs} · 远程会话 {sessionCount}
-                  </span>
+                  <span className="cm-tag" data-tone="ok">在线环境 {onlineEnvs}</span>
+                  <span className="cm-tag">远程会话 {sessionCount}</span>
                 </div>
                 <code className="cm-remote-link">{info.url}</code>
                 <div className="cm-row-actions">
@@ -1047,17 +1588,17 @@ function RemoteControlSection({ config, disabled, running, onConfigure }: {
                     <RefreshCw className={loading ? "cm-spin" : undefined} />刷新配对码
                   </button>
                 </div>
-                <p className="cm-field-hint">配对链接为一次性凭证；扫码后可在手机浏览器「添加到主屏幕」作为 App 使用。所有工具权限均需手机人工确认。</p>
+                <span className="cm-toggle-desc">配对链接为一次性凭证；扫码后可「添加到主屏幕」作为 App 使用，所有工具权限需人工审批。</span>
               </div>
             </div>
           ) : (
-            <p className="cm-field-hint">
-              {running ? "正在读取配对信息，若刚打开开关请重新启动 Claude 使新配置生效。" : "启动 Claude 本地服务后，这里会生成手机扫码配对二维码。"}
-            </p>
+            <span className="cm-toggle-desc">
+              {running ? "正在读取配对信息，若刚打开开关请重新启动 Claude 使新配置生效。" : "启动 Claude 本地服务后，这里会自动生成扫码配对二维码。"}
+            </span>
           )}
         </>
       ) : null}
-    </section>
+    </FeatureCard>
   );
 }
 
@@ -1065,9 +1606,15 @@ function VoiceModel({ onReady }: { onReady: () => void }) {
   const [state, setState] = useState<ModelState | null>(null);
   const [error, setError] = useState<string | null>(null);
   const refresh = useCallback(async () => {
-    try { setState(await invoke<ModelState>("dictation_local_model_status")); } catch (cause) { setError(errorText(cause)); }
+    try {
+      setState(await invoke<ModelState>("dictation_local_model_status"));
+    } catch (cause) {
+      setError(errorText(cause));
+    }
   }, []);
-  useEffect(() => { void refresh(); }, [refresh]);
+  useEffect(() => {
+    void refresh();
+  }, [refresh]);
   const downloading = state?.phase === "downloading";
   useEffect(() => {
     if (!downloading) return;
@@ -1089,12 +1636,16 @@ function VoiceModel({ onReady }: { onReady: () => void }) {
   if (!state) return null;
   const percent = state.totalBytes ? Math.min(100, Math.round(((state.completedBytes ?? 0) / state.totalBytes) * 100)) : 0;
   return (
-    <div className="cm-row-actions cm-voice-model">
+    <div className="cm-voice-model">
       <span className="cm-field-hint">
-        {state.modelReady ? "本地语音模型（SenseVoice）已就绪。" : downloading ? `正在下载本地语音模型… ${percent}%` : "需要先下载本地语音模型（SenseVoice，约 230MB）。"}
+        {state.modelReady ? "本地语音模型（SenseVoice）已就绪。" : downloading ? `正在下载 SenseVoice 模型… ${percent}%` : "需要先下载本地 SenseVoice 语音模型（约 230MB）。"}
         {error ? ` ${error}` : ""}
       </span>
-      {!state.modelReady && !downloading ? <button className="cm-btn cm-btn-small" onClick={() => void download()} type="button"><Download />下载模型</button> : null}
+      {!state.modelReady && !downloading ? (
+        <button className="cm-btn cm-btn-small cm-btn-primary" onClick={() => void download()} type="button">
+          <Download />下载模型
+        </button>
+      ) : null}
       {downloading ? <Loader2 className="cm-spin" /> : null}
     </div>
   );
@@ -1132,9 +1683,10 @@ function DesktopBehaviorSection({ config, disabled, onConfigure, onNotice }: {
 
   return (
     <section className="cm-card">
+      <span className="cm-card-label">启动与接管</span>
       <Toggle
         checked={config.autoTakeover === true}
-        detail="ClaudeMom 挂在托盘时，直接双击桌面 / 程序坞里的 Claude 图标会自动关闭原版并用本地服务重拉；想临时用官方账号登录时关闭此开关即可。"
+        detail="ClaudeMom 驻留托盘时，直接双击桌面 / 程序坞的 Claude 图标会自动关闭原版并用本地服务重拉；想临时用官方账号时关闭此开关即可。"
         disabled={disabled}
         label="自动接管 Claude Desktop"
         onChange={(next) => onConfigure({ autoTakeover: next })}
@@ -1142,57 +1694,92 @@ function DesktopBehaviorSection({ config, disabled, onConfigure, onNotice }: {
       {autostart?.supported ? (
         <Toggle
           checked={autostart.enabled}
-          detail="登录系统后自动在托盘后台启动 ClaudeMom（配合「自动接管」后，开机直接双击桌面 Claude 图标即可生效）。"
+          detail="登录系统后静默在托盘后台启动 ClaudeMom，配合「自动接管」开机直接双击官方图标即可生效。"
           disabled={savingAutostart}
           label="开机自动启动"
           onChange={(next) => void toggleAutostart(next)}
         />
       ) : null}
+      <Toggle
+        checked={config.importCliSessions ?? true}
+        detail="启动 Claude 前，把终端、BaoCode 等命令行里创建的会话同步进左侧列表（已存在或删过的不会重复加）。"
+        disabled={disabled}
+        label="显示命令行会话"
+        onChange={(next) => onConfigure({ importCliSessions: next })}
+      />
+      <Toggle
+        checked={config.hideUnroutedModels ?? true}
+        detail="隐藏 Claude 自带但上游池里没有对应路由的模型条目（选中后本来也会映射为默认模型）。"
+        disabled={disabled}
+        label="只显示上游的模型"
+        onChange={(next) => onConfigure({ hideUnroutedModels: next })}
+      />
     </section>
   );
 }
 
-function ClaudeSettings({ status, busy, onConfigure, onAction, onVoice, onNotice }: {
+function SystemSettings({ status, busy, onConfigure, onAction, onNotice }: {
   status: ClaudeStatus | null;
   busy: string | null;
   onConfigure: (patch: Partial<ClaudeConfig>) => void;
   onAction: (action: ClaudeAction) => void;
-  onVoice: (enabled: boolean) => void;
   onNotice: (text: string, tone?: "ok" | "error") => void;
 }) {
   if (!status) return <div className="cm-placeholder"><Loader2 className="cm-spin" /></div>;
   const config = status.config;
   const disabled = busy !== null || !status.supported;
-  const text = (key: "displayName" | "email", placeholder: string, label: string, type = "text") => (
+  const displayName = (config.displayName || "").trim() || "Local User";
+  const displayEmail = (config.email || "").trim() || "local@claude.local";
+  const displayPlan = (config.plan || "ultra").toUpperCase();
+
+  const textField = (key: "displayName" | "email", placeholder: string, label: string, type = "text") => (
     <Field label={label}>
       <input
         defaultValue={config[key] ?? ""}
         disabled={disabled}
         key={config[key] ?? ""}
-        onBlur={(event) => { if (event.currentTarget.value !== (config[key] ?? "")) onConfigure({ [key]: event.currentTarget.value }); }}
-        onKeyDown={(event) => { if (event.key === "Enter") event.currentTarget.blur(); }}
+        onBlur={(event) => {
+          if (event.currentTarget.value !== (config[key] ?? "")) onConfigure({ [key]: event.currentTarget.value });
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "Enter") event.currentTarget.blur();
+        }}
         placeholder={placeholder}
         type={type}
       />
     </Field>
   );
+
   return (
     <div className="cm-settings">
-      <PageHead hint="Claude 桌面版的界面、语音、会话等。切换上游不会改动这里。" title="Claude 设置" />
+      <PageHead badge="所有上游通用" hint="界面模式、自动接管、命令行会话共享、本地模拟账号外观与证书管理。" title="设置" />
+
       <section className="cm-card">
-        <Field
-          hint={config.threePMode
-            ? "Claude 安装包自带的新界面（Claude 的第三方模式）：随 Claude 更新，对话、Cowork、Code 由 Claude 直接调本地服务转给上游。没有账号相关的功能，不用信任证书，目前只有英文"
-            : "按 claude.ai 录制的界面，模拟一个 claude.ai 账号：功能最全，有中文"}
-          label="界面"
-        >
-          <select disabled={disabled} onChange={(event) => onConfigure({ threePMode: event.currentTarget.value === "local" })} value={config.threePMode ? "local" : "recorded"}>
-            <option value="recorded">录制版（默认）</option>
-            <option value="local">本机版（第三方模式）</option>
-          </select>
-        </Field>
+        <span className="cm-card-label">运行模式</span>
+        <div className="cm-mode-grid">
+          <button
+            aria-pressed={!config.threePMode}
+            className="cm-mode-option"
+            disabled={disabled}
+            onClick={() => onConfigure({ threePMode: false })}
+            type="button"
+          >
+            <strong>录制版（登录模式）<span className="cm-tag" data-tone="accent">推荐</span></strong>
+            <span>模拟已登录账号，支持完整中文界面、离线语音、电脑控制、页面扩展与 18.x 能力解锁。</span>
+          </button>
+          <button
+            aria-pressed={Boolean(config.threePMode)}
+            className="cm-mode-option"
+            disabled={disabled}
+            onClick={() => onConfigure({ threePMode: true })}
+            type="button"
+          >
+            <strong>本机版（第三方 3P）</strong>
+            <span>使用安装包自带原生界面直连本地推理代理，无需信任本地证书；目前只有英文且无账号相关能力。</span>
+          </button>
+        </div>
         {!config.threePMode && (status.templates?.length ?? 0) > 1 ? (
-          <Field hint="录制时的 claude.ai 版本（接口数据 + 页面外壳）。新版本功能新；新版本有问题时可以换回旧的。前端代码按所选版本从 Anthropic 下载" label="版本">
+          <Field hint="录制时的 claude.ai 版本（接口数据 + 页面外壳）；新版异常时可切回旧版。" label="录制版本">
             <select
               disabled={disabled}
               onChange={(event) => onConfigure({ template: event.currentTarget.value })}
@@ -1203,87 +1790,77 @@ function ClaudeSettings({ status, busy, onConfigure, onAction, onVoice, onNotice
             </select>
           </Field>
         ) : null}
-        {config.threePMode ? null : (
-          <Toggle checked={config.hubHome ?? true} detail="Claude 正在小范围试验的主页布局：对话和 Cowork 合在一个输入框里，没有「对话 | Cowork」切换。默认开；关掉改用有切换的经典主页" disabled={disabled} label="合并式主页（实验）" onChange={(next) => onConfigure({ hubHome: next })} />
-        )}
-        <Toggle
-          checked={config.localization}
-          detail={config.threePMode ? "本机版不支持：这套界面只读 Claude 安装包里自带的语言包，里面没有中文（菜单等桌面部分跟随系统语言）" : undefined}
-          disabled={disabled || config.threePMode}
-          label="界面汉化"
-          onChange={(next) => onConfigure({ localization: next })}
-        />
-        <Toggle
-          checked={config.voiceInput}
-          detail={config.threePMode
-            ? "本机版暂不支持：第三方模式下的听写只对接 Claude 的网关单点登录（SSO），本地服务还没实现"
-            : "Claude 输入框里的麦克风，用本机 SenseVoice 转写，音频不出本机。改完重新启动 Claude 生效。"}
-          disabled={disabled || config.threePMode}
-          label="语音输入"
-          onChange={onVoice}
-        />
-        {config.voiceInput && !config.threePMode && !status.dictationReady ? <VoiceModel onReady={() => onAction("prepare")} /> : null}
-        <Toggle
-          checked={config.importCliSessions ?? true}
-          detail="启动 Claude 前，把终端、BaoCode 等命令行里建的会话加进左侧列表（已在列表里的、删过的不会重复加）。"
-          disabled={disabled}
-          label="显示命令行会话"
-          onChange={(next) => onConfigure({ importCliSessions: next })}
-        />
       </section>
 
       <DesktopBehaviorSection config={config} disabled={disabled} onConfigure={onConfigure} onNotice={onNotice} />
 
-      <RemoteControlSection config={config} disabled={disabled} onConfigure={onConfigure} running={status.running} />
-
-      <details className="cm-more">
-        <summary>会话</summary>
+      <section className="cm-card">
+        <span className="cm-card-label">会话与 Claude Code</span>
         <Toggle
           checked={config.codeShareHome ?? true}
-          detail="开：Code 页签和命令行共用 ~/.claude（会话、MCP、插件是同一份；~/.claude/settings.json 里的接口地址会优先）。关：用独立目录，请求走这里选的上游。"
+          detail="开：Code 页签和命令行共用 ~/.claude（会话、MCP、插件同一份；~/.claude/settings.json 里的接口地址优先）。关：用独立目录，走这里选的上游。"
           disabled={disabled}
           label="和命令行共用 ~/.claude"
           onChange={(next) => onConfigure({ codeShareHome: next })}
         />
-        <Toggle checked={config.sessionSync === true} detail="启动前同步 3p 模式与完整功能模式的 Code 会话" disabled={disabled} label="同步 3p 模式的会话" onChange={(next) => onConfigure({ sessionSync: next })} />
+        <Toggle
+          checked={config.sessionSync === true}
+          detail="启动前自动同步 3P 本机模式与完整录制模式的 Code 会话记录。"
+          disabled={disabled}
+          label="同步 3p 模式的会话"
+          onChange={(next) => onConfigure({ sessionSync: next })}
+        />
         <div className="cm-row-actions">
-          <button className="cm-btn cm-btn-small" disabled={disabled || status.claudeRunning} onClick={() => onAction("sync_sessions")} type="button">立即同步</button>
+          <button className="cm-btn cm-btn-small" disabled={disabled || status.claudeRunning} onClick={() => onAction("sync_sessions")} type="button">
+            立即同步会话
+          </button>
         </div>
-      </details>
+      </section>
 
-      <details className="cm-more">
-        <summary>账号显示</summary>
-        <p className="cm-field-hint">只改 Claude 里显示的信息，下次启动生效。</p>
-        {text("displayName", "Local User", "用户名")}
-        {text("email", "local@claude.local", "邮箱", "email")}
-        <Field label="套餐">
-          <select disabled={disabled} onChange={(event) => onConfigure({ plan: event.currentTarget.value })} value={config.plan || "ultra"}>
-            {["free", "pro", "max", "ultra"].map((plan) => <option key={plan} value={plan}>{plan[0].toUpperCase() + plan.slice(1)}</option>)}
-          </select>
-        </Field>
-      </details>
-
-      <details className="cm-more">
-        <summary>高级</summary>
-        <Toggle checked={config.cowork ?? true} detail="关掉后按 Claude 自己的开关，新版 Claude 通常只剩 Chat / Code。系统条件（Windows 需商店版、虚拟化可用）仍由 Claude 检查" disabled={disabled} label="Cowork" onChange={(next) => onConfigure({ cowork: next })} />
-        {(config.cowork ?? true) && status.caMachineSupported && !status.caMachineTrusted ? (
-          <div className="cm-row-actions" title="Cowork 虚拟机服务以 LocalSystem 运行，只读取本机根证书。">
-            <span className="cm-field-hint cm-grow">Cowork 虚拟机需要系统级根证书（需管理员授权）。</span>
-            <button className="cm-btn cm-btn-small" disabled={busy !== null} onClick={() => onAction("trust_machine")} type="button"><ShieldCheck />安装系统证书</button>
+      <section className="cm-card">
+        <span className="cm-card-label">模拟账号外观</span>
+        <div className="cm-account-preview">
+          <span className="cm-avatar">{displayName.slice(0, 1).toUpperCase()}</span>
+          <div className="cm-account-meta">
+            <strong>{displayName}</strong>
+            <span>{displayEmail}</span>
           </div>
-        ) : null}
-        <Toggle checked={config.hideUnroutedModels ?? true} detail="Claude 自带的 Opus / Sonnet 等条目会被换成默认模型" disabled={disabled} label="只显示上游的模型" onChange={(next) => onConfigure({ hideUnroutedModels: next })} />
-        <Toggle checked={config.computerUse} detail="需要系统的 Spotlight 正常工作，否则 Claude 会卡住" disabled={disabled} label="电脑控制" onChange={(next) => onConfigure({ computerUse: next })} />
-        <Toggle checked={config.backgroundMode} disabled={disabled} label="后台模式" onChange={(next) => onConfigure(next ? { backgroundMode: true } : { backgroundMode: false, forceBackgroundMode: false })} />
-        <Toggle checked={config.forceBackgroundMode ?? false} detail="Claude 在较新的 macOS 上会提示「暂不支持后台模式」；打开后不再限制系统版本，未经 Claude 验证，可能不稳定" disabled={disabled} label="新系统也开后台模式" onChange={(next) => onConfigure({ forceBackgroundMode: next })} />
-        <div className="cm-row-actions" title="本地服务用它接管 Claude 的请求，只在本机有效。">
-          <span className="cm-field-hint cm-grow">本地证书：{status.caTrusted ? "已信任" : status.caReady ? "未信任" : "未准备"}</span>
-          {!status.caReady ? <button className="cm-btn cm-btn-small" disabled={busy !== null} onClick={() => onAction("prepare")} type="button">准备</button> : null}
-          {status.caTrusted
-            ? <button className="cm-btn cm-btn-small" disabled={busy !== null} onClick={() => onAction("untrust")} type="button">取消信任</button>
-            : <button className="cm-btn cm-btn-small" disabled={busy !== null} onClick={() => onAction("trust")} type="button"><ShieldCheck />信任</button>}
+          <span className="cm-tag" data-tone="accent">{displayPlan}</span>
         </div>
-      </details>
+        <div className="cm-form">
+          {textField("displayName", "Local User", "用户名")}
+          {textField("email", "local@claude.local", "邮箱", "email")}
+          <Field hint="只影响 Claude 界面内显示的套餐徽章与本地档位，下次启动生效。" label="套餐档位">
+            <select disabled={disabled} onChange={(event) => onConfigure({ plan: event.currentTarget.value })} value={config.plan || "ultra"}>
+              {["free", "pro", "max", "ultra"].map((plan) => (
+                <option key={plan} value={plan}>{plan[0].toUpperCase() + plan.slice(1)}</option>
+              ))}
+            </select>
+          </Field>
+        </div>
+      </section>
+
+      <section className="cm-card">
+        <div className="cm-card-head">
+          <span className="cm-card-label">本地根证书</span>
+          <span className="cm-tag" data-tone={status.caTrusted ? "ok" : "warn"}>
+            {status.caTrusted ? "已信任" : status.caReady ? "未信任" : "未准备"}
+          </span>
+        </div>
+        <span className="cm-toggle-desc">本地兼容服务仅在本机环回接管 Claude Desktop 的账号与功能接口，证书随时可取消信任。</span>
+        <div className="cm-row-actions">
+          {!status.caReady ? (
+            <button className="cm-btn cm-btn-small" disabled={busy !== null} onClick={() => onAction("prepare")} type="button">生成证书</button>
+          ) : null}
+          {status.caTrusted ? (
+            <button className="cm-btn cm-btn-small cm-btn-danger" disabled={busy !== null} onClick={() => onAction("untrust")} type="button">取消信任</button>
+          ) : (
+            <button className="cm-btn cm-btn-small cm-btn-primary" disabled={busy !== null} onClick={() => onAction("trust")} type="button">
+              <ShieldCheck />信任本地证书
+            </button>
+          )}
+        </div>
+      </section>
     </div>
   );
 }
