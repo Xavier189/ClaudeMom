@@ -1204,6 +1204,22 @@ export function createRemoteBridge({
           if (typeof body.title === "string" && body.title.trim()) s.title = body.title.trim();
           if (body.client_metadata && typeof body.client_metadata === "object") {
             s.clientMetadata = { ...(s.clientMetadata || {}), ...body.client_metadata };
+            const refusal = body.client_metadata.desktop_rc_refusal;
+            if (refusal && typeof refusal === "object") {
+              if (s.status === "running" || s.status === "requires_action") {
+                s.status = "idle";
+              }
+              const code = String(refusal.work?.enable_error_code || refusal.work?.enable_error || "").trim();
+              const reason = String(refusal.reason || "").trim();
+              const detail = [reason, code].filter((part, i, arr) => part && arr.indexOf(part) === i).join(" / ");
+              const text = code === "remote_control_flags_disabled"
+                ? "启动失败：内置 Claude Code 禁用了功能开关（remote_control_flags_disabled），请移除 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC / DISABLE_TELEMETRY / DO_NOT_TRACK 并重启 Claude。"
+                : `启动失败：${String(refusal.title || s.title || "Claude Code 无法连接")}${detail ? `（${detail}）` : ""}`;
+              const last = s.timeline.at(-1);
+              if (!last || last.kind !== "system" || last.text !== text) {
+                s.timeline.push({ kind: "system", tone: "error", id: `refusal_${randomHex(6)}`, text, createdAt: nowIso() });
+              }
+            }
           }
         }
         s.updatedAt = nowIso();

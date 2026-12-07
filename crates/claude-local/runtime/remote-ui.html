@@ -288,8 +288,8 @@
     padding: env(safe-area-inset-top) 8px 0; background: var(--m-bar); }
   .m-top .m-icon { width: 44px; height: 44px; display: flex; align-items: center; justify-content: center; }
   .m-top .m-icon svg { width: 24px; height: 24px; }
-  .m-top .m-title { justify-self: center; min-width: 0; max-width: 100%; display: flex; align-items: center; gap: 6px; font-size: 17px; font-weight: 600; }
-  .m-top .m-title span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .m-top .m-title { justify-self: center; min-width: 0; max-width: 100%; overflow: hidden; display: flex; align-items: center; gap: 6px; font-size: 17px; font-weight: 600; }
+  .m-top .m-title span { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .m-top .m-title .dot { flex: 0 0 8px; width: 8px; height: 8px; border-radius: 50%; background: var(--m-green); }
   .m-top .m-title .dot.off { background: var(--m-red); }
   .m-top .m-title svg { flex: 0 0 auto; width: 14px; height: 14px; opacity: .7; }
@@ -341,8 +341,8 @@
   /* 微信对话屏 */
   .m-chat { background: var(--m-bg); }
   .m-chat .m-top { background: var(--m-bg); border-bottom: 1px solid var(--m-line); }
-  .m-chat .m-title { flex-direction: column; gap: 0; }
-  .m-chat .m-title small { font-size: 11px; font-weight: 400; color: var(--m-sub); }
+  .m-chat .m-title { width: 100%; flex-direction: column; gap: 0; }
+  .m-chat .m-title small { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; font-weight: 400; color: var(--m-sub); }
   .m-log { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; padding: 10px 12px 16px; display: flex; flex-direction: column; gap: 14px; }
   .m-tip { align-self: center; max-width: 82%; text-align: center; font-size: 12px; color: var(--m-sub);
     padding: 3px 10px; border-radius: 5px; background: color-mix(in srgb, var(--m-text) 6%, transparent); }
@@ -1584,7 +1584,7 @@
           }
         }
       } else if (item.kind === "system" && item.text) {
-        stream.append(el("div", "cx-note", item.text));
+        stream.append(el("div", item.tone === "error" ? "cx-note error" : "cx-note", item.text));
       }
     }
     if (state.detail.status === "running") {
@@ -1984,7 +1984,7 @@
           }
         }
       } else if (item.kind === "system" && item.text) {
-        nodes.push(el("div", "m-tip", item.text));
+        nodes.push(el("div", item.tone === "error" ? "m-tip error" : "m-tip", item.text));
       }
     }
 

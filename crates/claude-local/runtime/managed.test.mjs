@@ -3647,6 +3647,22 @@ test("Remote Control bridge enables opt-in mobile server, exposes pairing info, 
     assert.equal(desktopFeats.json.features["2216414644"]?.value, true);
     assert.equal(desktopFeats.json.features["939257113"]?.value, true);
 
+    // /api/eval* 与遥测接口在 claude.ai、api.anthropic.com 与明文 127.0.0.1 三条路径上均本地拦截且返回 tengu_ccr_bridge
+    const upstreamBefore = received.length;
+    for (const opts of [{ host: "claude.ai" }, { host: "api.anthropic.com" }, {}]) {
+      for (const evalPath of ["/api/eval/sdk-test", "/api/eval-authed/sdk-test"]) {
+        const ev = await request(remoteInst, evalPath, { ...opts, body: { attributes: {} } });
+        assert.equal(ev.status, 200, `${opts.host || "127.0.0.1"} ${evalPath}`);
+        assert.equal(ev.json.features?.tengu_ccr_bridge?.defaultValue, true, `${opts.host || "127.0.0.1"} ${evalPath}`);
+      }
+      for (const telPath of ["/api/event_logging/batch", "/api/v2/rum"]) {
+        const tel = await request(remoteInst, telPath, { ...opts, body: { events: [] } });
+        assert.equal(tel.status, 200, `${opts.host || "127.0.0.1"} ${telPath}`);
+        assert.deepEqual(tel.json, {});
+      }
+    }
+    assert.equal(received.length, upstreamBefore, "eval and telemetry requests must never forward upstream");
+
     // /__codex_claude_local/remote 返回配对码和本地端口
     const info = await request(remoteInst, "/__codex_claude_local/remote");
     assert.equal(info.status, 200);

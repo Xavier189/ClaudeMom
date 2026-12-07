@@ -2568,6 +2568,32 @@ const DESKTOP_CODE_DEFAULT_PERF_ENV: &[(&str, &str)] = &[
     ("CLAUDE_CODE_TRANSCRIPT_SLIM_TOOL_RESULTS", "1"),
 ];
 
+/// 开启手机遥控（Remote Control）时，内置 Claude Code CLI 必须启用 GrowthBook feature-flag 求值以读取
+/// `tengu_ccr_bridge`；以下任一变量都会让 CLI 直接拒接（`remote_control_flags_disabled`）。
+/// 本地代理已拦截 `/api/eval*`、`/api/event_logging/*` 与 `/api/v2/rum`，剥离后不会向远端发送遥测，
+/// 且仅影响独立目录 `~/.claude-desktop-local/claude-code/settings.json`，不修改终端 `~/.claude/settings.json`。
+const REMOTE_CONTROL_CONFLICTING_ENV_KEYS: &[&str] = &[
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+    "DISABLE_TELEMETRY",
+    "DO_NOT_TRACK",
+    "CLAUDE_CODE_DISABLE_FEATURE_FLAGS",
+    "DISABLE_GROWTHBOOK",
+];
+
+fn strip_env_keys(root: &mut Map<String, Value>, keys: &[&str]) {
+    let should_remove_env = if let Some(env_map) = root.get_mut("env").and_then(Value::as_object_mut) {
+        for key in keys {
+            env_map.remove(*key);
+        }
+        env_map.is_empty()
+    } else {
+        false
+    };
+    if should_remove_env {
+        root.remove("env");
+    }
+}
+
 /// Desktop GUI 不渲染终端 CLI 状态栏，过滤仅服务终端状态栏的同步 Hook 避免每次发消息白等 ~65ms。
 fn is_cli_only_statusline_hook(hook: &Value) -> bool {
     hook.get("command")
@@ -3185,11 +3211,28 @@ fn sync_cli_shared_assets(_home: &Path, _code_dir: &Path) -> Result<()> {
 /// - 跳过代理路由 / 鉴权 / 默认模型映射键，避免绕过 ClaudeMom 本地代理。
 /// - 非路由偏好以合并来源为准更新到内置目录，不再因目标旧值差异阻断启动；
 ///   若目标 `settings.json` 包含会覆盖本地代理的禁区路由键或结构损坏，仍拒绝写入并报错。
+#[cfg(test)]
 fn merge_code_settings(
     cli_settings_path: Option<&Path>,
     host_settings_path: &Path,
     target_settings_path: &Path,
     baseline_path: &Path,
+) -> Result<()> {
+    merge_code_settings_with_options(
+        cli_settings_path,
+        host_settings_path,
+        target_settings_path,
+        baseline_path,
+        false,
+    )
+}
+
+fn merge_code_settings_with_options(
+    cli_settings_path: Option<&Path>,
+    host_settings_path: &Path,
+    target_settings_path: &Path,
+    baseline_path: &Path,
+    strip_remote_control_flags: bool,
 ) -> Result<()> {
     let cli_map = match cli_settings_path {
         Some(path) => read_json_object_or_empty(path, "CLI 配置文件")?,
@@ -3224,6 +3267,10 @@ fn merge_code_settings(
     let cli_overlay = extract_code_settings_overlay(&cli_map, "CLI settings.json", &mut conflicts);
     layer_code_settings_overlay(&mut incoming, cli_overlay);
     apply_desktop_code_perf_defaults(&mut incoming);
+    if strip_remote_control_flags {
+        strip_env_keys(&mut incoming, REMOTE_CONTROL_CONFLICTING_ENV_KEYS);
+        strip_env_keys(&mut target_map, REMOTE_CONTROL_CONFLICTING_ENV_KEYS);
+    }
     let mut next_base = Map::new();
 
     for section in MERGED_OBJECT_SECTIONS {
@@ -3319,7 +3366,13 @@ fn sync_host_code_settings(root: &Path, config: &ClaudeLocalSettings) -> Result<
     let host_settings = host().state_dir().join("settings.json");
     let target_settings = code_dir.join("settings.json");
     let baseline = root.join(SYNCED_CODE_SETTINGS_FILE);
-    merge_code_settings(Some(&cli_settings), &host_settings, &target_settings, &baseline)
+    merge_code_settings_with_options(
+        Some(&cli_settings),
+        &host_settings,
+        &target_settings,
+        &baseline,
+        config.remote_control,
+    )
 }
 
 /// 把每个模型的压缩窗口写进 Claude Code 的 `settings.json`。
@@ -3501,6 +3554,7 @@ fn launch_original(
     three_p: bool,
     cowork: bool,
     quick_write: bool,
+    remote_control: bool,
 ) -> Result<()> {
     let mut command = hidden_command(executable(source));
     for name in [
@@ -3553,6 +3607,11 @@ fn launch_original(
             .env("no_proxy", "localhost,127.0.0.1");
         for (name, value) in &upstream.extra_env {
             command.env(name, value);
+        }
+        if remote_control {
+            for name in REMOTE_CONTROL_CONFLICTING_ENV_KEYS {
+                command.env_remove(name);
+            }
         }
     }
     spawn_detached(&mut command, source, "无法启动原版 Claude Desktop")?;
@@ -4043,6 +4102,7 @@ fn launch_claude_under_lock(
             config.three_p_mode,
             config.cowork,
             config.quick_write,
+            config.remote_control,
         ) {
             stop_backend();
             let _ = restore_real_profile(&profile_sets(), root);
@@ -4600,6 +4660,77 @@ mod tests {
         // 仅终端 CLI 有效的 statusline-activity-hook 被过滤，其他 Hook 保留
         assert!(merged["hooks"].get("UserPromptExpansion").is_none());
         assert_eq!(merged["hooks"]["PostToolUse"][0]["hooks"][0]["command"], "echo keep-me");
+    }
+
+    #[test]
+    fn remote_control_strips_feature_flag_disable_envs_and_restores_when_turned_off() {
+        let temp = tempfile::tempdir().unwrap();
+        let cli_settings = temp.path().join("cli-settings.json");
+        let host_settings = temp.path().join("host-settings.json");
+        let target_settings = temp.path().join("target-settings.json");
+        let baseline = temp.path().join("synced-code-settings.json");
+
+        fs::write(
+            &cli_settings,
+            serde_json::to_vec_pretty(&json!({
+                "env": {
+                    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+                    "DISABLE_TELEMETRY": "1",
+                    "DISABLE_ERROR_REPORTING": "1",
+                    "DO_NOT_TRACK": "1"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            &host_settings,
+            serde_json::to_vec_pretty(&json!({
+                "env": {
+                    "DISABLE_TELEMETRY": "1",
+                    "DISABLE_GROWTHBOOK": "1"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            &target_settings,
+            serde_json::to_vec_pretty(&json!({
+                "env": {
+                    "CLAUDE_CODE_DISABLE_FEATURE_FLAGS": "1"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // 先按遥控关闭同步：遥测关闭项照常保留
+        merge_code_settings_with_options(Some(&cli_settings), &host_settings, &target_settings, &baseline, false)
+            .unwrap();
+        let before: Value = serde_json::from_slice(&fs::read(&target_settings).unwrap()).unwrap();
+        assert_eq!(before["env"]["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], "1");
+        assert_eq!(before["env"]["DISABLE_TELEMETRY"], "1");
+
+        // 开启遥控后：仅从内置目标目录剥离阻止 GrowthBook 求值的 5 个键，保留其余键且不修改 CLI 源文件
+        merge_code_settings_with_options(Some(&cli_settings), &host_settings, &target_settings, &baseline, true)
+            .unwrap();
+        let while_on: Value = serde_json::from_slice(&fs::read(&target_settings).unwrap()).unwrap();
+        for key in REMOTE_CONTROL_CONFLICTING_ENV_KEYS {
+            assert!(while_on["env"].get(*key).is_none(), "{key} should be stripped when remote_control is on");
+        }
+        assert_eq!(while_on["env"]["DISABLE_ERROR_REPORTING"], "1");
+        let cli_after: Value = serde_json::from_slice(&fs::read(&cli_settings).unwrap()).unwrap();
+        assert_eq!(cli_after["env"]["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], "1");
+
+        // 关闭遥控后：从 CLI/宿主配置平滑恢复原值
+        merge_code_settings_with_options(Some(&cli_settings), &host_settings, &target_settings, &baseline, false)
+            .unwrap();
+        let restored: Value = serde_json::from_slice(&fs::read(&target_settings).unwrap()).unwrap();
+        assert_eq!(restored["env"]["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"], "1");
+        assert_eq!(restored["env"]["DISABLE_TELEMETRY"], "1");
+        assert_eq!(restored["env"]["DO_NOT_TRACK"], "1");
+        assert_eq!(restored["env"]["DISABLE_GROWTHBOOK"], "1");
     }
 
     #[cfg(unix)]
