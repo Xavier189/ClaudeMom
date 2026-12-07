@@ -34,9 +34,15 @@ export type UpstreamBook = { profiles: UpstreamProfile[]; activeId: string | nul
 
 export type UpstreamModel = { id: string; displayName: string | null; contextWindow: number | null };
 
-/** 界面上显示的模型名：有显示名用显示名，否则用 id。 */
+/** 界面上显示的模型名：有显示名用显示名，否则用 id；带 `provider/` 前缀且未含 `·` 时补齐来源前缀。 */
 export function modelLabel(profile: Pick<UpstreamProfile, "modelNames">, id: string): string {
-  return profile.modelNames?.[id] || id;
+  const name = profile.modelNames?.[id]?.trim();
+  if (!name) return id;
+  const slash = id.indexOf("/");
+  if (slash > 0 && !name.includes("·")) {
+    return `${name} · ${id.slice(0, slash)}`;
+  }
+  return name;
 }
 
 /** Claude 本地服务的设置（与 core `ClaudeLocalSettings` 一致，只列界面用到的）。 */

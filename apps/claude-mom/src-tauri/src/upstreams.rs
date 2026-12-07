@@ -84,16 +84,22 @@ impl UpstreamProfile {
         let model_windows = window
             .map(|window| models.iter().map(|id| (id.clone(), window)).collect())
             .unwrap_or_default();
+        let provider_labels = reqwest::Url::parse(self.base_url.trim())
+            .ok()
+            .filter(|url| is_loopback_host(url.host_str()))
+            .map(|_| load_magpie_provider_labels(&default_magpie_dir()))
+            .unwrap_or_default();
         let model_names = models
             .iter()
             .map(|id| {
-                let name = self
+                let raw = self
                     .model_names
                     .get(id)
                     .map(|name| name.trim())
                     .filter(|name| !name.is_empty())
                     .map(str::to_string)
                     .unwrap_or_else(|| claude_local::friendly_model_name(id.rsplit('/').next().unwrap_or(id)));
+                let name = with_provider_suffix(id, raw, &provider_labels);
                 (id.clone(), serde_json::json!({ "name": name, "description": self.name }))
             })
             .collect();
@@ -662,15 +668,96 @@ fn may_try_next(status: u16) -> bool {
     matches!(status, 404 | 405)
 }
 
+fn is_loopback_host(host: Option<&str>) -> bool {
+    matches!(host, Some("127.0.0.1" | "localhost" | "::1" | "[::1]"))
+}
+
+fn collect_provider_labels(value: &Value, labels: &mut BTreeMap<String, String>) {
+    let pick_name = |obj: &serde_json::Map<String, Value>| {
+        ["name", "label", "display_name", "title"].into_iter().find_map(|field| {
+            obj.get(field)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string)
+        })
+    };
+    let mut insert_list = |items: &[Value]| {
+        for item in items {
+            let Some(obj) = item.as_object() else { continue };
+            let Some(id) = ["id", "slug", "prefix"].into_iter().find_map(|field| {
+                obj.get(field)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+            }) else {
+                continue;
+            };
+            if let Some(name) = pick_name(obj) {
+                labels.insert(id.to_string(), name);
+            }
+        }
+    };
+    if let Some(items) = value.as_array() {
+        insert_list(items);
+    } else if let Some(obj) = value.as_object() {
+        if let Some(items) = obj.get("providers").and_then(Value::as_array) {
+            insert_list(items);
+        } else {
+            for (id, item) in obj {
+                if let Some(entry) = item.as_object()
+                    && !id.trim().is_empty()
+                    && let Some(name) = pick_name(entry)
+                {
+                    labels.insert(id.trim().to_string(), name);
+                }
+            }
+        }
+    }
+}
+
+/// 从本机 Magpie 配置只读提取 `provider_id -> 显示名`（仅读名称字段，不读密钥或地址）。
+/// 自定义调用密钥请求 `/v1/models` 时 Magpie 不返回 `magpie_label`，用此表补齐 `模型名 · 供应商`。
+fn load_magpie_provider_labels(dir: &Path) -> BTreeMap<String, String> {
+    let mut labels = BTreeMap::new();
+    for file in ["plugin-providers.json", "providers.json"] {
+        let Ok(bytes) = std::fs::read(dir.join(file)) else { continue };
+        let Ok(value) = serde_json::from_slice::<Value>(&bytes) else { continue };
+        collect_provider_labels(&value, &mut labels);
+    }
+    if !labels.is_empty() {
+        labels.entry("group".into()).or_insert_with(|| "路由组".into());
+    }
+    labels
+}
+
+fn with_provider_suffix(id: &str, label: String, provider_labels: &BTreeMap<String, String>) -> String {
+    let Some((prefix, _)) = id.split_once('/') else {
+        return label;
+    };
+    let prefix = prefix.trim();
+    if prefix.is_empty() || label.contains('·') {
+        return label;
+    }
+    let provider = provider_labels.get(prefix).map(String::as_str).unwrap_or(prefix);
+    format!("{label} · {provider}")
+}
+
 /// 先按 Anthropic 格式拉模型列表，接口不存在时再退回 OpenAI 兼容格式（见 [`model_list_urls`]）。
 /// 连接失败、超时等传输层错误直接返回：候选地址都在同一主机，换一个也一样连不上。
 pub async fn fetch_models(base_url: &str, api_key: &str, api_format: ApiFormat) -> Result<Vec<UpstreamModel>> {
     let urls = model_list_urls(base_url, api_format)?;
+    let loopback = is_loopback_host(urls.first().and_then(reqwest::Url::host_str));
     let mut client = reqwest::Client::builder().timeout(std::time::Duration::from_secs(20));
-    if matches!(urls.first().and_then(reqwest::Url::host_str), Some("127.0.0.1" | "localhost" | "::1" | "[::1]")) {
+    if loopback {
         // 本机网关不走系统代理，否则请求会被代理转发出去。
         client = client.no_proxy();
     }
+    let provider_labels = if loopback {
+        load_magpie_provider_labels(&default_magpie_dir())
+    } else {
+        BTreeMap::new()
+    };
     let client = client.build()?;
     let mut missing = Vec::new();
     for url in urls {
@@ -694,7 +781,8 @@ pub async fn fetch_models(base_url: &str, api_key: &str, api_format: ApiFormat) 
             let detail: String = body.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(200).collect();
             bail!("上游返回 {status}：{detail}（{url}）");
         }
-        let models = parse_models(&body).with_context(|| format!("{url} 返回的模型列表无法解析"))?;
+        let models = parse_models_with_providers(&body, &provider_labels)
+            .with_context(|| format!("{url} 返回的模型列表无法解析"))?;
         if models.is_empty() {
             bail!("{url} 没有返回模型");
         }
@@ -703,7 +791,15 @@ pub async fn fetch_models(base_url: &str, api_key: &str, api_format: ApiFormat) 
     bail!("没有找到模型列表接口（试过 {}）", missing.join("、"))
 }
 
+#[cfg(test)]
 fn parse_models(body: &str) -> Result<Vec<UpstreamModel>> {
+    parse_models_with_providers(body, &BTreeMap::new())
+}
+
+fn parse_models_with_providers(
+    body: &str,
+    provider_labels: &BTreeMap<String, String>,
+) -> Result<Vec<UpstreamModel>> {
     let value: Value = serde_json::from_str(body).context("模型列表不是 JSON")?;
     // Anthropic / Magpie / Codex++ 用 data；个别 OpenAI 兼容网关用 models。
     let entries = value
@@ -722,7 +818,8 @@ fn parse_models(body: &str) -> Result<Vec<UpstreamModel>> {
         }
         models.push(UpstreamModel {
             id: id.to_string(),
-            // 优先读 magpie_label 与 Anthropic display_name，再回退 OpenAI 形状的 name。
+            // 优先读 magpie_label 与 Anthropic display_name，再回退 OpenAI 形状的 name；
+            // 若 id 带 `provider/` 前缀且展示名未含来源分隔符 `·`，自动补齐来源后缀以免同名模型混淆。
             display_name: ["magpie_label", "display_name"]
                 .into_iter()
                 .chain(std::iter::once("name"))
@@ -732,7 +829,7 @@ fn parse_models(body: &str) -> Result<Vec<UpstreamModel>> {
                         .and_then(Value::as_str)
                         .map(str::trim)
                         .filter(|name| !name.is_empty() && *name != id)
-                        .map(str::to_string)
+                        .map(|name| with_provider_suffix(id, name.to_string(), provider_labels))
                 }),
             context_window: entry.get("context_window").and_then(Value::as_u64).filter(|v| *v > 0),
         });
@@ -988,6 +1085,47 @@ mod tests {
         assert_eq!(models[0].display_name.as_deref(), Some("DeepSeek Flash"));
         assert_eq!(models[0].context_window, Some(128_000));
         assert_eq!(models[1].display_name, None);
+    }
+
+    #[test]
+    fn prefixed_models_without_magpie_label_append_provider_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("plugin-providers.json"),
+            json!([{"id": "joycode", "name": "JoyCode"}]).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("providers.json"),
+            json!({"providers": [
+                {"id": "zhipu", "name": "质谱GLM"},
+                {"id": "joycode"}
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        let labels = load_magpie_provider_labels(dir.path());
+        let models = parse_models_with_providers(
+            &json!({"data": [
+                {"id": "zhipu/glm-5.4", "display_name": "GLM-5.4"},
+                {"id": "joycode/glm-5.4-hash", "display_name": "GLM-5.4"},
+                {"id": "group/claude-opus-5-5", "display_name": "claude-opus-5-5"},
+                {"id": "custom/foo", "display_name": "Foo"},
+                {"id": "zhipu/already", "display_name": "Already · Custom"}
+            ]})
+            .to_string(),
+            &labels,
+        )
+        .unwrap();
+        assert_eq!(models[0].display_name.as_deref(), Some("GLM-5.4 · 质谱GLM"));
+        assert_eq!(models[1].display_name.as_deref(), Some("GLM-5.4 · JoyCode"));
+        assert_eq!(models[2].display_name.as_deref(), Some("claude-opus-5-5 · 路由组"));
+        assert_eq!(models[3].display_name.as_deref(), Some("Foo · custom"));
+        assert_eq!(models[4].display_name.as_deref(), Some("Already · Custom"));
+
+        // 无本机 Magpie 表时（如远端多供应商网关）回退原始前缀
+        let raw = parse_models(&json!({"data": [{"id": "acme/glm-5.4", "display_name": "GLM-5.4"}]}).to_string()).unwrap();
+        assert_eq!(raw[0].display_name.as_deref(), Some("GLM-5.4 · acme"));
     }
 
     #[test]

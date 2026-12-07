@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { SECRET_MASK, claudeState, compareVersions, configInputText, configValues, emptyProfile, extensionRuntimeNote, formatWindow, hostOf, localizedText, normalizeModels, parseConfigInput, profileProblem, restartMessage, setupSteps, templateLabel, type ClaudeStatus, type ExtensionConfigField, type ExtensionInfo } from "./model.ts";
+import { SECRET_MASK, claudeState, compareVersions, configInputText, configValues, emptyProfile, extensionRuntimeNote, formatWindow, hostOf, localizedText, modelLabel, normalizeModels, parseConfigInput, profileProblem, restartMessage, setupSteps, templateLabel, type ClaudeStatus, type ExtensionConfigField, type ExtensionInfo } from "./model.ts";
 
 const status = (patch: Partial<ClaudeStatus> = {}): ClaudeStatus => ({
   supported: true, sourceApp: "", version: "1.0", claudeRunning: false, running: false, connected: false,
@@ -23,6 +23,20 @@ test("上游表单：要有效的 Base URL 和默认模型，不能写到 /v1/me
 
 test("模型列表去重，默认模型排第一", () => {
   assert.deepEqual(normalizeModels(["b", " a ", "b", ""], "a"), ["a", "b"]);
+});
+
+test("模型展示名对带前缀的裸名称自动补齐来源，避免同名供应商混淆", () => {
+  const profile = {
+    modelNames: {
+      "zhipu/glm-5.4": "GLM-5.4",
+      "joycode/glm-5.4-hash": "GLM-5.4 · JoyCode",
+      "deepseek-flash": "DeepSeek Flash",
+    },
+  };
+  assert.equal(modelLabel(profile, "zhipu/glm-5.4"), "GLM-5.4 · zhipu");
+  assert.equal(modelLabel(profile, "joycode/glm-5.4-hash"), "GLM-5.4 · JoyCode");
+  assert.equal(modelLabel(profile, "deepseek-flash"), "DeepSeek Flash");
+  assert.equal(modelLabel(profile, "other/model-x"), "other/model-x");
 });
 
 test("Responses 接口保留 /v1，Anthropic 仍使用根地址", () => {
