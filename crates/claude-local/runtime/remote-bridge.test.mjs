@@ -581,3 +581,70 @@ test("mobile HTTP rejects malformed cookies cleanly, blocks offline target envir
     await new Promise((r) => bridgeServer.close(r));
   }
 });
+
+test("desktop_rc_refusal resets running status to idle, appends deduplicated error note, and mobile header constrains overflow", async () => {
+  const bridge = createRemoteBridge({ pollTimeoutMs: 120, keepaliveMs: 5000 });
+  const { port: mobilePort } = await bridge.startMobileServer({ port: 0, host: "127.0.0.1" });
+  const bridgeServer = http.createServer((req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1");
+    if (!bridge.handleBridgeApi(req, res, url, "https://api.anthropic.com")) {
+      res.writeHead(404).end();
+    }
+  });
+  const bridgePort = await new Promise((resolve) => bridgeServer.listen(0, "127.0.0.1", () => resolve(bridgeServer.address().port)));
+  try {
+    const reg = await httpReq(bridgePort, "/v1/environments/bridge", {
+      method: "POST",
+      body: { machine_name: "Mac", directory: "/tmp/refusal-proj" },
+    });
+    const envId = reg.json.environment_id;
+
+    const pair = await httpReq(mobilePort, "/api/remote/pair", {
+      method: "POST",
+      body: { code: bridge.mintPairCode() },
+    });
+    const cookie = pair.headers["set-cookie"][0].split(";")[0];
+
+    const created = await httpReq(mobilePort, "/api/remote/sessions", {
+      method: "POST",
+      headers: { cookie },
+      body: { environmentId: envId, prompt: "hello" },
+    });
+    assert.equal(created.status, 201);
+    const sid = created.json.session.id;
+    assert.equal(created.json.session.status, "running");
+
+    const refusalBody = {
+      title: "无法启动：Claude Code 无法连接 · TEST-MAC",
+      client_metadata: {
+        desktop_rc_refusal: {
+          title: "无法启动：Claude Code 无法连接 · TEST-MAC",
+          reason: "rc_enable_failed",
+          work: { enable_error_code: "remote_control_flags_disabled", cli_booted: true },
+        },
+      },
+    };
+    const r1 = await httpReq(bridgePort, `/v1/code/sessions/${sid}/update`, { method: "POST", body: refusalBody });
+    assert.equal(r1.status, 200);
+    assert.equal(r1.json.status, "idle");
+
+    // 重复上报同一拒绝时不重复堆叠提示
+    const r2 = await httpReq(bridgePort, `/v1/code/sessions/${sid}/update`, { method: "POST", body: refusalBody });
+    assert.equal(r2.status, 200);
+
+    const detail = await httpReq(mobilePort, `/api/remote/sessions/${sid}`, { headers: { cookie } });
+    assert.equal(detail.status, 200);
+    assert.equal(detail.json.session.status, "idle");
+    const sysErrors = detail.json.session.timeline.filter((item) => item.kind === "system" && item.tone === "error");
+    assert.equal(sysErrors.length, 1);
+    assert.match(sysErrors[0].text, /remote_control_flags_disabled/);
+
+    const page = await httpReq(mobilePort, "/");
+    assert.equal(page.status, 200);
+    assert.match(page.text, /\.m-top \.m-title span \{[^}]*max-width: 100%/);
+    assert.match(page.text, /\.m-chat \.m-title \{[^}]*width: 100%/);
+  } finally {
+    await bridge.close();
+    await new Promise((r) => bridgeServer.close(r));
+  }
+});

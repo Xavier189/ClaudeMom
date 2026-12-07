@@ -1345,14 +1345,30 @@ function forceProjects(result, template) {
   result.org_growthbook = { ...result.org_growthbook, features };
 }
 
+function evalFeaturesPayload() {
+  return REMOTE_CONTROL_ENABLED
+    ? {
+        status: 200,
+        features: {
+          tengu_ccr_bridge: { defaultValue: true },
+          tengu_ccr_bridge_multi_session: { defaultValue: true },
+        },
+      }
+    : {};
+}
+
+function isTelemetryPath(pathname) {
+  return pathname === "/api/v2/rum" || pathname.startsWith("/api/event_logging/");
+}
+
 // Code 面板与新建项目弹窗所需的轻量本地化接口（避免转发上游 403/超时）：
 function localCodeApi(req, res, url, p) {
-  if (p === "/api/v2/rum" || p.startsWith("/api/event_logging/")) {
-    json(res, {});
+  if (isTelemetryPath(p)) {
+    readBody(req, () => json(res, {}));
     return true;
   }
-  if (/^\/api\/eval\//.test(p)) {
-    json(res, {});
+  if (/^\/api\/eval(?:-authed)?\//.test(p)) {
+    readBody(req, () => json(res, evalFeaturesPayload()));
     return true;
   }
   if (p === "/api/frame/contract/latest") {
@@ -4331,19 +4347,14 @@ function handle(req, res, hostHeader) {
         return json(res, { settings: {}, config: {}, enabled: true, data: [], items: [], sessions: [], environments: [] });
       }
       if (artifactService.handleFrameApi(req.method, url, req, res)) return;
-      if (/^\/api\/eval(?:-authed)?\//.test(url.pathname) || url.pathname === "/api/directory/server-urls" ||
+      if (isTelemetryPath(url.pathname) || /^\/api\/eval(?:-authed)?\//.test(url.pathname) || url.pathname === "/api/directory/server-urls" ||
           /^\/api\/frame\//.test(url.pathname) || (req.method === "GET" && url.pathname === "/api/artifacts/mcp")) {
         return readBody(req, () => {
+          if (isTelemetryPath(url.pathname)) {
+            return json(res, {});
+          }
           if (/^\/api\/eval(?:-authed)?\//.test(url.pathname)) {
-            return json(res, REMOTE_CONTROL_ENABLED
-              ? {
-                  status: 200,
-                  features: {
-                    tengu_ccr_bridge: { defaultValue: true },
-                    tengu_ccr_bridge_multi_session: { defaultValue: true },
-                  },
-                }
-              : {});
+            return json(res, evalFeaturesPayload());
           }
           if (url.pathname === "/api/directory/server-urls") {
             return json(res, { claude_ai: "https://claude.ai", api: "https://api.anthropic.com" });
@@ -4839,6 +4850,12 @@ const outer = http.createServer((req, res) => {
     return json(res, info ? { enabled: true, ...info } : { enabled: false });
   }
   if (remoteBridge?.handleBridgeApi(req, res, u, `http://127.0.0.1:${listeningPort}`)) return;
+  if (isTelemetryPath(u.pathname)) {
+    return readBody(req, () => json(res, {}));
+  }
+  if (/^\/api\/eval(?:-authed)?\//.test(u.pathname)) {
+    return readBody(req, () => json(res, evalFeaturesPayload()));
+  }
   // 会话 apiHost=127.0.0.1:8899 时，托管设置/policy 也会打到这里：本地 mock，别转 magpie
   if (/^\/api\/claude_cli\/bootstrap/.test(u.pathname)) {
     return json(res, { client_data: {}, settings: {}, config: {}, enabled: true, environments: [], sessions: [], plugins: [], items: [], data: [] });
