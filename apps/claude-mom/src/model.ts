@@ -75,6 +75,18 @@ export type ClaudeConfig = {
   remoteControlPort?: number;
   /** 后台自动接管直接双击启动的官方 Claude Desktop。 */
   autoTakeover?: boolean;
+  /** Quick Write（sableOtter）：全局任意应用光标语音听写 / AI 改写 HUD。 */
+  quickWrite?: boolean;
+  /** Watch & Record（录屏示教）：录制操作轨迹与口述喂给电脑控制。 */
+  watchRecord?: boolean;
+  /** iOS 模拟器 & Android 模拟器内置控制 MCP。 */
+  simulator?: boolean;
+  /** ArtifactApps：把 Artifact / Frame 安装为独立 macOS 桌面应用。 */
+  artifactApps?: boolean;
+  /** 内置 Chromium 浏览器面板与 Chrome 扩展。 */
+  builtinBrowser?: boolean;
+  /** 并行子会话（sideSessions）。 */
+  sideSessions?: boolean;
 };
 
 export type AutostartStatus = {

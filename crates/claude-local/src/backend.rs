@@ -780,6 +780,64 @@ fn remove_managed_egress_config_libraries(sets: &[ProfileSet]) -> Result<()> {
     Ok(())
 }
 
+/// 同步 Quick Write（sableOtter）桌面偏好 `preferences.sableOtterEnabled`。
+/// 录制版前端设置页可能尚未暴露该开关，启动 1p 模式前按 ClaudeMom 的配置同步写入；
+/// 关闭时仅在原值为 `true` 时改回 `false`，不无故新建或改写用户配置。
+fn sync_quick_write_preference(sets: &[ProfileSet], enabled: bool) -> Result<()> {
+    for (idx, set) in sets.iter().enumerate() {
+        let config_path = set.data.join("claude_desktop_config.json");
+        if fs::symlink_metadata(&config_path).is_ok_and(|m| m.file_type().is_symlink()) {
+            bail!("Claude 配置不能是符号链接: {}", config_path.display());
+        }
+        if !enabled {
+            let Ok(bytes) = fs::read(&config_path) else {
+                continue;
+            };
+            let mut config: Value = serde_json::from_slice(&bytes)
+                .with_context(|| format!("{} 不是有效 JSON", config_path.display()))?;
+            let Some(prefs) = config.get_mut("preferences").and_then(Value::as_object_mut) else {
+                continue;
+            };
+            if prefs.get("sableOtterEnabled").and_then(Value::as_bool) == Some(true) {
+                prefs.insert("sableOtterEnabled".into(), Value::Bool(false));
+                crate::fsutil::atomic_write(&config_path, &serde_json::to_vec_pretty(&config)?)?;
+            }
+            continue;
+        }
+        if idx > 0 && !config_path.exists() && !set.data.exists() {
+            continue;
+        }
+        let mut config = match fs::read(&config_path) {
+            Ok(bytes) => serde_json::from_slice::<Value>(&bytes)
+                .with_context(|| format!("{} 不是有效 JSON", config_path.display()))?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
+            Err(error) => return Err(error.into()),
+        };
+        let obj = config
+            .as_object_mut()
+            .context("Claude 配置必须是 JSON 对象")?;
+        if !obj.get("preferences").is_some_and(Value::is_object) {
+            if obj.get("preferences").is_some_and(|value| !value.is_null()) {
+                continue;
+            }
+            obj.insert("preferences".into(), json!({}));
+        }
+        let prefs = obj
+            .get_mut("preferences")
+            .and_then(Value::as_object_mut)
+            .context("preferences 必须是 JSON 对象")?;
+        if prefs.get("sableOtterEnabled").and_then(Value::as_bool) != Some(true) {
+            prefs.insert("sableOtterEnabled".into(), Value::Bool(true));
+            if let Some(parent) = config_path.parent() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("无法创建 {}", parent.display()))?;
+            }
+            crate::fsutil::atomic_write(&config_path, &serde_json::to_vec_pretty(&config)?)?;
+        }
+    }
+    Ok(())
+}
+
 /// 处理「上次切换留下、状态文件却已经丢了」的 `configLibrary` 备份。
 ///
 /// 正常流程里备份由 `restore_real_profile` 按状态文件还原。状态文件丢了（崩溃、
@@ -1826,7 +1884,7 @@ fn validate_config(mut config: ClaudeLocalSettings) -> Result<ClaudeLocalSetting
     if config.force_background_mode {
         config.background_mode = true;
     }
-    if config.background_mode {
+    if config.background_mode || config.watch_record {
         config.computer_use = true;
     }
     // 显示名与套餐按白名单落盘：界面改哪一格都不影响其它字段的规范化。
@@ -2319,6 +2377,12 @@ fn start_backend(
         .env("CLAUDE_LOCAL_COMPUTER_USE", flag(config.computer_use))
         .env("CLAUDE_LOCAL_BACKGROUND_MODE", flag(config.background_mode))
         .env("CLAUDE_LOCAL_FORCE_BACKGROUND_MODE", flag(config.force_background_mode))
+        .env("CLAUDE_LOCAL_QUICK_WRITE", flag(config.quick_write))
+        .env("CLAUDE_LOCAL_WATCH_RECORD", flag(config.watch_record))
+        .env("CLAUDE_LOCAL_SIMULATOR", flag(config.simulator))
+        .env("CLAUDE_LOCAL_ARTIFACT_APPS", flag(config.artifact_apps))
+        .env("CLAUDE_LOCAL_BUILTIN_BROWSER", flag(config.builtin_browser))
+        .env("CLAUDE_LOCAL_SIDE_SESSIONS", flag(config.side_sessions))
         .env("CLAUDE_LOCAL_COWORK", flag(config.cowork))
         .env("CLAUDE_LOCAL_HUB_HOME", flag(config.hub_home))
         .env("CLAUDE_LOCAL_TEMPLATE", config.template.trim())
@@ -3436,6 +3500,7 @@ fn launch_original(
     share_home: bool,
     three_p: bool,
     cowork: bool,
+    quick_write: bool,
 ) -> Result<()> {
     let mut command = hidden_command(executable(source));
     for name in [
@@ -3471,6 +3536,7 @@ fn launch_original(
         // 完整功能模式直接用真实 Claude profile（无 --user-data-dir），启动前切到 1p 并记录回滚信息。
         let sets = profile_sets();
         apply_real_profile_one_p(&sets, root)?;
+        sync_quick_write_preference(&sets, quick_write)?;
         if cowork {
             apply_egress_proxy_config(&sets, port)?;
         } else {
@@ -3976,6 +4042,7 @@ fn launch_claude_under_lock(
             code_share_home(config),
             config.three_p_mode,
             config.cowork,
+            config.quick_write,
         ) {
             stop_backend();
             let _ = restore_real_profile(&profile_sets(), root);
@@ -5831,6 +5898,27 @@ RGvMS5OzZFvnFlekIHE6c+6QK9QtWD7P+PkIpRa1D01cb9SwsRHqGfs7o2UbaZxs\n\
         })
         .unwrap();
         assert!(forced.background_mode && forced.computer_use);
+        // 录屏示教会连带打开电脑控制；其余新增桌面实验能力默认关，builtinBrowser / sideSessions 延续本分支默认开。
+        let watch = validate_config(ClaudeLocalSettings {
+            watch_record: true,
+            ..ClaudeLocalSettings::default()
+        })
+        .unwrap();
+        assert!(watch.watch_record && watch.computer_use);
+        assert!(
+            !legacy.quick_write
+                && !legacy.watch_record
+                && !legacy.simulator
+                && !legacy.artifact_apps
+                && legacy.builtin_browser
+                && legacy.side_sessions
+        );
+        assert_eq!(value["quickWrite"], false);
+        assert_eq!(value["watchRecord"], false);
+        assert_eq!(value["simulator"], false);
+        assert_eq!(value["artifactApps"], false);
+        assert_eq!(value["builtinBrowser"], true);
+        assert_eq!(value["sideSessions"], true);
         assert!(
             validate_config(ClaudeLocalSettings {
                 model: "model\ninjected".into(),
@@ -5893,5 +5981,72 @@ RGvMS5OzZFvnFlekIHE6c+6QK9QtWD7P+PkIpRa1D01cb9SwsRHqGfs7o2UbaZxs\n\
             hash_with_desktop(&on, Value::Null, None),
             "切换自动接管不应触发本地服务重启提示"
         );
+    }
+
+    #[test]
+    fn sync_quick_write_preference_updates_and_preserves_other_fields() {
+        let temp = tempfile::tempdir().unwrap();
+        let primary = temp.path().join("Claude");
+        let secondary = temp.path().join("Claude-msix");
+        let sets = vec![
+            ProfileSet {
+                data: primary.clone(),
+                mode: primary.clone(),
+                three_p: temp.path().join("Claude-3p"),
+            },
+            ProfileSet {
+                data: secondary.clone(),
+                mode: secondary.clone(),
+                three_p: temp.path().join("Claude-msix-3p"),
+            },
+        ];
+        let primary_cfg = primary.join("claude_desktop_config.json");
+        let secondary_cfg = secondary.join("claude_desktop_config.json");
+
+        // 开关关闭且文件不存在时，不新建配置文件。
+        sync_quick_write_preference(&sets, false).unwrap();
+        assert!(!primary_cfg.exists());
+        assert!(!secondary_cfg.exists());
+
+        // 开启时主目录会自动创建并写入 preferences.sableOtterEnabled=true，不无故创建次目录。
+        sync_quick_write_preference(&sets, true).unwrap();
+        let created: Value = serde_json::from_slice(&fs::read(&primary_cfg).unwrap()).unwrap();
+        assert_eq!(created["preferences"]["sableOtterEnabled"], json!(true));
+        assert!(!secondary_cfg.exists());
+
+        // 已有其他配置时保留所有字段；关闭后改回 false。
+        fs::write(
+            &primary_cfg,
+            r#"{"deploymentMode":"1p","mcpServers":{"a":{}},"preferences":{"theme":"dark","sableOtterEnabled":true}}"#,
+        )
+        .unwrap();
+        sync_quick_write_preference(&sets, false).unwrap();
+        let disabled: Value = serde_json::from_slice(&fs::read(&primary_cfg).unwrap()).unwrap();
+        assert_eq!(disabled["deploymentMode"], json!("1p"));
+        assert_eq!(disabled["mcpServers"]["a"], json!({}));
+        assert_eq!(disabled["preferences"]["theme"], json!("dark"));
+        assert_eq!(disabled["preferences"]["sableOtterEnabled"], json!(false));
+
+        // 再次开启时只更新 sableOtterEnabled，不丢其他字段。
+        sync_quick_write_preference(&sets, true).unwrap();
+        let enabled: Value = serde_json::from_slice(&fs::read(&primary_cfg).unwrap()).unwrap();
+        assert_eq!(enabled["preferences"]["theme"], json!("dark"));
+        assert_eq!(enabled["preferences"]["sableOtterEnabled"], json!(true));
+
+        #[cfg(unix)]
+        {
+            let link_dir = temp.path().join("SymlinkClaude");
+            fs::create_dir_all(&link_dir).unwrap();
+            let target = temp.path().join("real.json");
+            fs::write(&target, "{}").unwrap();
+            std::os::unix::fs::symlink(&target, link_dir.join("claude_desktop_config.json"))
+                .unwrap();
+            let link_sets = vec![ProfileSet {
+                data: link_dir.clone(),
+                mode: link_dir.clone(),
+                three_p: temp.path().join("SymlinkClaude-3p"),
+            }];
+            assert!(sync_quick_write_preference(&link_sets, true).is_err());
+        }
     }
 }

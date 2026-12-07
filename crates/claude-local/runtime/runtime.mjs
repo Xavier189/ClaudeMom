@@ -136,6 +136,14 @@ export function runtimeConfig(env = process.env) {
     // 无视 Claude 对后台模式的 macOS 版本上限（见 proxy.mjs 的 /api/desktop/features）。
     // 只认显式的 1：没设置时保持 Claude 自己的限制。
     forceBackgroundMode: env.CLAUDE_LOCAL_FORCE_BACKGROUND_MODE === "1",
+    // Claude Desktop 18.x 实验能力开关：新增 4 项只认显式 1（默认关，零额外开销）；
+    // builtinBrowser / sideSessions 延续本分支默认开（未设置时按开，传 0 可单独关闭）。
+    quickWrite: env.CLAUDE_LOCAL_QUICK_WRITE === "1",
+    watchRecord: env.CLAUDE_LOCAL_WATCH_RECORD === "1",
+    simulator: env.CLAUDE_LOCAL_SIMULATOR === "1",
+    artifactApps: env.CLAUDE_LOCAL_ARTIFACT_APPS === "1",
+    builtinBrowser: flag("BUILTIN_BROWSER"),
+    sideSessions: flag("SIDE_SESSIONS"),
     // Cowork 总开关（GrowthBook yukon_silver，见 proxy.mjs 的 resolvedBootstrap）；没设置时按开。
     cowork: flag("COWORK"),
     // 实验性：有模板时页面外壳也用本机 Claude 自带的版本（见 proxy.mjs 的 useOfficialShell）。
@@ -679,13 +687,14 @@ export function normalizeCurrentUserAccess(access, config) {
     if (isCloudOnlyLocalBlockedFeature(name) && entry.status === "available") {
       return { ...entry, status: "blocked_by_platform" };
     }
+    const browserEnabled = config.cowork && config.builtinBrowser;
     if (entry.status === "blocked_by_org_tier") {
       const unlock = LOCAL_ACCESS_FEATURES.has(name) ||
-        (config.cowork && COWORK_ACCESS_FEATURES.has(name)) ||
+        (name === "cowork_browser_pane" ? browserEnabled : config.cowork && COWORK_ACCESS_FEATURES.has(name)) ||
         (config.computerUse && name === "computer_use");
       if (unlock) return { ...entry, status: "available" };
     } else if (entry.status === "available") {
-      if ((!config.cowork && COWORK_ACCESS_FEATURES.has(name)) ||
+      if ((name === "cowork_browser_pane" ? !browserEnabled : !config.cowork && COWORK_ACCESS_FEATURES.has(name)) ||
           (!config.computerUse && name === "computer_use")) {
         return { ...entry, status: "blocked_by_org_tier" };
       }
