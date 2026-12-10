@@ -1031,9 +1031,17 @@ test("clean managed runtime uses synthetic bootstrap and configured catalogs wit
     }
     assert.deepEqual(result.json.current_user_access.features, [
       { feature: "cobalt_plinth", status: "available" },
+      { feature: "cobalt_plinth_juniper", status: "available" },
+      { feature: "cobalt_plinth_bramble", status: "available" },
+      { feature: "cobalt_plinth_gorse", status: "available" },
+      { feature: "cobalt_plinth_fescue", status: "available" },
+      { feature: "cobalt_plinth_org_sharing", status: "available" },
       { feature: "wiggle", status: "available" },
       { feature: "mcp_artifacts", status: "available" },
     ]);
+    assert.equal(result.json.activeOrganization.settings.cobalt_plinth_bramble_enabled, true);
+    assert.equal(result.json.activeOrganization.settings.cobalt_plinth_gorse_enabled, true);
+    assert.equal(result.json.activeOrganization.settings.cobalt_plinth_presence_enabled, undefined);
     assert.equal(result.json.activeOrganization.uuid, result.json.resolved_org_uuid);
     assert.equal(result.json.activeOrganization.uuid, result.json.account.organization_uuid);
     assert.equal(result.json.account.memberships[0].organization.uuid, result.json.activeOrganization.uuid);
@@ -2526,26 +2534,24 @@ test("free-tier recorded templates unlock local user access features and v6 desk
     const bootstrap = (await request(defaultInstance, "/edge-api/bootstrap", { host: "claude.ai" })).json;
     const access = (await request(defaultInstance, "/api/bootstrap/local/current_user_access", { host: "claude.ai" })).json;
     for (const features of [bootstrap.current_user_access.features, access.features]) {
-      for (const localFeature of ["cowork", "cowork_browser_pane", "browser_data_import", "cowork_watch_record", "work_across_apps", "omelette", "computer_use", "cobalt_plinth", "wiggle", "mcp_artifacts"]) {
+      for (const localFeature of ["cowork", "cowork_browser_pane", "browser_data_import", "cowork_watch_record", "work_across_apps", "omelette", "computer_use", "cobalt_plinth", "cobalt_plinth_juniper", "cobalt_plinth_bramble", "cobalt_plinth_gorse", "cobalt_plinth_fescue", "cobalt_plinth_org_sharing", "wiggle", "mcp_artifacts"]) {
         assert.equal(statusOf(features, localFeature), "available", localFeature);
       }
       for (const cloudOnly of ["claude_code_fast_mode", "claude_code_remote_control", "cowork_remote_control", "claude_code_routines", "claude_code_security"]) {
         assert.equal(statusOf(features, cloudOnly), "blocked_by_org_tier", cloudOnly);
       }
-      for (const cloudFrame of ["cobalt_plinth_presence", "cobalt_plinth_juniper"]) {
-        assert.equal(statusOf(features, cloudFrame), "blocked_by_platform", cloudFrame);
-      }
+      assert.equal(statusOf(features, "cobalt_plinth_presence"), "blocked_by_platform", "cobalt_plinth_presence");
     }
     for (const id of ["520984675", "1709592054", "4112513247", "1658632017", "1868684740", "3625719812"]) {
       assert.deepEqual(bootstrap.org_growthbook.features[id], { defaultValue: true }, `web growthbook ${id}`);
     }
     const desktop = (await request(defaultInstance, "/api/desktop/features", { host: "claude.ai" })).json.features;
     for (const id of [
-      "17519066", "3990395613", "2464731750", "1310399734", "1856403889", "3868149774", "4137635339",
+      "17519066", "1037176078", "2885273120", "3613815716", "3990395613", "2464731750", "1856403889", "3868149774", "4137635339", "2404871234",
       "2486083521", "36693946", "2461748452",
       "4219913589", "2812812313", "1463346175",
       "3035426859", "3596818853", "34744562",
-      "613003975", "3584135426",
+      "613003975",
       "714014285", "66187241", "1412563253",
       "1129419822", "478602036", "1192160640", "2487484738",
       "2371478310",
@@ -2583,7 +2589,7 @@ test("free-tier recorded templates unlock local user access features and v6 desk
     }
     const desktop = (await request(disabledInstance, "/api/desktop/features", { host: "claude.ai" })).json.features;
     for (const id of [
-      "17519066", "3990395613", "2464731750", "1310399734", "1856403889", "3868149774", "4137635339",
+      "17519066", "1037176078", "2885273120", "3613815716", "3990395613", "2464731750", "1856403889", "3868149774", "4137635339", "2404871234",
       "4293378213", "2486083521", "36693946", "2461748452",
     ]) {
       assert.equal(desktop[id].on, false, id);
@@ -3622,6 +3628,60 @@ test("Artifacts proxy enforces MCP origin/subdomain auth, raw preview isolation,
   assert.match(viewer.bytes.toString("utf8"), new RegExp(`data-frame-uchost="${slug}\\.claudeusercontent\\.com"`));
 });
 
+test("managed proxy serves Design System endpoints, org code_artifacts, and /v1/design stubs", async () => {
+  const DS_SLUG = "23336be2-ea67-47fa-abc1-ead8c645a326";
+
+  // 1. 通过官方 Design System 类型 slug 创建并查询实例列表与组织默认
+  const created = await request(service, `/api/frame/types/${DS_SLUG}/create?org=local`, {
+    host: "claude.ai",
+    body: { title: "Managed Brand System" },
+  });
+  assert.equal(created.status, 200);
+  assert.equal(created.json.type_slug, DS_SLUG);
+  const dsId = created.json.id;
+
+  const setDefault = await request(service, `/api/frame/types/${DS_SLUG}/default/org?org=local`, {
+    host: "claude.ai",
+    method: "PUT",
+    body: { artifact_slug: dsId },
+  });
+  assert.equal(setDefault.status, 200);
+  assert.equal(setDefault.json.default, dsId);
+
+  const defaults = await request(service, "/api/frame/types/defaults?org=local", { host: "claude.ai" });
+  assert.equal(defaults.status, 200);
+  assert.equal(defaults.json.can_set, true);
+  assert.ok(defaults.json.defaults.some((entry) => entry.artifact.slug === dsId && entry.type.slug === DS_SLUG));
+
+  const instances = await request(service, `/api/frame/types/${DS_SLUG}/instances?org=local`, { host: "claude.ai" });
+  assert.equal(instances.status, 200);
+  assert.equal(instances.json.default, dsId);
+  assert.ok(instances.json.instances.some((row) => row.slug === dsId && row.is_default === true));
+
+  // 2. 管理页 /api/organizations/:org/code_artifacts 返回设计系统并支持删除
+  const codeArtifacts = await request(service, `/api/organizations/local/code_artifacts?type=${DS_SLUG}`, { host: "claude.ai" });
+  assert.equal(codeArtifacts.status, 200);
+  assert.ok(codeArtifacts.json.data.some((row) => row.slug === dsId && row.id === `cart_${dsId}`));
+
+  // 3. /v1/design/* 兼容桩在 claude.ai 与 api.anthropic.com 上均返回有效响应
+  for (const host of ["claude.ai", "api.anthropic.com"]) {
+    const gate = await request(service, "/v1/design/move-gate", { host });
+    assert.equal(gate.status, 200);
+    assert.equal(gate.json.gate, "not_offered");
+    const projects = await request(service, "/v1/design/projects?filter=mine&page_size=1", { host });
+    assert.equal(projects.status, 200);
+    assert.deepEqual(projects.json.projects, []);
+  }
+
+  // 清理测试设计系统
+  const del = await request(service, `/api/organizations/local/code_artifacts/cart_${dsId}`, {
+    host: "claude.ai",
+    method: "DELETE",
+  });
+  assert.equal(del.status, 200);
+  assert.equal(del.json.ok, true);
+});
+
 test("Remote Control bridge enables opt-in mobile server, exposes pairing info, and routes Desktop bridge APIs", async () => {
   // 默认实例未开启 CLAUDE_LOCAL_REMOTE_CONTROL：/__codex_claude_local/remote 回 enabled: false
   const disabled = await request(service, "/__codex_claude_local/remote");
@@ -3812,10 +3872,13 @@ test("managed desktop features unlock Quick Write, Watch Record, Simulator, Arti
     for (const id of ["2701212339", "3983690295", "3574866070"]) {
       assert.equal(f[id].value, true, `artifactApps flag ${id} should be on`);
     }
-    // Built-in browser defaults on with merged upstream + fork flags, excluding cloud-only 1951152674
-    for (const id of ["17519066", "82412199", "519660009", "3990395613", "3424452980", "2464731750", "1310399734", "1856403889", "3868149774", "4137635339"]) {
+    // Built-in browser defaults on with 18.57950.2 official + fork local flags, excluding cloud-only 1951152674 and retired gates
+    for (const id of ["17519066", "82412199", "519660009", "1037176078", "1856403889", "2885273120", "3613815716", "3990395613", "3424452980", "2464731750", "3868149774", "4137635339", "2404871234"]) {
       assert.equal(f[id].value, true, `builtinBrowser flag ${id} should default on`);
     }
+    assert.equal(f["1978029737"].value.coworkNativeFilePreview, true, "native file preview stays on");
+    assert.equal(f["1310399734"], undefined, "retired browser gate 1310399734 stays omitted");
+    assert.equal(f["3584135426"], undefined, "retired perf gate 3584135426 stays omitted");
     assert.equal(f["1951152674"], undefined, "remote cloud browser gate 1951152674 stays omitted");
     // Side sessions default on
     assert.equal(f["2371478310"].value, true);
@@ -3832,7 +3895,7 @@ test("managed desktop features unlock Quick Write, Watch Record, Simulator, Arti
   });
   try {
     const f = (await request(optOut, "/api/desktop/features", { host: "claude.ai" })).json.features;
-    for (const id of ["17519066", "82412199", "519660009", "3990395613", "3424452980", "2464731750", "1310399734", "1856403889", "3868149774", "4137635339", "2371478310", "134538538"]) {
+    for (const id of ["17519066", "82412199", "519660009", "1037176078", "1856403889", "2885273120", "3613815716", "3990395613", "3424452980", "2464731750", "3868149774", "4137635339", "2404871234", "2371478310", "134538538"]) {
       assert.equal(f[id].value, false, `flag ${id} should disable independently`);
       assert.equal(f[id].on, false, `flag ${id} on should be false`);
     }

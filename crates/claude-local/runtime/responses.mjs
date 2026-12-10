@@ -95,7 +95,13 @@ function reasoningItem(block) {
 function toInput(messages) {
   const input = [];
   for (const message of messages) {
-    if (!record(message) || !["user", "assistant"].includes(message.role)) throw invalid("Unsupported message role");
+    // Keep Anthropic's role schema wording so clients with mid-conversation system fallback can downgrade cleanly.
+    if (!record(message) || typeof message.role !== "string") {
+      throw invalid("Message role is missing or invalid; Input should be 'user' or 'assistant'");
+    }
+    if (!["user", "assistant"].includes(message.role)) {
+      throw invalid(`Message role '${message.role}' is not supported; Input should be 'user' or 'assistant'`);
+    }
     const blocks = typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content;
     if (!Array.isArray(blocks)) throw invalid("Message content must be text or content blocks");
     let pending = [];

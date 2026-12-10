@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { responsesRequest } from "./gateway.mjs";
 import { toResponsesRequest, fromResponsesResponse, createResponsesStreamTranslator } from "./responses.mjs";
 
 const request = (extra = {}) => ({ model: "gpt-test", max_tokens: 128, messages: [{ role: "user", content: "Hello" }], ...extra });
@@ -98,6 +99,43 @@ test("unsupported hosted tools and malformed inputs fail explicitly before sendi
   assert.throws(() => toResponsesRequest(request({ messages: [{ role: "user", content: [{ type: "unknown" }] }] })), /Unsupported content/);
   assert.throws(() => toResponsesRequest(request({ max_tokens: -1 })), /positive integer/);
   assert.throws(() => toResponsesRequest(request({ messages: [{ role: "user", content: [{ type: "image", source: { type: "url", url: "file:///secret" } }] }] })), /HTTP/);
+});
+
+test("unsupported and invalid message roles fail with Anthropic-compatible HTTP 400 schema wording", async () => {
+  const systemMessage = "OpenAI Responses: Message role 'system' is not supported; Input should be 'user' or 'assistant'";
+  const missingRoleMessage = "OpenAI Responses: Message role is missing or invalid; Input should be 'user' or 'assistant'";
+  const rejectRequest = (body) => new Promise((resolve, reject) => {
+    const req = responsesRequest({ gateway: "http://127.0.0.1:1/v1", key: "test-key" }, { timeout: 1000 }, (res) => {
+      const chunks = [];
+      res.on("data", (chunk) => chunks.push(chunk));
+      res.on("error", reject);
+      res.on("end", () => resolve({ status: res.statusCode, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) }));
+    }, () => { throw new Error("unexpected network call"); });
+    req.on("error", reject);
+    req.end(JSON.stringify(body));
+  });
+
+  assert.throws(
+    () => toResponsesRequest(request({ messages: [{ role: "user", content: "Hello" }, { role: "system", content: "reminder" }] })),
+    { message: systemMessage },
+  );
+  assert.throws(
+    () => toResponsesRequest(request({ messages: [{ role: "developer", content: "reminder" }] })),
+    { message: "OpenAI Responses: Message role 'developer' is not supported; Input should be 'user' or 'assistant'" },
+  );
+  for (const malformed of [null, { content: "Hello" }, { role: 123, content: "Hello" }]) {
+    assert.throws(() => toResponsesRequest(request({ messages: [malformed] })), { message: missingRoleMessage });
+  }
+
+  const systemRes = await rejectRequest(request({ messages: [{ role: "user", content: "Hello" }, { role: "system", content: "reminder" }] }));
+  assert.equal(systemRes.status, 400);
+  assert.deepEqual(systemRes.body, { type: "error", error: { type: "invalid_request_error", message: systemMessage } });
+
+  for (const malformed of [null, { content: "Hello" }, { role: 123, content: "Hello" }]) {
+    const res = await rejectRequest(request({ messages: [malformed] }));
+    assert.equal(res.status, 400);
+    assert.deepEqual(res.body, { type: "error", error: { type: "invalid_request_error", message: missingRoleMessage } });
+  }
 });
 
 test("reasoning and JSON output controls are translated without copying Anthropic-only fields", () => {

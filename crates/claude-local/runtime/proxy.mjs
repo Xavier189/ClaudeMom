@@ -317,7 +317,14 @@ const ORG = {
   ],
   billing_type: "stripe_subscription",
   is_personal: true,
-  settings: {},
+  settings: {
+    cobalt_plinth_enabled: true,
+    cobalt_plinth_juniper_enabled: true,
+    cobalt_plinth_bramble_enabled: true,
+    cobalt_plinth_gorse_enabled: true,
+    cobalt_plinth_fescue_enabled: true,
+    cobalt_plinth_org_sharing_enabled: true,
+  },
   visibility_status: "active",
   parent_organization_uuid: null,
   rate_limit_tier: plan.rateLimitTier,
@@ -1141,10 +1148,18 @@ function normalizeAccountProfile(source = {}) {
   };
 }
 
-// Artifacts 必需的 3 项访问权限（不改写 cowork / computer_use / remote_control 等其他开关）：
-// cobalt_plinth 解锁侧栏 Artifacts 入口，wiggle 支持 iframe 协同，mcp_artifacts 放行内置 MCP。
+// Artifacts 及细粒度类型访问权限（不改写 cowork / computer_use / remote_control 等其他开关）：
+// cobalt_plinth 解锁侧栏 Artifacts 入口，cobalt_plinth_juniper/bramble/gorse/fescue 分别放行
+// Slides / Design / Design Systems / Docs，cobalt_plinth_org_sharing 支持本地组织级设计系统，
+// wiggle 支持 iframe 协同，mcp_artifacts 放行内置 MCP；云端多人在线态 cobalt_plinth_presence
+// 保持由 normalizeCurrentUserAccess 屏蔽，避免无账号模式触发云端协作通道。
 const ARTIFACT_ACCESS_FEATURES = {
   cobalt_plinth: "available",
+  cobalt_plinth_juniper: "available",
+  cobalt_plinth_bramble: "available",
+  cobalt_plinth_gorse: "available",
+  cobalt_plinth_fescue: "available",
+  cobalt_plinth_org_sharing: "available",
   wiggle: "available",
   mcp_artifacts: "available",
   ...(REMOTE_CONTROL_ENABLED ? {
@@ -1361,6 +1376,41 @@ function isTelemetryPath(pathname) {
   return pathname === "/api/v2/rum" || pathname.startsWith("/api/event_logging/");
 }
 
+// Artifacts Design 侧栏入口（/artifacts/design）的 GrowthBook 开关（__gb__3534519632）。
+const ARTIFACTS_DESIGN_FEATURE_ID = "3534519632";
+function forceDesignArtifacts(result, template) {
+  if (!template?.org_growthbook?.features || !result.org_growthbook?.features) return;
+  result.org_growthbook = {
+    ...result.org_growthbook,
+    features: { ...result.org_growthbook.features, [ARTIFACTS_DESIGN_FEATURE_ID]: { defaultValue: true } },
+  };
+}
+
+function handleDesignApi(req, res, p) {
+  if (p === "/v1/design/move-gate") {
+    json(res, { gate: "not_offered" });
+    return true;
+  }
+  if (p === "/v1/design/me") {
+    json(res, {
+      organization_uuid: ORG.uuid,
+      standalone_pages_redirect: true,
+      can_start_org_design_system_migration: false,
+      can_start_own_migration_list: false,
+    });
+    return true;
+  }
+  if (p === "/v1/design/projects") {
+    json(res, { projects: [], next_page_token: null });
+    return true;
+  }
+  if (p === "/v1/design/consent" && req.method === "POST") {
+    readBody(req, () => json(res, { ok: true }));
+    return true;
+  }
+  return false;
+}
+
 // Code 面板与新建项目弹窗所需的轻量本地化接口（避免转发上游 403/超时）：
 function localCodeApi(req, res, url, p) {
   if (isTelemetryPath(p)) {
@@ -1375,6 +1425,7 @@ function localCodeApi(req, res, url, p) {
     json(res, artifactService.latestContract());
     return true;
   }
+  if (handleDesignApi(req, res, p)) return true;
   if (p === "/api/directory/server-urls") {
     json(res, { claude_ai: "https://claude.ai", api: "https://api.anthropic.com" });
     return true;
@@ -1473,6 +1524,7 @@ function resolvedBootstrap() {
   allowProjectImages(result, template);
   enableLocalWebFeatures(result, template);
   forceProjects(result, template);
+  forceDesignArtifacts(result, template);
   result.current_user_access = applyArtifactAccess(result.current_user_access ?? localUserAccess());
   result.gated_messages = withProjectMessages(result.gated_messages);
   if (useOfficialShell) {
@@ -2115,18 +2167,22 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
       "2340532315": forcedDesktopFeature(true),
       // 连接器登录在应用内完成（见 connectors.mjs）：关着时桌面端不报这个能力，页面会改走经过真 claude.ai 的登录。
       "600735300": forcedDesktopFeature(true),
+      // Cowork 杂项配置：放开原生文件预览（PDF 走 Chromium 内置插件，不依赖 VM）。
+      // 只要 /api/desktop/features 返回了列表，客户端就不再使用内置兜底表，缺项会导致右侧文件面板无法内联预览 PDF；其余字段走客户端默认值。
+      "1978029737": forcedDesktopFeature({ coworkNativeFilePreview: true }),
     };
     if (runtime.managed) {
-      // Claude Desktop 18.x 内置浏览器 / Cowork 浏览器面板桌面门控（合并官方 forcedFor: builtinBrowser 完整组与本分支增强）：
+      // Claude Desktop 18.57950.2 内置浏览器 / Cowork 浏览器面板桌面门控（对齐官方 forcedFor.builtinBrowser 并保留本分支本地增强）：
       // - 17519066 / 3990395613 / 519660009：内置浏览器主开关、Cowork 浏览器与普通 Cowork 会话准入
-      // - 1310399734 / 1856403889 / 82412199：策略校验与标签页敏感字段脱敏保护
+      // - 1037176078 / 1856403889 / 82412199 / 2885273120 / 3613815716：隐藏停靠助手、敏态保护、后台标签页截图/自动化与外部预览交互
       // - 3424452980：Cowork 容器内 localhost 预览（isContainerLocalhostEnabled）
-      // - 2464731750 / 3868149774 / 4137635339：站点权限请求、UA 兼容回退与标签页聚焦
-      // （刻意不下发上游的 1951152674 isRemoteBrowserGateOpen：其仅用于允许云端会话操控本机浏览器，无官方云端账号时不需要）
+      // - 2464731750 / 3868149774 / 4137635339 / 2404871234：站点权限请求、UA 兼容回退、标签页聚焦与预览拖拽测量（previewDragMeasure）
+      // （已移除 18.57950.2 下线的 1310399734；继续省略仅用于云端会话操控本机浏览器的 1951152674）
       const browserEnabled = runtime.cowork && runtime.builtinBrowser;
       for (const id of [
-        "17519066", "82412199", "519660009", "3990395613", "3424452980",
-        "2464731750", "1310399734", "1856403889", "3868149774", "4137635339",
+        "17519066", "82412199", "519660009", "1037176078", "1856403889",
+        "2885273120", "3613815716", "3990395613", "3424452980",
+        "2464731750", "3868149774", "4137635339", "2404871234",
       ]) {
         features[id] = forcedDesktopFeature(browserEnabled);
       }
@@ -2138,17 +2194,17 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
       features["4293378213"] = forcedDesktopFeature(false);
       // 托管模式本地交互与性能桌面门控：
       // - 4219913589 / 2812812313 / 1463346175：原地热回退（rewind_conversation）与未完成轮次原地撤回，避免杀 CLI 进程导致卡顿与主题/插件失效
-      // - 3035426859 / 3596818853 / 613003975 / 3584135426：大 transcript 分片/尾读、独立 heavyWorkWorker 线程读记录与子代理并发读，消除主线程假死
+      // - 3035426859 / 3596818853 / 613003975：大 transcript 分片/尾读、独立 heavyWorkWorker 线程读记录与子代理并发读（已移除 18.57950.2 下线的 3584135426）
       // - 34744562：关闭主进程 stallWatchBeat 采样开销（官方 3P 强制开启）
       // - 714014285 / 66187241 / 1412563253：工具参数细粒度实时流式展示、工具调用语义摘要与交互问答 HTML 预览
       // - 1129419822 / 478602036 / 1192160640 / 2487484738：自动工具搜索、冗余内置工具裁剪、本地 MCP 延迟接入与低内存后台 Shell 自动回收
       // - 162211072 / 2120747855 / 3531779070：提示词建议与思考摘要
-      //   （云端 Frame Artifacts `cobalt_plinth` 在无账号本地模式下无托管后端，不再强开 2115990222；
+      //   （默认使用内置 magpie-artifacts 扩展，不再强开 2115990222；
       //     16GB 内存机器不开 2543758118 Spare 预热池，避免内存压力下与 CliGovernor 反复驱逐颠簸）
       for (const id of [
         "4219913589", "2812812313", "1463346175",
         "3035426859", "3596818853", "34744562",
-        "613003975", "3584135426",
+        "613003975",
         "714014285", "66187241", "1412563253",
         "1129419822", "478602036", "1192160640", "2487484738",
         "162211072", "2120747855", "3531779070",
@@ -2327,6 +2383,39 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
   }
   if (method === "GET" && /^\/api\/organizations\/[^/]+\/shares$/.test(p)) {
     return json(res, []);
+  }
+  if (method === "GET" && /^\/api\/organizations\/[^/]+\/code_artifacts$/.test(p)) {
+    const q = url.searchParams;
+    const typeFilter = (q.get("type") || "").trim().toLowerCase();
+    const limit = Math.min(Math.max(Number(q.get("limit")) || 100, 1), 500);
+    let rows = artifactService.artifacts.listArtifacts();
+    if (typeFilter) {
+      rows = rows.filter(
+        (row) =>
+          String(row.type_slug || "").toLowerCase() === typeFilter ||
+          String(row.type_title || "").toLowerCase() === typeFilter,
+      );
+    }
+    return json(res, {
+      data: rows.slice(0, limit).map((row) => ({
+        id: `cart_${row.id}`,
+        slug: row.id,
+        name: row.title,
+        type: { slug: row.type_slug, title: row.type_title },
+        owner: { account_uuid: ACCOUNT.uuid, email_address: ACCOUNT.email },
+        read_mode: "org",
+        updated_at: row.updated_at,
+      })),
+      next_page: null,
+    });
+  }
+  const deleteCodeArtifact = p.match(/^\/api\/organizations\/[^/]+\/code_artifacts\/([^/]+)$/);
+  if (method === "DELETE" && deleteCodeArtifact) {
+    const rawId = decodeURIComponent(deleteCodeArtifact[1]).replace(/^cart_/i, "");
+    const existing = artifactService.artifacts.listArtifacts().find((row) => row.id.toLowerCase() === rawId.toLowerCase());
+    if (!existing) return json(res, { error: { type: "not_found_error" } }, 404);
+    artifactService.artifacts.deleteArtifact(existing.id);
+    return json(res, { ok: true });
   }
   // /api/frame/frames[/external] 已由 mockApi 开头的 artifactService.handleFrameApi 处理。
   const notifications = p.match(/^\/api\/organizations\/([^/]+)\/notification\/preferences$/);
@@ -4419,6 +4508,7 @@ function handle(req, res, hostHeader) {
       }
       if (projectApi.handleChannels(req, res, url, url.pathname.replace(/\/+$/, ""))) return;
       if (remoteBridge?.handleBridgeApi(req, res, url, "https://api.anthropic.com")) return;
+      if (handleDesignApi(req, res, url.pathname.replace(/\/+$/, ""))) return;
       if (req.method === "GET" && url.pathname === "/v1/code/github/org-connection/installations-status") {
         return json(res, { installations: [], org_connection: null, connected: false, viewer: null });
       }

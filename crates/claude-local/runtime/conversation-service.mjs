@@ -29,9 +29,10 @@ const runtime = runtimeConfig();
 
 /** 有 artifact 工具时给模型的一段说明（只在本机 store 里创作，不需要 claude.ai）。 */
 const ARTIFACT_SYSTEM = [
-  "Artifacts: when the user asks for a page, dashboard, poster, design, slides or any visual deliverable, build it with the artifact tools instead of pasting HTML into the reply.",
-  "Type slugs: Design = bcd2878f-a88d-4094-a616-8e39d8a5fd8a, Slides = 3e9dc3d6-8a10-4143-ac0b-5af4f2b03a61 (a bare name also works).",
-  "Call mcp__claude-artifacts__create_from_type with the type slug to get an artifact id, then mcp__claude-artifacts__publish_version with project/ files (project/index.html, project/canvas.json …).",
+  "Artifacts: when the user asks for a page, dashboard, poster, design, slides, design system or any visual deliverable, build it with the artifact tools instead of pasting HTML into the reply.",
+  "Type slugs: Design = bcd2878f-a88d-4094-a616-8e39d8a5fd8a, Slides = 3e9dc3d6-8a10-4143-ac0b-5af4f2b03a61, Docs = c8f0b311-af6a-4d22-a07b-61eb818fc35d, Design System = 23336be2-ea67-47fa-abc1-ead8c645a326 (a bare name also works).",
+  "Before creating a design or slides artifact, call mcp__claude-artifacts__list_design_systems to check for a default or available design system and apply its tokens when present.",
+  "Call mcp__claude-artifacts__create_from_type with the type slug to get an artifact id, then mcp__claude-artifacts__publish_version with project/ files (project/index.html, project/canvas.json, project/tokens.json …).",
   "Files must be self-contained HTML (inline CSS/JS). After publishing, keep the chat reply short and say the artifact opens in the Artifact panel.",
 ].join(" ");
 
