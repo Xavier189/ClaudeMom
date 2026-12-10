@@ -885,8 +885,9 @@ test("Desktop receives the native Computer Use rollout without enabling permissi
   assert.equal(result.body.features["40173473"].value, true);
   assert.equal(result.body.features["40173473"].on, true);
   assert.equal(result.body.features["40173473"].off, false);
-  // 2340532315：账号插件的同步；600735300：连接器登录在应用内完成。
-  assert.deepEqual(Object.keys(result.body.features).sort(), ["1291166712", "2340532315", "40173473", "600735300"]);
+  // 2340532315：账号插件的同步；600735300：连接器登录在应用内完成；1978029737：原生文件预览。
+  assert.deepEqual(Object.keys(result.body.features).sort(), ["1291166712", "1978029737", "2340532315", "40173473", "600735300"]);
+  assert.equal(result.body.features["1978029737"].value.coworkNativeFilePreview, true);
   assert.equal(result.body.chicagoEnabled, undefined);
 });
 
@@ -1488,7 +1489,7 @@ test("frame type catalog and plugin registry return validated list shapes", asyn
   const types = await request("/api/frame/types", { host: "claude.ai" });
   assert.equal(types.status, 200);
   assert.ok(Array.isArray(types.body.types));
-  assert.deepEqual(types.body.types.map((t) => t.name), ["design", "slides", "docs"]);
+  assert.deepEqual(types.body.types.map((t) => t.name), ["design", "slides", "docs", "design_system"]);
   const registry = await request("/api/organizations/local/plugins/registry", { host: "claude.ai" });
   assert.equal(registry.status, 200);
   assert.deepEqual(registry.body.data, []);

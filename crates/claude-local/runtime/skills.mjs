@@ -516,10 +516,11 @@ function collectDirectoryFiles(rootDir, prefixName, options = {}) {
       if (stat.isDirectory()) {
         walk(full, rel);
       } else if (stat.isFile()) {
-        if (entries.length >= maxFiles) throw new Error("技能目录文件数量超出上限");
-        if (totalBytes + stat.size > maxTotalBytes) throw new Error("技能目录总大小超出上限（32MB）");
+        if (entries.length >= maxFiles) throw skillLimitError("技能目录文件数量超出上限");
+        if (totalBytes + stat.size > maxTotalBytes) throw skillLimitError("技能目录总大小超出上限（32MB）");
         const data = fs.readFileSync(full);
         totalBytes += data.length;
+        if (totalBytes > maxTotalBytes) throw skillLimitError("技能目录总大小超出上限（32MB）");
         entries.push({
           name: `${prefixName}/${rel}`,
           data,
@@ -643,6 +644,13 @@ function toLibraryMineItem(apiSkill) {
       },
     },
   };
+}
+
+function skillLimitError(message) {
+  const error = new Error(message);
+  error.status = 413;
+  error.code = "skill_too_large";
+  return error;
 }
 
 function errorPayload(code, message) {
@@ -1269,6 +1277,7 @@ export function createSkillService({ stateDir, discoverySources, log = () => {} 
   }
 
   function sendJson(res, data, status = 200) {
+    if (res.headersSent || res.writableEnded || res.destroyed) return;
     const body = Buffer.from(JSON.stringify(data));
     res.writeHead(status, {
       "content-type": "application/json",
@@ -1278,32 +1287,71 @@ export function createSkillService({ stateDir, discoverySources, log = () => {} 
     res.end(body);
   }
 
+  function sendSkillError(res, error, fallbackCode, fallbackMessage) {
+    const status = error?.status === 413 ? 413 : 500;
+    const code = status === 413 && typeof error?.code === "string" ? error.code : fallbackCode;
+    const message = error?.message || fallbackMessage;
+    log(`skill api error (${status} ${code}): ${message}`);
+    sendJson(res, errorPayload(code, message), status);
+  }
+
   function readRaw(req, maxBytes = MAX_ZIP_TOTAL_BYTES + 1024 * 1024) {
     return new Promise((resolve, reject) => {
       const chunks = [];
       let total = 0;
+      let done = false;
       req.on("data", (chunk) => {
+        if (done) return;
         total += chunk.length;
         if (total > maxBytes) {
-          req.destroy();
-          return reject(new Error("上传体积超出上限"));
+          done = true;
+          chunks.length = 0;
+          req.resume();
+          return reject(skillLimitError("上传体积超出上限"));
         }
         chunks.push(chunk);
       });
-      req.on("end", () => resolve(Buffer.concat(chunks)));
-      req.on("error", reject);
+      req.on("end", () => {
+        if (!done) resolve(Buffer.concat(chunks));
+      });
+      req.on("error", (error) => {
+        if (!done) {
+          done = true;
+          reject(error);
+        }
+      });
     });
   }
 
   function readJson(req) {
     return readRaw(req, 4 * 1024 * 1024).then((buf) => {
       if (!buf.length) return {};
-      try {
-        return JSON.parse(buf.toString("utf8"));
-      } catch {
-        return {};
+      const parsed = JSON.parse(buf.toString("utf8"));
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("无效请求体");
       }
+      return parsed;
     });
+  }
+
+  function handleJsonPost(req, res, fallbackCode, fallbackMessage, handler) {
+    readJson(req).then(
+      (body) => {
+        try {
+          handler(body);
+        } catch (error) {
+          sendSkillError(res, error, fallbackCode, fallbackMessage);
+        }
+      },
+      (error) => {
+        if (error?.status === 413) {
+          sendSkillError(res, error, fallbackCode, fallbackMessage);
+          return;
+        }
+        sendJson(res, errorPayload("invalid_body", "无效请求体"), 400);
+      }
+    );
+    return true;
   }
 
   /**
@@ -1312,7 +1360,11 @@ export function createSkillService({ stateDir, discoverySources, log = () => {} 
   function handleSkillApi(req, res, url, route, { recordedSkills = [] } = {}) {
     const method = req.method || "GET";
     if (method === "GET" && route === "skills/list-skills") {
-      sendJson(res, { skills: listSkills(recordedSkills) });
+      try {
+        sendJson(res, { skills: listSkills(recordedSkills) });
+      } catch (error) {
+        sendSkillError(res, error, "skill_list_failed", "读取本地技能列表失败");
+      }
       return true;
     }
     if (method === "GET" && route === "skills/list-org-skills") {
@@ -1321,21 +1373,25 @@ export function createSkillService({ stateDir, discoverySources, log = () => {} 
     }
     if (method === "GET" && route === "skills/download-dot-skill-file") {
       const skillId = url.searchParams.get("skill_id") ?? "";
-      const packaged = downloadDotSkillZip(skillId);
-      if (!packaged) {
-        sendJson(res, {
-          type: "error",
-          error: { type: "not_found_error", message: "本地模式没有这个技能的内容" },
-        }, 404);
-        return true;
+      try {
+        const packaged = downloadDotSkillZip(skillId);
+        if (!packaged) {
+          sendJson(res, {
+            type: "error",
+            error: { type: "not_found_error", message: "本地模式没有这个技能的内容" },
+          }, 404);
+          return true;
+        }
+        res.writeHead(200, {
+          "content-type": "application/zip",
+          "content-length": packaged.zip.length,
+          "content-disposition": `attachment; filename="${packaged.filename.replace(/"/g, "")}"`,
+          "cache-control": "no-store",
+        });
+        res.end(packaged.zip);
+      } catch (error) {
+        sendSkillError(res, error, "skill_download_failed", "打包本地技能失败");
       }
-      res.writeHead(200, {
-        "content-type": "application/zip",
-        "content-length": packaged.zip.length,
-        "content-disposition": `attachment; filename="${packaged.filename.replace(/"/g, "")}"`,
-        "cache-control": "no-store",
-      });
-      res.end(packaged.zip);
       return true;
     }
     if (method === "POST" && route === "skills/upload-skill") {
@@ -1349,77 +1405,61 @@ export function createSkillService({ stateDir, discoverySources, log = () => {} 
           sendJson(res, result.body, result.status);
         })
         .catch((error) => {
-          sendJson(res, errorPayload("skill_upload_failed", error.message), 413);
+          sendSkillError(res, error, "skill_upload_failed", "上传本地技能失败");
         });
       return true;
     }
     if (method === "POST" && (route === "skills/enable-skill" || route === "skills/disable-skill")) {
       const enable = route === "skills/enable-skill";
-      readJson(req)
-        .then((body) => {
-          const updated = setEnabled(String(body?.skill_id ?? ""), enable);
-          if (!updated) {
-            return sendJson(res, {
-              type: "error",
-              error: { type: "not_found_error", message: "本地模式没有这个技能的内容" },
-            }, 404);
-          }
-          sendJson(res, { ok: true, skill: updated });
-        })
-        .catch(() => sendJson(res, errorPayload("invalid_body", "无效请求体"), 400));
-      return true;
+      return handleJsonPost(req, res, "skill_toggle_failed", "更新本地技能状态失败", (body) => {
+        const updated = setEnabled(String(body?.skill_id ?? ""), enable);
+        if (!updated) {
+          sendJson(res, {
+            type: "error",
+            error: { type: "not_found_error", message: "本地模式没有这个技能的内容" },
+          }, 404);
+          return;
+        }
+        sendJson(res, { ok: true, skill: updated });
+      });
     }
     if (method === "POST" && route === "skills/delete-skill") {
-      readJson(req)
-        .then((body) => {
-          const skillId = String(body?.skill_id ?? "");
-          const deleted = deleteSkill(skillId);
-          if (!deleted) {
-            return sendJson(res, {
-              type: "error",
-              error: { type: "not_found_error", message: "未找到该本地技能" },
-            }, 404);
-          }
-          sendJson(res, { ok: true, deleted: true, skill_id: skillId });
-        })
-        .catch(() => sendJson(res, errorPayload("invalid_body", "无效请求体"), 400));
-      return true;
+      return handleJsonPost(req, res, "skill_delete_failed", "删除本地技能失败", (body) => {
+        const skillId = String(body?.skill_id ?? "");
+        const deleted = deleteSkill(skillId);
+        if (!deleted) {
+          sendJson(res, {
+            type: "error",
+            error: { type: "not_found_error", message: "未找到该本地技能" },
+          }, 404);
+          return;
+        }
+        sendJson(res, { ok: true, deleted: true, skill_id: skillId });
+      });
     }
     if (method === "POST" && route === "skills/create-simple-skill") {
-      readJson(req)
-        .then((body) => {
-          const result = createSimpleSkill(body);
-          sendJson(res, result.body, result.status);
-        })
-        .catch(() => sendJson(res, errorPayload("invalid_body", "无效请求体"), 400));
-      return true;
+      return handleJsonPost(req, res, "skill_create_failed", "创建本地技能失败", (body) => {
+        const result = createSimpleSkill(body);
+        sendJson(res, result.body, result.status);
+      });
     }
     if (method === "POST" && route === "skills/edit-simple-skill") {
-      readJson(req)
-        .then((body) => {
-          const result = editSimpleSkill(body);
-          sendJson(res, result.body, result.status);
-        })
-        .catch(() => sendJson(res, errorPayload("invalid_body", "无效请求体"), 400));
-      return true;
+      return handleJsonPost(req, res, "skill_edit_failed", "编辑本地技能失败", (body) => {
+        const result = editSimpleSkill(body);
+        sendJson(res, result.body, result.status);
+      });
     }
     if (method === "POST" && route === "skills/rename-skill") {
-      readJson(req)
-        .then((body) => {
-          const result = renameSkill(body);
-          sendJson(res, result.body, result.status);
-        })
-        .catch(() => sendJson(res, errorPayload("invalid_body", "无效请求体"), 400));
-      return true;
+      return handleJsonPost(req, res, "skill_rename_failed", "重命名本地技能失败", (body) => {
+        const result = renameSkill(body);
+        sendJson(res, result.body, result.status);
+      });
     }
     if (method === "POST" && route === "skills/duplicate-skill") {
-      readJson(req)
-        .then((body) => {
-          const result = duplicateSkill(body);
-          sendJson(res, result.body, result.status);
-        })
-        .catch(() => sendJson(res, errorPayload("invalid_body", "无效请求体"), 400));
-      return true;
+      return handleJsonPost(req, res, "skill_duplicate_failed", "复制本地技能失败", (body) => {
+        const result = duplicateSkill(body);
+        sendJson(res, result.body, result.status);
+      });
     }
     if ((method === "GET" && /^skills\/[^/]+\/scan-status$/.test(route))
       || (method === "POST" && /^skills\/[^/]+\/refresh-scan$/.test(route))) {

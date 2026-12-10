@@ -41,11 +41,36 @@ const TYPES = {
     favicon: "\u{1F4C4}",
     description: "Editable docs — documents, reports, plans, memos, briefs that people and Claude read and edit together.",
   },
+  design_system: {
+    slug: "23336be2-ea67-47fa-abc1-ead8c645a326",
+    title: "Design System",
+    icon: "Palette",
+    tint: "violet",
+    icon_key: "palette",
+    favicon: "\u{1F3A8}",
+    description: "Reusable design systems: colors, typography, spacing, tokens, and components applied across designs and slides.",
+  },
 };
 
 const TYPE_BY_SLUG = new Map(Object.entries(TYPES).map(([name, type]) => [type.slug, { name, ...type }]));
+const TYPE_ALIASES = new Map([
+  ["design-system", "design_system"],
+  ["designsystem", "design_system"],
+  ["design system", "design_system"],
+  ["design_systems", "design_system"],
+  ["design-systems", "design_system"],
+  ["design systems", "design_system"],
+  ["1e573998-cfe9-4209-be31-18596f11217d", "design_system"], // staging slug
+  ["pages", "docs"],
+  ["doc", "docs"],
+  ["e015270b-7cc2-40a9-b8eb-9fa85bd8d33d", "docs"], // staging slug
+  ["18da19e7-3bf2-4717-b333-9fcd4dd08304", "design"], // staging slug
+  ["5f2af361-2827-4891-afd7-5c5a0d5c7b66", "slides"], // staging slug
+]);
 const DEFAULT_TYPE = "design";
 const MAX_BODY_BYTES = 32 * 1024 * 1024;
+const TYPE_DEFAULTS_FILE = "_type_defaults.json";
+const NO_USER_DEFAULT_NOTE = "This user has chosen to have no default for this type.";
 
 function typeOf(name) {
   return TYPES[name] ? { name, ...TYPES[name] } : { name: DEFAULT_TYPE, ...TYPES[DEFAULT_TYPE] };
@@ -55,7 +80,9 @@ function typeBySlug(slug, fallback = DEFAULT_TYPE) {
   const key = String(slug || "").trim().toLowerCase();
   if (TYPES[key]) return key;
   const hit = TYPE_BY_SLUG.get(key);
-  return hit ? hit.name : fallback;
+  if (hit) return hit.name;
+  const alias = TYPE_ALIASES.get(key);
+  return alias || fallback;
 }
 
 /** 短 id：官方 URL 里 22 位十六进制（uuid 去掉连字符的前 22 位）。 */
@@ -136,6 +163,45 @@ function blankCanvas(title) {
   };
 }
 
+function blankDesignSystemJson(title) {
+  return {
+    v: 1,
+    title: title || "Design System",
+    namespace: String(title || "design-system").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "design-system",
+    tokens: "project/tokens.json",
+  };
+}
+
+function blankDesignSystemTokens(title) {
+  return {
+    name: title || "Design System",
+    color: {
+      themes: [
+        {
+          id: "light",
+          name: "Light",
+          tokens: {
+            background: "#faf9f5",
+            surface: "#ffffff",
+            text: "#1f1e1d",
+            accent: "#b4472e",
+          },
+        },
+      ],
+    },
+  };
+}
+
+/** 从 URL、cart_<uuid> 或裸 id 里提取候选标识，再交给 resolveId 做严格校验。 */
+function normalizeIdCandidate(value) {
+  let raw = String(value || "").trim();
+  if (!raw) return "";
+  const urlMatch = raw.match(/\/(?:code\/(?:artifact|frame)|artifact)\/([0-9A-Za-z_-]{8,64})(?:[/?#]|$)/i);
+  if (urlMatch) raw = urlMatch[1];
+  if (raw.toLowerCase().startsWith("cart_")) raw = raw.slice(5);
+  return raw;
+}
+
 const MIME = {
   ".html": "text/html; charset=utf-8",
   ".js": "text/javascript; charset=utf-8",
@@ -192,7 +258,10 @@ export function createArtifactService({
 
   function names() {
     try {
-      return fs.readdirSync(artifactRoot);
+      return fs
+        .readdirSync(artifactRoot, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory() && /^[0-9a-f-]+$/i.test(entry.name))
+        .map((entry) => entry.name);
     } catch {
       return [];
     }
@@ -358,7 +427,7 @@ export function createArtifactService({
     return { id, url: `${origin}/code/artifact/${id}` };
   }
 
-  /** 追加一个版本；files: [{path, content, content_type, encoding}] */
+  /** 追加一个版本；files: [{path, content, content_type, encoding}] 或从其他作品复制 [{path/as, from_slug/artifact, from_path}] */
   function publishVersion(id, files = [], { title, remove = [] } = {}) {
     const dir = dirOf(id);
     if (!fs.existsSync(dir)) throw new Error(`artifact not found: ${id}`);
@@ -368,9 +437,25 @@ export function createArtifactService({
       writeJson(path.join(dir, "desktop.json"), meta);
     }
     fs.mkdirSync(path.join(dir, "blobs"), { recursive: true });
+    const existingNames = names();
     const entries = [];
     for (const file of files) {
-      const filePath = sanitizeRelPath(file?.path || file?.name || "");
+      if (!file || typeof file !== "object") continue;
+      const fromRef = file.from_slug || file.artifact || "";
+      const fromPathRaw = file.from_path || "";
+      if (fromRef && fromPathRaw) {
+        const srcId = resolveId(existingNames, normalizeIdCandidate(fromRef));
+        const cleanFrom = sanitizeRelPath(fromPathRaw);
+        const destPath = sanitizeRelPath(file.path || file.as || file.name || cleanFrom || "");
+        if (!srcId || !cleanFrom || !destPath) continue;
+        const copied = readFileOf(srcId, cleanFrom);
+        if (!copied) continue;
+        const hash = sha256(copied);
+        fs.writeFileSync(blobPath(id, hash), copied);
+        entries.push([destPath, hash, file.content_type || file.contentType || mimeOf(destPath)]);
+        continue;
+      }
+      const filePath = sanitizeRelPath(file.path || file.name || "");
       if (!filePath) continue;
       const raw = String(file.content ?? file.text ?? "");
       const buffer = file.encoding === "base64" ? Buffer.from(raw, "base64") : Buffer.from(raw, "utf8");
@@ -395,6 +480,7 @@ export function createArtifactService({
     const dir = dirOf(id);
     if (!fs.existsSync(dir)) return false;
     fs.rmSync(dir, { recursive: true, force: true });
+    pruneDefaultsForArtifact(id);
     return true;
   }
 
@@ -404,9 +490,310 @@ export function createArtifactService({
     return entry ? readBlob(id, entry) : null;
   }
 
+  // ── 类型默认项与置顶（Design System 等）────────────────────
+  function typeDefaultsPath() {
+    return path.join(artifactRoot, TYPE_DEFAULTS_FILE);
+  }
+
+  function readTypeDefaultsState() {
+    const raw = readJson(typeDefaultsPath(), null);
+    const orgDefaults = raw && typeof raw.orgDefaults === "object" && raw.orgDefaults ? { ...raw.orgDefaults } : {};
+    const userDefaults = raw && typeof raw.userDefaults === "object" && raw.userDefaults ? { ...raw.userDefaults } : {};
+    const pins = raw && typeof raw.pins === "object" && raw.pins ? { ...raw.pins } : {};
+    return { orgDefaults, userDefaults, pins };
+  }
+
+  function writeTypeDefaultsState(state) {
+    writeJson(typeDefaultsPath(), state);
+  }
+
+  function pruneDefaultsForArtifact(artifactId) {
+    const target = String(artifactId || "").toLowerCase();
+    if (!target) return;
+    const state = readTypeDefaultsState();
+    let dirty = false;
+    for (const [slug, rec] of Object.entries(state.orgDefaults)) {
+      if (String(rec?.artifactSlug || "").toLowerCase() === target) {
+        delete state.orgDefaults[slug];
+        dirty = true;
+      }
+    }
+    for (const [slug, rec] of Object.entries(state.userDefaults)) {
+      if (String(rec?.artifactSlug || "").toLowerCase() === target) {
+        delete state.userDefaults[slug];
+        dirty = true;
+      }
+    }
+    for (const [slug, list] of Object.entries(state.pins)) {
+      if (!Array.isArray(list)) continue;
+      const next = list.filter((rec) => String(rec?.artifactSlug || "").toLowerCase() !== target);
+      if (next.length !== list.length) {
+        if (next.length) state.pins[slug] = next;
+        else delete state.pins[slug];
+        dirty = true;
+      }
+    }
+    if (dirty) writeTypeDefaultsState(state);
+  }
+
+  function typeDefaultRecord(typeName, artifactId, updatedAt, { stale = false } = {}) {
+    const type = typeOf(typeName);
+    const row = rowOf(artifactId);
+    if (!row) return null;
+    return {
+      type: { slug: type.slug, title: type.title },
+      artifact: {
+        slug: row.id,
+        tagged_id: `cart_${row.id}`,
+        title: row.title,
+        read_mode: "org",
+        owner: { kind: "account", account_uuid: LOCAL_ACCOUNT.uuid },
+      },
+      updated_at: updatedAt || row.updated_at || new Date().toISOString(),
+      ...(stale ? { stale: true } : {}),
+    };
+  }
+
+  /** GET /api/frame/types/defaults 的响应形状（见前端 c81a56751 解析器）。 */
+  function getTypeDefaults() {
+    const state = readTypeDefaultsState();
+    const existing = names();
+    const defaults = [];
+    const pins = [];
+    for (const [typeSlug, rec] of Object.entries(state.orgDefaults)) {
+      const typeName = typeBySlug(typeSlug, null);
+      const id = typeName ? resolveId(existing, normalizeIdCandidate(rec?.artifactSlug)) : null;
+      if (!typeName || !id) continue;
+      const item = typeDefaultRecord(typeName, id, rec?.updatedAt);
+      if (item) defaults.push(item);
+    }
+    for (const [typeSlug, list] of Object.entries(state.pins)) {
+      const typeName = typeBySlug(typeSlug, null);
+      if (!typeName || !Array.isArray(list)) continue;
+      for (const rec of list) {
+        const id = resolveId(existing, normalizeIdCandidate(rec?.artifactSlug));
+        if (!id) continue;
+        const item = typeDefaultRecord(typeName, id, rec?.updatedAt, { stale: false });
+        if (item) pins.push(item);
+      }
+    }
+    return {
+      defaults,
+      pins,
+      can_set: true,
+      types: Object.values(TYPES).map((type) => ({ slug: type.slug, title: type.title })),
+    };
+  }
+
+  function setOrgDefault(typeSlugOrName, artifactSlug) {
+    const typeName = typeBySlug(typeSlugOrName, null);
+    if (!typeName) return { ok: false, status: 404, reason: "type_not_found" };
+    const id = resolveId(names(), normalizeIdCandidate(artifactSlug));
+    if (!id) return { ok: false, status: 404, reason: "artifact_not_found" };
+    const meta = metaOf(id);
+    if (normalizedTypeName(meta) !== typeName) return { ok: false, status: 422, reason: "type_mismatch" };
+    const typeSlug = typeOf(typeName).slug;
+    const nowIso = new Date().toISOString();
+    const state = readTypeDefaultsState();
+    state.orgDefaults[typeSlug] = { artifactSlug: id, updatedAt: nowIso };
+    const existingPins = Array.isArray(state.pins[typeSlug]) ? state.pins[typeSlug] : [];
+    if (!existingPins.some((entry) => entry.artifactSlug === id)) {
+      state.pins[typeSlug] = [...existingPins, { artifactSlug: id, updatedAt: nowIso }];
+    }
+    writeTypeDefaultsState(state);
+    return { ok: true, default: id };
+  }
+
+  function clearOrgDefault(typeSlugOrName, artifactSlug = "") {
+    const typeName = typeBySlug(typeSlugOrName, null);
+    if (!typeName) return { ok: false, status: 404, default_cleared: false };
+    const typeSlug = typeOf(typeName).slug;
+    const state = readTypeDefaultsState();
+    const current = state.orgDefaults[typeSlug];
+    if (!current) return { ok: true, default_cleared: false };
+    if (artifactSlug) {
+      const targetId = resolveId(names(), normalizeIdCandidate(artifactSlug)) || normalizeIdCandidate(artifactSlug);
+      if (String(current.artifactSlug).toLowerCase() !== String(targetId).toLowerCase()) {
+        return { ok: true, default_cleared: false };
+      }
+    }
+    delete state.orgDefaults[typeSlug];
+    writeTypeDefaultsState(state);
+    return { ok: true, default_cleared: true };
+  }
+
+  function setUserDefault(typeSlugOrName, artifactSlugOrNone) {
+    const typeName = typeBySlug(typeSlugOrName, null);
+    if (!typeName) return { ok: false, status: 404, reason: "type_not_found" };
+    const typeSlug = typeOf(typeName).slug;
+    const state = readTypeDefaultsState();
+    if (artifactSlugOrNone === null || artifactSlugOrNone === undefined || artifactSlugOrNone === "") {
+      delete state.userDefaults[typeSlug];
+      writeTypeDefaultsState(state);
+      return { ok: true, default: null };
+    }
+    if (String(artifactSlugOrNone).trim().toLowerCase() === "none") {
+      state.userDefaults[typeSlug] = { artifactSlug: "none", updatedAt: new Date().toISOString() };
+      writeTypeDefaultsState(state);
+      return { ok: true, default: "none" };
+    }
+    const id = resolveId(names(), normalizeIdCandidate(artifactSlugOrNone));
+    if (!id) return { ok: false, status: 404, reason: "artifact_not_found" };
+    const meta = metaOf(id);
+    if (normalizedTypeName(meta) !== typeName) return { ok: false, status: 422, reason: "type_mismatch" };
+    state.userDefaults[typeSlug] = { artifactSlug: id, updatedAt: new Date().toISOString() };
+    writeTypeDefaultsState(state);
+    return { ok: true, default: id };
+  }
+
+  function setPin(typeSlugOrName, artifactSlug) {
+    const typeName = typeBySlug(typeSlugOrName, null);
+    if (!typeName) return { ok: false, status: 404, reason: "type_not_found" };
+    const id = resolveId(names(), normalizeIdCandidate(artifactSlug));
+    if (!id) return { ok: false, status: 404, reason: "artifact_not_found" };
+    const typeSlug = typeOf(typeName).slug;
+    const state = readTypeDefaultsState();
+    const list = Array.isArray(state.pins[typeSlug]) ? state.pins[typeSlug] : [];
+    if (!list.some((entry) => entry.artifactSlug === id)) {
+      state.pins[typeSlug] = [...list, { artifactSlug: id, updatedAt: new Date().toISOString() }];
+      writeTypeDefaultsState(state);
+    }
+    return { ok: true };
+  }
+
+  function removePin(typeSlugOrName, artifactSlug) {
+    const typeName = typeBySlug(typeSlugOrName, null);
+    if (!typeName) return { ok: false, status: 404, pin_removed: false, default_cleared: false };
+    const typeSlug = typeOf(typeName).slug;
+    const targetId = resolveId(names(), normalizeIdCandidate(artifactSlug)) || normalizeIdCandidate(artifactSlug);
+    const state = readTypeDefaultsState();
+    const list = Array.isArray(state.pins[typeSlug]) ? state.pins[typeSlug] : [];
+    const next = list.filter((entry) => String(entry.artifactSlug).toLowerCase() !== String(targetId).toLowerCase());
+    const pinRemoved = next.length !== list.length;
+    if (next.length) state.pins[typeSlug] = next;
+    else delete state.pins[typeSlug];
+    let defaultCleared = false;
+    if (state.orgDefaults[typeSlug] && String(state.orgDefaults[typeSlug].artifactSlug).toLowerCase() === String(targetId).toLowerCase()) {
+      delete state.orgDefaults[typeSlug];
+      defaultCleared = true;
+    }
+    if (pinRemoved || defaultCleared) writeTypeDefaultsState(state);
+    return { ok: true, pin_removed: pinRemoved, default_cleared: defaultCleared };
+  }
+
+  /** 某类型的全部实例及默认项/置顶状态（用于底部设计系统选择器与 list_design_systems）。 */
+  function listTypeInstances(typeSlugOrName, { limit = 200, search = "" } = {}) {
+    const typeName = typeBySlug(typeSlugOrName, null);
+    if (!typeName) {
+      return { instances: [], default: null, org_default: null, user_default: null, defaults: null, pins: [], user_declined_default: false };
+    }
+    const type = typeOf(typeName);
+    const state = readTypeDefaultsState();
+    const existing = names();
+    const orgDefaultRaw = state.orgDefaults[type.slug]?.artifactSlug || null;
+    const orgDefaultId = orgDefaultRaw ? resolveId(existing, normalizeIdCandidate(orgDefaultRaw)) : null;
+    const userDefaultRaw = state.userDefaults[type.slug]?.artifactSlug || null;
+    const userDeclined = userDefaultRaw === "none";
+    const userDefaultId = userDefaultRaw && !userDeclined ? resolveId(existing, normalizeIdCandidate(userDefaultRaw)) : null;
+    const pinSet = new Set(
+      (Array.isArray(state.pins[type.slug]) ? state.pins[type.slug] : [])
+        .map((entry) => resolveId(existing, normalizeIdCandidate(entry?.artifactSlug)))
+        .filter(Boolean),
+    );
+    const effectiveDefaultId = userDefaultId || (!userDeclined ? orgDefaultId : null);
+    const needle = String(search || "").trim().toLowerCase();
+    let rows = listArtifacts().filter((row) => row.type_slug.toLowerCase() === type.slug.toLowerCase());
+    if (needle) rows = rows.filter((row) => String(row.title || "").toLowerCase().includes(needle));
+    const instances = rows.map((row) => ({
+      ...row,
+      slug: row.id,
+      name: row.title,
+      url: row.open_url,
+      owner: { kind: "account", account_uuid: LOCAL_ACCOUNT.uuid, email_address: LOCAL_ACCOUNT.email },
+      read_mode: "org",
+      is_default: row.id === effectiveDefaultId,
+      is_org_default: row.id === orgDefaultId,
+      is_user_default: row.id === userDefaultId,
+      is_org_default_off: row.id === orgDefaultId && userDeclined,
+      pinned: pinSet.has(row.id),
+    }));
+    instances.sort(
+      (a, b) =>
+        Number(b.is_default) - Number(a.is_default) ||
+        Number(b.is_org_default) - Number(a.is_org_default) ||
+        Number(b.pinned) - Number(a.pinned) ||
+        String(b.sort_time || "").localeCompare(String(a.sort_time || "")),
+    );
+    const capped = instances.slice(0, Math.min(Math.max(Number(limit) || 200, 1), 500));
+    return {
+      instances: capped,
+      default: effectiveDefaultId,
+      org_default: orgDefaultId,
+      user_default: userDefaultId,
+      defaults: { org: orgDefaultId, user: userDefaultId },
+      pins: [...pinSet],
+      user_declined_default: userDeclined,
+    };
+  }
+
   // ── 文档 / 模板 / 内置 frame 运行时 ─────────────────────────
   function normalizedTypeName(meta) {
-    return meta?.type === "slides" ? "slides" : meta?.type === "docs" ? "docs" : "design";
+    return typeBySlug(meta?.type, DEFAULT_TYPE);
+  }
+
+  /** 本机 app.asar 不含 design_system 前端应用时，提供自包含的设计系统预览页。 */
+  function designSystemViewerHtml(id) {
+    const meta = metaOf(id);
+    const { latest } = latestOf(id);
+    const title = escapeHtml(meta.title || "Design System");
+    const files = (latest?.files || []).filter((entry) => String(entry[0]).startsWith("project/"));
+    const swatches = [];
+    const tokensBuf = readFileOf(id, "project/tokens.json");
+    if (tokensBuf) {
+      try {
+        const parsed = JSON.parse(tokensBuf.toString("utf8"));
+        const walk = (obj, prefix = "") => {
+          if (!obj || typeof obj !== "object") return;
+          for (const [k, v] of Object.entries(obj)) {
+            const label = prefix ? `${prefix}.${k}` : k;
+            if (typeof v === "string" && /^#(?:[0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(v.trim())) {
+              swatches.push({ name: label, color: v.trim() });
+            } else if (v && typeof v === "object") {
+              walk(v, label);
+            }
+          }
+        };
+        walk(parsed);
+      } catch {}
+    }
+    const tokensCssBuf = readFileOf(id, "project/tokens.css");
+    if (!swatches.length && tokensCssBuf) {
+      const css = tokensCssBuf.toString("utf8");
+      for (const m of css.matchAll(/(--[a-z0-9_-]+)\s*:\s*(#[0-9a-f]{3,8})\b/gi)) {
+        swatches.push({ name: m[1], color: m[2] });
+        if (swatches.length >= 24) break;
+      }
+    }
+    const swatchHtml = swatches.length
+      ? `<section class="block"><h2>Colors &amp; Tokens</h2><div class="grid">${swatches
+          .slice(0, 24)
+          .map(
+            (s) =>
+              `<div class="swatch"><span class="chip" style="background:${escapeHtml(s.color)}"></span><div class="meta"><strong>${escapeHtml(s.name)}</strong><code>${escapeHtml(s.color)}</code></div></div>`,
+          )
+          .join("")}</div></section>`
+      : "";
+    const fileListHtml = files.length
+      ? `<section class="block"><h2>Files (${files.length})</h2><ul>${files
+          .map((entry) => `<li><code>${escapeHtml(entry[0])}</code></li>`)
+          .join("")}</ul></section>`
+      : `<section class="block"><p class="muted">暂无文件。可通过对话或 Artifacts MCP 发布 <code>project/tokens.json</code>、<code>project/tokens.css</code> 或组件文件。</p></section>`;
+    return `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${title}</title><style>
+:root{color-scheme:light dark}body{margin:0;padding:32px 24px;background:#faf9f5;color:#1f1e1d;font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}@media(prefers-color-scheme:dark){body{background:#1c1b19;color:#f0ece4}}
+main{max-width:780px;margin:0 auto}h1{font-size:22px;margin:0 0 6px}.sub{opacity:.7;margin:0 0 24px;font-size:13px}.block{margin-top:20px;padding:18px;border:1px solid rgba(128,128,128,.22);border-radius:14px;background:color-mix(in srgb,currentColor 3%,transparent)}
+h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margin:0 0 12px}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:10px}.swatch{display:flex;align-items:center;gap:10px;padding:8px;border-radius:10px;border:1px solid rgba(128,128,128,.18)}
+.chip{width:28px;height:28px;border-radius:8px;flex:none;border:1px solid rgba(128,128,128,.25)}.meta{min-width:0;display:flex;flex-direction:column}strong{font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}code{font-size:11px;opacity:.78}ul{margin:0;padding-left:18px}.muted{opacity:.72;margin:0}
+</style></head><body><main><h1>${title}</h1><p class="sub">Local Design System · <code>${escapeHtml(id)}</code></p>${swatchHtml}${fileListHtml}</main></body></html>`;
   }
 
   function templateFor(typeName) {
@@ -418,6 +805,7 @@ export function createArtifactService({
     const doc = templateFor(typeName);
     if (doc?.ver) return doc.ver;
     if (frameAssets?.readTypeManifest?.(typeName)) return `local-${typeName}`;
+    if (typeName === "design_system") return "local-design_system";
     return "v1";
   }
 
@@ -434,13 +822,23 @@ export function createArtifactService({
     const typeName = normalizedTypeName(meta);
     if (!manifest || typeof manifest !== "object") {
       const asarFiles = frameAssets?.listTypeFiles?.(typeName) || [];
-      if (!asarFiles.length) return null;
-      manifest = { files: {} };
-      for (const f of asarFiles) {
-        manifest.files[f.path] = {
-          size: f.size,
-          contentType: f.contentType,
+      if (asarFiles.length) {
+        manifest = { files: {} };
+        for (const f of asarFiles) {
+          manifest.files[f.path] = {
+            size: f.size,
+            contentType: f.contentType,
+          };
+        }
+      } else if (typeName === "design_system") {
+        const viewerBuf = Buffer.from(designSystemViewerHtml(id), "utf8");
+        manifest = {
+          files: {
+            "index.html": { sha256: sha256(viewerBuf), size: viewerBuf.length, contentType: "text/html; charset=utf-8" },
+          },
         };
+      } else {
+        return null;
       }
     }
     if (!manifest.files || typeof manifest.files !== "object") manifest.files = {};
@@ -471,6 +869,19 @@ export function createArtifactService({
         };
       }
     }
+    // 空白 design_system：提供最小 tokens/metadata 文件。
+    if (!project.length && typeName === "design_system") {
+      for (const [name, buffer] of [
+        ["project/design-system.json", Buffer.from(JSON.stringify(blankDesignSystemJson(meta.title)), "utf8")],
+        ["project/tokens.json", Buffer.from(JSON.stringify(blankDesignSystemTokens(meta.title)), "utf8")],
+      ]) {
+        manifest.files[name] = {
+          sha256: sha256(buffer),
+          size: buffer.length,
+          contentType: "application/json",
+        };
+      }
+    }
     return manifest;
   }
 
@@ -481,13 +892,16 @@ export function createArtifactService({
     const type = typeOf(typeName);
     const template = templateFor(typeName);
     const asarManifest = frameAssets?.readTypeManifest?.(typeName) || null;
-    const baseFiles = template?.files
-      ? [...template.files]
-      : (frameAssets?.listTypeFiles?.(typeName) || []).map((f) => ({
-          path: f.path,
-          size: f.size,
-          contentType: f.contentType,
-        }));
+    const asarBaseFiles = (frameAssets?.listTypeFiles?.(typeName) || []).map((f) => ({
+      path: f.path,
+      size: f.size,
+      contentType: f.contentType,
+    }));
+    const fallbackFiles =
+      !template && !asarBaseFiles.length && typeName === "design_system"
+        ? [{ path: "index.html", size: Buffer.byteLength(designSystemViewerHtml(id), "utf8"), contentType: "text/html; charset=utf-8" }]
+        : asarBaseFiles;
+    const baseFiles = template?.files ? [...template.files] : fallbackFiles;
     const doc = template
       ? { ...template }
       : {
@@ -621,33 +1035,91 @@ export function createArtifactService({
       });
       return true;
     }
+    if (method === "GET" && p === "/api/frame/types/defaults") {
+      json(res, getTypeDefaults());
+      return true;
+    }
     if (method === "GET" && /^\/api\/frame\/types\/[^/]+\/instances$/.test(p)) {
-      const slug = p.split("/")[4];
-      const typeName = typeBySlug(slug, null);
-      const instances = typeName ? listArtifacts().filter((row) => row.type_slug === slug) : [];
-      json(res, { instances, default: null, defaults: null });
+      const slug = decodeURIComponent(p.split("/")[4]);
+      const limit = Math.min(Math.max(Number(q.get("limit")) || 200, 1), 500);
+      const search = q.get("q") || "";
+      json(res, listTypeInstances(slug, { limit, search }));
       return true;
     }
     if (method === "POST" && /^\/api\/frame\/types\/[^/]+\/create$/.test(p)) {
-      const slug = p.split("/")[4];
+      const slug = decodeURIComponent(p.split("/")[4]);
       readBody(req).then((raw) => {
         let title = "";
         try {
           const parsed = JSON.parse(raw);
           if (parsed && typeof parsed.title === "string") title = parsed.title;
         } catch {}
-        const { id } = createArtifact(slug, title);
-        json(res, { slug: id, id, url: `${origin}/code/artifact/${id}` });
+        const typeName = typeBySlug(slug);
+        const { id } = createArtifact(typeName, title);
+        json(res, { slug: id, id, url: `${origin}/code/artifact/${id}`, type_slug: typeOf(typeName).slug });
       });
       return true;
     }
     if (/^\/api\/frame\/types\/[^/]+\/default\/org$/.test(p)) {
+      const typeSlug = decodeURIComponent(p.split("/")[4]);
+      if (method === "DELETE") {
+        const result = clearOrgDefault(typeSlug, q.get("artifact") || "");
+        json(res, result, result.ok ? 200 : result.status || 404);
+        return true;
+      }
+      if (method === "PUT" || method === "POST") {
+        readBody(req).then((raw) => {
+          let artifactSlug = "";
+          try {
+            const parsed = JSON.parse(raw);
+            artifactSlug = parsed?.artifact_slug || parsed?.slug || parsed?.id || "";
+          } catch {}
+          if (!artifactSlug) return json(res, clearOrgDefault(typeSlug));
+          const result = setOrgDefault(typeSlug, artifactSlug);
+          json(res, result, result.ok ? 200 : result.status || 400);
+        });
+        return true;
+      }
+      json(res, { ok: true });
+      return true;
+    }
+    if (/^\/api\/frame\/types\/[^/]+\/default\/user$/.test(p)) {
+      const typeSlug = decodeURIComponent(p.split("/")[4]);
+      if (method === "DELETE") {
+        const result = setUserDefault(typeSlug, null);
+        json(res, { ok: result.ok, default_cleared: result.ok }, result.ok ? 200 : result.status || 404);
+        return true;
+      }
+      if (method === "PUT" || method === "POST") {
+        readBody(req).then((raw) => {
+          let artifactSlug = null;
+          try {
+            const parsed = JSON.parse(raw);
+            artifactSlug = parsed?.artifact_slug ?? parsed?.slug ?? parsed?.id ?? null;
+          } catch {}
+          const result = setUserDefault(typeSlug, artifactSlug);
+          json(res, result, result.ok ? 200 : result.status || 400);
+        });
+        return true;
+      }
       json(res, { ok: true });
       return true;
     }
     if (/^\/api\/frame\/types\/[^/]+\/pins\/[^/]+$/.test(p)) {
-      if (method === "DELETE") json(res, { default_cleared: false });
-      else json(res, { ok: true });
+      const parts = p.split("/");
+      const typeSlug = decodeURIComponent(parts[4]);
+      const artifactSlug = decodeURIComponent(parts[6]);
+      if (method === "DELETE") {
+        const result = removePin(typeSlug, artifactSlug);
+        json(res, result, result.ok ? 200 : result.status || 404);
+      } else {
+        const result = setPin(typeSlug, artifactSlug);
+        json(res, result, result.ok ? 200 : result.status || 404);
+      }
+      return true;
+    }
+    if (method === "GET" && p === "/api/frame/invites/org/enabled") {
+      json(res, { enabled: true, stop_leaves_folder: false });
       return true;
     }
     if (method === "GET" && p === "/api/frame/folders") {
@@ -661,22 +1133,50 @@ export function createArtifactService({
       });
       return true;
     }
+    if (method === "GET" && p === "/api/frame/artifacts/by-session") {
+      json(res, { artifacts: listArtifacts() });
+      return true;
+    }
     if (method === "GET" && p === "/api/frame/artifacts") {
       const rel = RELS.has(q.get("rel")) ? q.get("rel") : "mine";
       const search = (q.get("q") || "").toLowerCase();
       const type = q.get("type");
+      const idsParam = q.get("ids");
+      const limitParam = Number(q.get("limit"));
       const excludeEmpty = q.get("empty") === "exclude";
       const softDeleted = q.get("soft_deleted");
       let rows = listArtifacts();
       if (rel === "favorited") rows = rows.filter((row) => row.starred);
       else if (rel !== "all") rows = rows.filter((row) => row.rel === rel);
+      if (idsParam) {
+        const existing = names();
+        const wantedIds = new Set(
+          idsParam
+            .split(",")
+            .map((s) => resolveId(existing, normalizeIdCandidate(s)))
+            .filter(Boolean)
+            .map((id) => id.toLowerCase()),
+        );
+        rows = rows.filter((row) => wantedIds.has(String(row.id).toLowerCase()));
+      }
       if (type) {
-        const wanted = new Set(type.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean));
+        const wanted = new Set(
+          type
+            .split(",")
+            .map((s) => {
+              const resolved = typeBySlug(s, null);
+              return resolved ? typeOf(resolved).slug.toLowerCase() : s.trim().toLowerCase();
+            })
+            .filter(Boolean),
+        );
         rows = rows.filter((row) => wanted.has(String(row.type_slug).toLowerCase()));
       }
       if (search) rows = rows.filter((row) => String(row.title || "").toLowerCase().includes(search));
       if (excludeEmpty) rows = rows.filter((row) => !row.empty);
       if (softDeleted === "false") rows = rows.filter((row) => !row.soft_deleted);
+      if (Number.isFinite(limitParam) && limitParam > 0) {
+        rows = rows.slice(0, Math.min(Math.trunc(limitParam), 500));
+      }
       json(res, { artifacts: rows, withheld: { kinds: [] } });
       return true;
     }
@@ -688,7 +1188,15 @@ export function createArtifactService({
       let rows = listArtifacts();
       if (rel === "shared") rows = rows.filter((row) => row.rel === "shared");
       if (type) {
-        const wanted = new Set(type.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean));
+        const wanted = new Set(
+          type
+            .split(",")
+            .map((s) => {
+              const resolved = typeBySlug(s, null);
+              return resolved ? typeOf(resolved).slug.toLowerCase() : s.trim().toLowerCase();
+            })
+            .filter(Boolean),
+        );
         rows = rows.filter((row) => wanted.has(String(row.type_slug).toLowerCase()));
       }
       if (search) rows = rows.filter((row) => String(row.title || "").toLowerCase().includes(search));
@@ -713,6 +1221,14 @@ export function createArtifactService({
     }
 
     const notFound = () => json(res, { error: { type: "not_found_error" } }, 404);
+    const versionsMatch = p.match(/^\/api\/frame\/versions\/([0-9A-Za-z_-]{8,64})$/);
+    if (method === "GET" && versionsMatch) {
+      const id = resolveId(names(), versionsMatch[1]);
+      if (!id) return notFound(), true;
+      const { versions } = versionsOf(id);
+      json(res, { versions });
+      return true;
+    }
     const retitle = p.match(/^\/api\/frame\/retitle\/([0-9A-Za-z_-]{8,64})$/);
     if (method === "POST" && retitle) {
       const id = resolveId(names(), retitle[1]);
@@ -768,6 +1284,10 @@ export function createArtifactService({
     }
     if (/^\/api\/frame\/perm\/[^/]+\/compartment$/.test(p) || /^\/api\/frame\/share-key\/[^/]+\/rotate$/.test(p)) {
       readBody(req).then(() => json(res, { share_key: crypto.randomUUID() }));
+      return true;
+    }
+    if (/^\/api\/frame\/perm\/[^/]+\/(listing|org)$/.test(p)) {
+      readBody(req).then(() => json(res, { ok: true }));
       return true;
     }
     if (/^\/api\/frame\/perm\/[^/]+$/.test(p)) {
@@ -956,11 +1476,22 @@ export function createArtifactService({
             return send(res, 200, "text/html; charset=utf-8", blankBoardHtml()), true;
           }
         }
+        if (!hasProject && typeName === "design_system") {
+          if (clean === "project/design-system.json") {
+            return send(res, 200, "application/json; charset=utf-8", JSON.stringify(blankDesignSystemJson(meta.title))), true;
+          }
+          if (clean === "project/tokens.json") {
+            return send(res, 200, "application/json; charset=utf-8", JSON.stringify(blankDesignSystemTokens(meta.title))), true;
+          }
+        }
         return json(res, { error: "not_found" }, 404), true;
       }
       if (frameRoot && sendSafeDiskFile(res, path.join(frameRoot, "runtime", effective), rest)) return true;
       const typeFile = frameAssets?.readTypeFile?.(typeName, rest);
       if (typeFile) return send(res, 200, typeFile.contentType, typeFile.body), true;
+      if (typeName === "design_system" && rest === "index.html") {
+        return send(res, 200, "text/html; charset=utf-8", designSystemViewerHtml(id)), true;
+      }
       return json(res, { error: "not_found" }, 404), true;
     }
     return json(res, { error: "not_found" }, 404), true;
@@ -1017,6 +1548,7 @@ export function createArtifactService({
       return Buffer.from(previewBridge(id, meta), "utf8");
     }
     if (raw) return raw;
+    if (normalizedTypeName(meta) === "design_system") return Buffer.from(designSystemViewerHtml(id), "utf8");
     if (!meta.type || meta.type === "design") return Buffer.from(blankBoardHtml(), "utf8");
     return null;
   }
@@ -1060,7 +1592,7 @@ a{display:inline-block;padding:9px 16px;border-radius:10px;background:#b4472e;co
   const TOOLS = [
     {
       name: "create_from_type",
-      description: "Create a new artifact from a type. Pass the type slug (Design or Slides) and a title.",
+      description: "Create a new artifact from a type. Pass the type slug (Design, Slides, Docs, or Design System) and a title.",
       inputSchema: {
         type: "object",
         properties: { type_slug: { type: "string" }, title: { type: "string" } },
@@ -1078,7 +1610,7 @@ a{display:inline-block;padding:9px 16px;border-radius:10px;background:#b4472e;co
     },
     {
       name: "publish_version",
-      description: "Publish a new version of an artifact with files. Each file is {path, content, content_type?, encoding?}; text by default, base64 when encoding is 'base64'. Use paths like project/index.html or project/canvas.json.",
+      description: "Publish a new version of an artifact with files. Each file is {path, content, content_type?, encoding?} (text by default, base64 when encoding is 'base64'), or {path, from_slug, from_path} to copy a file from another artifact such as a design system. Use paths like project/index.html, project/canvas.json, project/tokens.json, or project/tokens.css.",
       inputSchema: {
         type: "object",
         properties: {
@@ -1088,8 +1620,15 @@ a{display:inline-block;padding:9px 16px;border-radius:10px;background:#b4472e;co
             type: "array",
             items: {
               type: "object",
-              properties: { path: { type: "string" }, content: { type: "string" }, content_type: { type: "string" }, encoding: { type: "string" } },
-              required: ["path", "content"],
+              properties: {
+                path: { type: "string" },
+                content: { type: "string" },
+                content_type: { type: "string" },
+                encoding: { type: "string" },
+                from_slug: { type: "string" },
+                from_path: { type: "string" },
+              },
+              required: ["path"],
             },
           },
           remove: { type: "array", items: { type: "string" } },
@@ -1099,8 +1638,27 @@ a{display:inline-block;padding:9px 16px;border-radius:10px;background:#b4472e;co
     },
     {
       name: "list_artifacts",
-      description: "List the user's local artifacts.",
+      description: "List the user's local artifacts. Optionally pass type (e.g. 'Design', 'Slides', 'Docs', 'Design System', or a type slug) to filter.",
+      inputSchema: {
+        type: "object",
+        properties: { type: { type: "string" } },
+      },
+    },
+    {
+      name: "list_design_systems",
+      description: "List local design systems, with the default design system first (marked with default: 'user' or 'org').",
       inputSchema: { type: "object", properties: {} },
+    },
+    {
+      name: "set_default_design_system",
+      description: "Set or clear the default design system. Pass slug (artifact id, 'none' to opt out of org default, or null to clear) and optional scope ('user' or 'org').",
+      inputSchema: {
+        type: "object",
+        properties: {
+          slug: { type: ["string", "null"] },
+          scope: { type: "string", enum: ["user", "org"] },
+        },
+      },
     },
     {
       name: "get_artifact",
@@ -1133,7 +1691,7 @@ a{display:inline-block;padding:9px 16px;border-radius:10px;background:#b4472e;co
     },
     {
       name: "guide",
-      description: "How to author artifacts here: design/slides artifacts are frame apps. Write project/ files and publish a version; keep each artifact self-contained.",
+      description: "How to author artifacts here: design/slides/design_system artifacts are typed frames. Write project/ files and publish a version; keep each artifact self-contained.",
       inputSchema: { type: "object", properties: {}, additionalProperties: false },
     },
   ];
@@ -1142,9 +1700,29 @@ a{display:inline-block;padding:9px 16px;border-radius:10px;background:#b4472e;co
     return { content: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) }], ...(isError ? { isError: true } : {}) };
   }
 
+  function listDesignSystemsPayload() {
+    const data = listTypeInstances("design_system");
+    const artifacts = data.instances.map((row) => ({
+      slug: row.id,
+      title: row.title,
+      url: row.open_url,
+      type_slug: row.type_slug,
+      updated_at: row.updated_at,
+      ...(row.is_default ? { default: row.is_user_default ? "user" : "org" } : {}),
+      is_org_default: row.is_org_default,
+      is_user_default: row.is_user_default,
+      pinned: row.pinned,
+    }));
+    return {
+      artifacts,
+      ...(data.user_declined_default && artifacts.length > 0 ? { note: NO_USER_DEFAULT_NOTE } : {}),
+    };
+  }
+
   function callTool(name, args = {}) {
     const requireId = (key = "slug") => {
-      const id = resolveId(names(), args[key] || args.id || args.artifact_slug);
+      const candidate = normalizeIdCandidate(args[key] || args.id || args.artifact_slug);
+      const id = resolveId(names(), candidate);
       if (!id) throw new Error(`artifact not found: ${args[key] || args.id || args.artifact_slug || ""}`);
       return id;
     };
@@ -1162,8 +1740,29 @@ a{display:inline-block;padding:9px 16px;border-radius:10px;background:#b4472e;co
         const result = publishVersion(id, Array.isArray(args.files) ? args.files : [], { title: args.title, remove: args.remove });
         return toolResult(result);
       }
-      case "list_artifacts":
+      case "list_artifacts": {
+        if (args.type) {
+          const resolvedType = typeBySlug(args.type, null);
+          if (resolvedType === "design_system") return toolResult(listDesignSystemsPayload());
+          if (!resolvedType) return toolResult([]);
+          const targetSlug = typeOf(resolvedType).slug.toLowerCase();
+          return toolResult(listArtifacts().filter((row) => row.type_slug.toLowerCase() === targetSlug));
+        }
         return toolResult(listArtifacts());
+      }
+      case "list_design_systems":
+        return toolResult(listDesignSystemsPayload());
+      case "set_default_design_system": {
+        const scope = args.scope === "org" ? "org" : "user";
+        const slug = args.slug ?? args.artifact_slug ?? null;
+        const result =
+          scope === "org"
+            ? slug
+              ? setOrgDefault("design_system", slug)
+              : clearOrgDefault("design_system")
+            : setUserDefault("design_system", slug);
+        return toolResult(result, !result.ok);
+      }
       case "list_types":
         return toolResult(Object.entries(TYPES).map(([name, type]) => ({ name, ...type })));
       case "get_artifact": {
@@ -1187,10 +1786,12 @@ a{display:inline-block;padding:9px 16px;border-radius:10px;background:#b4472e;co
       }
       case "guide":
         return toolResult(
-          "Artifacts on this machine are typed frames. create_from_type picks a type (Design/Slides); " +
-          "publish_version sends the files of the new version (project/*). Design artifacts read project/canvas.json " +
-          "and project/<board>.dc.html; slides read project/deck.json and project/slide-*.html. Keep everything " +
-          "self-contained, then tell the user what you built and that it opens in the Artifact panel.",
+          "Artifacts on this machine are typed frames. create_from_type picks a type (Design/Slides/Docs/Design System); " +
+          "list_design_systems lists available design systems (with the default marked); " +
+          "publish_version sends the files of the new version (project/*) and can copy design system files via {path, from_slug, from_path}. " +
+          "Design artifacts read project/canvas.json and project/<board>.dc.html; slides read project/deck.json and project/slide-*.html; " +
+          "design systems store project/design-system.json, project/tokens.json, project/tokens.css and component files. " +
+          "Keep everything self-contained, then tell the user what you built and that it opens in the Artifact panel.",
         );
       default:
         return toolResult(`unknown tool: ${name}`, true);
@@ -1235,7 +1836,20 @@ a{display:inline-block;padding:9px 16px;border-radius:10px;background:#b4472e;co
 
   /** 聊天链路给上游模型的 tools 数组（名字对齐官方 MCP 前缀）。 */
   function chatTools() {
-    return TOOLS.filter((tool) => ["create_from_type", "publish_version", "list_artifacts", "list_types", "get_artifact", "read_file", "delete_artifact"].includes(tool.name)).map((tool) => ({
+    return TOOLS.filter((tool) =>
+      [
+        "create_from_type",
+        "publish_version",
+        "list_artifacts",
+        "list_design_systems",
+        "set_default_design_system",
+        "list_types",
+        "get_artifact",
+        "list_files",
+        "read_file",
+        "delete_artifact",
+      ].includes(tool.name),
+    ).map((tool) => ({
       name: `mcp__claude-artifacts__${tool.name}`,
       description: tool.description,
       input_schema: tool.inputSchema,
@@ -1256,7 +1870,14 @@ a{display:inline-block;padding:9px 16px;border-radius:10px;background:#b4472e;co
     let artifact = null;
     try {
       const value = JSON.parse(text);
-      if (value && value.slug && bare !== "list_artifacts" && bare !== "list_types") {
+      if (
+        value &&
+        value.slug &&
+        bare !== "list_artifacts" &&
+        bare !== "list_design_systems" &&
+        bare !== "list_types" &&
+        bare !== "set_default_design_system"
+      ) {
         artifact = { id: value.slug, url: value.url || `${origin}/code/artifact/${value.slug}` };
       }
     } catch {}
@@ -1266,6 +1887,13 @@ a{display:inline-block;padding:9px 16px;border-radius:10px;background:#b4472e;co
   return {
     artifacts: {
       listArtifacts,
+      listTypeInstances,
+      getTypeDefaults,
+      setOrgDefault,
+      clearOrgDefault,
+      setUserDefault,
+      setPin,
+      removePin,
       createArtifact,
       publishVersion,
       deleteArtifact,
