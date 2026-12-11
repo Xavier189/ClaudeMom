@@ -747,6 +747,47 @@ test("loadCoworkSystemPrompt extracts the cowork prompt from app.asar", () => {
         "</application_details>",
       ].join("\n"),
     );
+
+    // Claude Desktop 19.x splits constant string fragments into a sibling Vite chunk under .vite/build/
+    writeAsar(dir, {
+      ".vite/build/index.chunk-strings.js": [
+        '(function(exports){"use strict";try{var e=typeof window<"u"?window:globalThis}catch{}',
+        'var e="First \\"quoted\\" note.",t=`Second line\\nwith \\`tick\\`.`;exports.n=e,exports.t=t;',
+        "})(exports);",
+      ].join(""),
+      ".vite/build/index.chunk-prompt.js": [
+        '(function(exports,require){"use strict";const e=require("./index.chunk-helper.js"),t=require("./index.chunk-strings.js");',
+        'var r=`<application_details>\\nClaude is operating as an agent inside the Claude desktop app.\\n\\n${t.n}\\n\\n${t.t}\\n</application_details>`;',
+        "})(exports,require);",
+      ].join(""),
+    }, "app.asar");
+    assert.equal(
+      loadCoworkSystemPrompt(dir),
+      [
+        "<application_details>",
+        "Claude is operating as an agent inside the Claude desktop app.",
+        "",
+        'First "quoted" note.',
+        "",
+        "Second line",
+        "with `tick`.",
+        "</application_details>",
+      ].join("\n"),
+    );
+
+    // Unresolvable export, dynamic expression, and parent traversal fail closed
+    for (const badPrompt of [
+      'const t=require("./index.chunk-strings.js");var r=`<application_details>\\nClaude is operating as an agent inside the Claude desktop app. ${t.missing}`;',
+      'const t=require("../outside.js");var r=`<application_details>\\nClaude is operating as an agent inside the Claude desktop app. ${t.n}`;',
+      'var r=`<application_details>\\nClaude is operating as an agent inside the Claude desktop app. ${process.env.HOME}`;',
+    ]) {
+      writeAsar(dir, {
+        "outside.js": 'exports.n="escape";',
+        ".vite/build/index.chunk-strings.js": 'var e="ok";exports.n=e;',
+        ".vite/build/index.chunk-prompt.js": badPrompt,
+      }, "app.asar");
+      assert.equal(loadCoworkSystemPrompt(dir), "");
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -2551,9 +2592,9 @@ test("free-tier recorded templates unlock local user access features and v6 desk
       "2486083521", "36693946", "2461748452",
       "4219913589", "2812812313", "1463346175",
       "3035426859", "3596818853", "34744562",
-      "613003975",
+      "613003975", "510851244",
       "714014285", "66187241", "1412563253",
-      "1129419822", "478602036", "1192160640", "2487484738",
+      "478602036", "1192160640", "2487484738",
       "2371478310",
       "162211072", "2120747855", "3531779070",
     ]) {
@@ -3865,9 +3906,11 @@ test("managed desktop features unlock Quick Write, Watch Record, Simulator, Arti
     assert.match(f["982984741"].value.model, /^[a-z0-9.-]{1,64}$/);
     assert.equal(f["1366886390"], undefined);
     // Simulator (iOS + Android + logs/clipboard/editor)
-    for (const id of ["3577536076", "1403324732", "3608536666", "2852146080", "1110694084", "3892734450", "2784298314", "1328180239", "596004596", "705531665", "114137935"]) {
+    for (const id of ["3577536076", "1403324732", "3608536666", "2852146080", "1110694084", "3892734450", "2784298314", "1328180239", "596004596", "705531665", "114137935", "1304447983", "3182074789"]) {
       assert.equal(f[id].value, true, `simulator flag ${id} should be on`);
     }
+    assert.equal(f["1129419822"], undefined, "retired gate 1129419822 stays omitted");
+    assert.equal(f["510851244"].value, true, "async gitStatus.listNewFiles gate 510851244 stays on");
     // ArtifactApps tiers 1-3
     for (const id of ["2701212339", "3983690295", "3574866070"]) {
       assert.equal(f[id].value, true, `artifactApps flag ${id} should be on`);

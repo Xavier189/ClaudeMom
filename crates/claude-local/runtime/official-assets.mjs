@@ -228,27 +228,263 @@ function normalizeMember(pathname) {
 const COWORK_PROMPT_ANCHOR = Buffer.from("`<application_details>\\nClaude is operating as an agent inside the Claude desktop app.");
 const MAX_APP_ARCHIVE_BYTES = 512 * 1024 * 1024;
 const MAX_PROMPT_BYTES = 256 * 1024;
+const MAX_PROMPT_CHUNK_BYTES = 16 * 1024 * 1024;
+const MAX_STRING_CHUNK_BYTES = 1024 * 1024;
+const MAX_PROMPT_INTERPOLATIONS = 32;
 const TEMPLATE_ESCAPES = { n: "\n", r: "\r", t: "\t", b: "\b", f: "\f", v: "\v", "\\": "\\", "`": "`", "$": "$", "\n": "", "\r": "", "\r\n": "" };
+const STRING_ESCAPES = { ...TEMPLATE_ESCAPES, "'": "'", '"': '"' };
+const IDENT_START = /[A-Za-z_$]/;
+const IDENT_PART = /[\w$]/;
 
-function decodePromptLiteral(source) {
+function decodeEscape(token, braced, fixed, byte, table) {
+  const hex = braced ?? fixed ?? byte;
+  if (hex) {
+    const codePoint = Number.parseInt(hex, 16);
+    if (!Number.isFinite(codePoint) || codePoint > 0x10ffff) return null;
+    return String.fromCodePoint(codePoint);
+  }
+  const escaped = token.slice(1);
+  return Object.hasOwn(table, escaped) ? table[escaped] : null;
+}
+
+function decodeJsStringLiteral(source, contentStart, quote) {
   const parts = [];
-  let position = 0;
-  for (const match of source.matchAll(/`|\$\{|\\(?:u\{([\da-fA-F]{1,6})\}|u([\da-fA-F]{4})|x([\da-fA-F]{2})|\r\n|[\s\S])/g)) {
+  const pattern = quote === "`"
+    ? /`|\$\{|\\(?:u\{([\da-fA-F]{1,6})\}|u([\da-fA-F]{4})|x([\da-fA-F]{2})|\r\n|[\s\S])/g
+    : quote === '"'
+      ? /"|\\(?:u\{([\da-fA-F]{1,6})\}|u([\da-fA-F]{4})|x([\da-fA-F]{2})|\r\n|[\s\S])/g
+      : /'|\\(?:u\{([\da-fA-F]{1,6})\}|u([\da-fA-F]{4})|x([\da-fA-F]{2})|\r\n|[\s\S])/g;
+  let position = contentStart;
+  pattern.lastIndex = contentStart;
+  let match;
+  while ((match = pattern.exec(source)) !== null) {
     parts.push(source.slice(position, match.index));
     const [token, braced, fixed, byte] = match;
-    if (token === "`") return parts.join("").trim();
-    if (token === "${") return "";
-    const hex = braced ?? fixed ?? byte;
-    if (hex) {
-      parts.push(String.fromCodePoint(parseInt(hex, 16)));
-    } else {
-      const escaped = token.slice(1);
-      if (!Object.hasOwn(TEMPLATE_ESCAPES, escaped)) return "";
-      parts.push(TEMPLATE_ESCAPES[escaped]);
+    if (token === quote) return { value: parts.join(""), end: pattern.lastIndex };
+    if (token === "${") return null;
+    const decoded = decodeEscape(token, braced, fixed, byte, STRING_ESCAPES);
+    if (decoded === null) return null;
+    parts.push(decoded);
+    position = pattern.lastIndex;
+  }
+  return null;
+}
+
+function skipJsTrivia(source, index) {
+  let i = index;
+  while (i < source.length) {
+    const ch = source[i];
+    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") {
+      i += 1;
+      continue;
     }
-    position = match.index + token.length;
+    if (ch === "/" && source[i + 1] === "/") {
+      const nl = source.indexOf("\n", i + 2);
+      i = nl < 0 ? source.length : nl + 1;
+      continue;
+    }
+    if (ch === "/" && source[i + 1] === "*") {
+      const close = source.indexOf("*/", i + 2);
+      i = close < 0 ? source.length : close + 2;
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+function readJsIdent(source, index) {
+  if (index >= source.length || !IDENT_START.test(source[index])) return null;
+  let end = index + 1;
+  while (end < source.length && IDENT_PART.test(source[end])) end += 1;
+  return { name: source.slice(index, end), end };
+}
+
+// 仅做静态词法读取，提取 Vite 拆分常量 chunk 中的纯字符串 `exports.<prop>`，不执行任何官方代码。
+function parseStaticStringExports(source) {
+  const locals = new Map();
+  const exported = new Map();
+  let i = 0;
+  while (i < source.length) {
+    i = skipJsTrivia(source, i);
+    if (i >= source.length) break;
+    const ch = source[i];
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const lit = decodeJsStringLiteral(source, i + 1, ch);
+      i = lit ? lit.end : i + 1;
+      continue;
+    }
+    const word = readJsIdent(source, i);
+    if (!word) {
+      i += 1;
+      continue;
+    }
+    const standalone = i === 0 || (!IDENT_PART.test(source[i - 1]) && source[i - 1] !== ".");
+    if (standalone && (word.name === "var" || word.name === "let" || word.name === "const")) {
+      let cur = word.end;
+      while (cur < source.length) {
+        cur = skipJsTrivia(source, cur);
+        const id = readJsIdent(source, cur);
+        if (!id) break;
+        cur = skipJsTrivia(source, id.end);
+        if (source[cur] !== "=") break;
+        cur = skipJsTrivia(source, cur + 1);
+        const quote = source[cur];
+        if (quote !== '"' && quote !== "'" && quote !== "`") break;
+        const lit = decodeJsStringLiteral(source, cur + 1, quote);
+        if (!lit) break;
+        locals.set(id.name, lit.value);
+        cur = skipJsTrivia(source, lit.end);
+        if (source[cur] !== ",") break;
+        cur += 1;
+      }
+      i = cur;
+      continue;
+    }
+    if (standalone && word.name === "exports") {
+      let cur = skipJsTrivia(source, word.end);
+      if (source[cur] === ".") {
+        const prop = readJsIdent(source, skipJsTrivia(source, cur + 1));
+        if (prop) {
+          cur = skipJsTrivia(source, prop.end);
+          if (source[cur] === "=" && source[cur + 1] !== "=") {
+            cur = skipJsTrivia(source, cur + 1);
+            const quote = source[cur];
+            if (quote === '"' || quote === "'" || quote === "`") {
+              const lit = decodeJsStringLiteral(source, cur + 1, quote);
+              if (lit) {
+                exported.set(prop.name, lit.value);
+                i = lit.end;
+                continue;
+              }
+            } else {
+              const rhs = readJsIdent(source, cur);
+              if (rhs) {
+                const after = skipJsTrivia(source, rhs.end);
+                const next = source[after];
+                if (locals.has(rhs.name) && (after >= source.length || next === ";" || next === "," || next === "}" || next === ")")) {
+                  exported.set(prop.name, locals.get(rhs.name));
+                }
+                i = rhs.end;
+                continue;
+              }
+            }
+          }
+        }
+      }
+    }
+    i = word.end;
+  }
+  return exported;
+}
+
+function decodePromptLiteral(source, resolveInterpolation = null) {
+  const parts = [];
+  let totalLength = 0;
+  let interpolations = 0;
+  let position = 0;
+  const pattern = /`|\$\{|\\(?:u\{([\da-fA-F]{1,6})\}|u([\da-fA-F]{4})|x([\da-fA-F]{2})|\r\n|[\s\S])/g;
+  let match;
+  while ((match = pattern.exec(source)) !== null) {
+    const slice = source.slice(position, match.index);
+    totalLength += slice.length;
+    if (totalLength > MAX_PROMPT_BYTES) return "";
+    parts.push(slice);
+    const [token, braced, fixed, byte] = match;
+    if (token === "`") return parts.join("").trim();
+    if (token === "${") {
+      if (!resolveInterpolation || interpolations >= MAX_PROMPT_INTERPOLATIONS) return "";
+      const exprMatch = /^([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)\}/.exec(source.slice(pattern.lastIndex, pattern.lastIndex + 160));
+      if (!exprMatch) return "";
+      const resolved = resolveInterpolation(exprMatch[1], exprMatch[2]);
+      if (typeof resolved !== "string") return "";
+      totalLength += resolved.length;
+      if (totalLength > MAX_PROMPT_BYTES) return "";
+      parts.push(resolved);
+      interpolations += 1;
+      position = pattern.lastIndex + exprMatch[0].length;
+      pattern.lastIndex = position;
+      continue;
+    }
+    const decoded = decodeEscape(token, braced, fixed, byte, TEMPLATE_ESCAPES);
+    if (decoded === null) return "";
+    totalLength += decoded.length;
+    if (totalLength > MAX_PROMPT_BYTES) return "";
+    parts.push(decoded);
+    position = pattern.lastIndex;
   }
   return "";
+}
+
+function readPackedAsarMember(descriptor, stat, payloadStart, entry, maxBytes) {
+  if (!entry || typeof entry !== "object" || entry.files !== undefined ||
+    entry.link !== undefined || entry.unpacked === true ||
+    !Number.isSafeInteger(entry.size) || entry.size < 0 || entry.size > maxBytes ||
+    typeof entry.offset !== "string" || !/^(0|[1-9][0-9]*)$/.test(entry.offset)) {
+    return null;
+  }
+  const offset = Number(entry.offset);
+  if (!Number.isSafeInteger(offset) || offset + entry.size > stat.size - payloadStart) return null;
+  return entry.size ? readExactly(descriptor, entry.size, payloadStart + offset) : Buffer.alloc(0);
+}
+
+// Claude Desktop 19.x 将 DESKTOP_3P_BASE_PROMPT 拆入 `.vite/build/*.js` chunk，并插入同目录纯字符串导出（如 `${t.n}`）。
+// 返回 string 表示已在 `.vite/build/` 命中锚点（不可解析插值时 fail-closed 返回 ""）；返回 null 时退回原始字节扫描。
+function loadCoworkPromptFromAsarChunks(descriptor, stat) {
+  if (stat.size < 24) return null;
+  let header;
+  let payloadStart;
+  try {
+    const prefix = readExactly(descriptor, 16, 0);
+    const headerSize = prefix.readUInt32LE(4);
+    const jsonSize = prefix.readUInt32LE(12);
+    payloadStart = 8 + headerSize;
+    if (
+      headerSize < 8 ||
+      headerSize > MAX_HEADER_BYTES ||
+      payloadStart > stat.size ||
+      jsonSize < 2 ||
+      jsonSize > headerSize - 8 ||
+      16 + jsonSize > payloadStart
+    ) {
+      return null;
+    }
+    header = JSON.parse(readExactly(descriptor, jsonSize, 16).toString("utf8"));
+  } catch {
+    return null;
+  }
+  const buildFiles = header?.files?.[".vite"]?.files?.build?.files;
+  if (!buildFiles || typeof buildFiles !== "object" || Array.isArray(buildFiles)) return null;
+
+  for (const [name, entry] of Object.entries(buildFiles)) {
+    if (!/\.c?js$/.test(name) || /[/\\\0]/.test(name)) continue;
+    const buffer = readPackedAsarMember(descriptor, stat, payloadStart, entry, MAX_PROMPT_CHUNK_BYTES);
+    if (!buffer || buffer.length < COWORK_PROMPT_ANCHOR.length) continue;
+    const anchor = buffer.indexOf(COWORK_PROMPT_ANCHOR);
+    if (anchor < 0) continue;
+
+    const preamble = buffer.subarray(0, anchor).toString("utf8");
+    const requires = new Map();
+    const requirePattern = /(?<![\w$.])(?:(?:const|let|var)\s+|,\s*)([A-Za-z_$][\w$]*)\s*=\s*require\(\s*["']\.\/([^"'/\\]+\.c?js)["']\s*\)/g;
+    for (const match of preamble.matchAll(requirePattern)) {
+      requires.set(match[1], match[2]);
+    }
+    const exportCache = new Map();
+    const resolveInterpolation = (moduleIdent, propName) => {
+      const sibling = requires.get(moduleIdent);
+      if (!sibling || !Object.hasOwn(buildFiles, sibling)) return null;
+      let exportsMap = exportCache.get(sibling);
+      if (exportsMap === undefined) {
+        const siblingBuffer = readPackedAsarMember(descriptor, stat, payloadStart, buildFiles[sibling], MAX_STRING_CHUNK_BYTES);
+        exportsMap = siblingBuffer ? parseStaticStringExports(siblingBuffer.toString("utf8")) : null;
+        exportCache.set(sibling, exportsMap);
+      }
+      return exportsMap?.has(propName) ? exportsMap.get(propName) : null;
+    };
+    const literalSlice = buffer.subarray(anchor + 1, Math.min(buffer.length, anchor + 1 + MAX_PROMPT_BYTES)).toString("utf8");
+    return decodePromptLiteral(literalSlice, resolveInterpolation);
+  }
+  return null;
 }
 
 /**
@@ -272,6 +508,8 @@ export function loadCoworkSystemPrompt(resourcesDir, overrideFile) {
     try {
       const stat = fs.fstatSync(descriptor);
       if (!stat.isFile() || stat.size !== metadata.size || stat.dev !== metadata.dev || stat.ino !== metadata.ino) return "";
+      const fromChunks = loadCoworkPromptFromAsarChunks(descriptor, stat);
+      if (fromChunks !== null) return fromChunks;
       const chunkSize = 1024 * 1024;
       for (let start = 0; start + COWORK_PROMPT_ANCHOR.length <= stat.size; start += chunkSize - COWORK_PROMPT_ANCHOR.length + 1) {
         const buffer = readExactly(descriptor, Math.min(chunkSize, stat.size - start), start);
