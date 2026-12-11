@@ -2197,16 +2197,17 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
       // - 3035426859 / 3596818853 / 613003975：大 transcript 分片/尾读、独立 heavyWorkWorker 线程读记录与子代理并发读（已移除 18.57950.2 下线的 3584135426）
       // - 34744562：关闭主进程 stallWatchBeat 采样开销（官方 3P 强制开启）
       // - 714014285 / 66187241 / 1412563253：工具参数细粒度实时流式展示、工具调用语义摘要与交互问答 HTML 预览
-      // - 1129419822 / 478602036 / 1192160640 / 2487484738：自动工具搜索、冗余内置工具裁剪、本地 MCP 延迟接入与低内存后台 Shell 自动回收
+      // - 478602036 / 1192160640 / 2487484738：冗余内置工具裁剪、本地 MCP 延迟接入与低内存后台 Shell 自动回收（已移除 19.9903.0 下线的 1129419822）
+      // - 510851244：非 Windows 异步获取未跟踪新文件列表（gitStatus.listNewFiles，600ms 超时兜底）
       // - 162211072 / 2120747855 / 3531779070：提示词建议与思考摘要
       //   （默认使用内置 magpie-artifacts 扩展，不再强开 2115990222；
       //     16GB 内存机器不开 2543758118 Spare 预热池，避免内存压力下与 CliGovernor 反复驱逐颠簸）
       for (const id of [
         "4219913589", "2812812313", "1463346175",
         "3035426859", "3596818853", "34744562",
-        "613003975",
+        "613003975", "510851244",
         "714014285", "66187241", "1412563253",
-        "1129419822", "478602036", "1192160640", "2487484738",
+        "478602036", "1192160640", "2487484738",
         "162211072", "2120747855", "3531779070",
       ]) {
         features[id] = forcedDesktopFeature(true);
@@ -2252,6 +2253,8 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
         "596004596",  // Simulator screenshot editor
         "705531665",  // Simulator screenshot flight
         "114137935",  // Simulator session scope
+        "1304447983", // iOS Simulator forcedFor group (19.9903.0)
+        "3182074789", // iOS Simulator setup guide (19.9903.0)
       ]) {
         features[id] = forcedDesktopFeature(true);
       }
