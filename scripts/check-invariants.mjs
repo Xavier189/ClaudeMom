@@ -244,13 +244,25 @@ function checkStagedDiff(errors, cwd = REPO_ROOT) {
   }
 }
 
-function resolveUpstreamExcludeRef(cwd = REPO_ROOT) {
+const LEGACY_UPSTREAM_EXCLUDE_SHAS = [
+  // Pre-rewrite BigPizzaV3/ClaudeMom v0.1.16 mirror tip before upstream force-pushed main.
+  "6f25b94a270436e78aa12a089cb4a28f8fcbd11e",
+];
+
+export function resolveUpstreamExcludeRefs(cwd = REPO_ROOT) {
+  const refs = [];
   for (const candidate of ["refs/remotes/origin/upstream-main", "refs/remotes/upstream/main", "refs/heads/upstream-main"]) {
     if (tryGit(["rev-parse", "--verify", "--quiet", candidate], cwd).ok) {
-      return candidate;
+      refs.push(candidate);
+      break;
     }
   }
-  return null;
+  for (const sha of LEGACY_UPSTREAM_EXCLUDE_SHAS) {
+    if (tryGit(["cat-file", "-e", `${sha}^{commit}`], cwd).ok) {
+      refs.push(sha);
+    }
+  }
+  return refs;
 }
 
 export function runAllChecks({ cwd = REPO_ROOT, stagedOnly = false } = {}) {
@@ -262,9 +274,11 @@ export function runAllChecks({ cwd = REPO_ROOT, stagedOnly = false } = {}) {
     return errors;
   }
 
-  // 1. 历史 Fork 提交身份审计（排除上游镜像分支已有的原作者/社区提交）
-  const upstreamRef = resolveUpstreamExcludeRef(cwd);
-  const revArgs = upstreamRef ? ["log", "--format=%H|%an <%ae>|%cn <%ce>|%s", "HEAD", `^${upstreamRef}`] : ["log", "-n", "20", "--format=%H|%an <%ae>|%cn <%ce>|%s", "HEAD"];
+  // 1. 历史 Fork 提交身份审计（排除上游镜像分支及改写前历史镜像锚点已有的原作者/社区提交）
+  const upstreamRefs = resolveUpstreamExcludeRefs(cwd);
+  const revArgs = upstreamRefs.length > 0
+    ? ["log", "--format=%H|%an <%ae>|%cn <%ce>|%s", "HEAD", ...upstreamRefs.map((ref) => `^${ref}`)]
+    : ["log", "-n", "20", "--format=%H|%an <%ae>|%cn <%ce>|%s", "HEAD"];
   const commitLines = git(revArgs, cwd).split("\n").filter(Boolean);
   for (const entry of commitLines) {
     const [sha, author, committer, subject] = entry.split("|");

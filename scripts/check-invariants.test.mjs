@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { scanLineForLeaks, validateGitIdentity } from "./check-invariants.mjs";
+import { resolveUpstreamExcludeRefs, scanLineForLeaks, validateGitIdentity } from "./check-invariants.mjs";
 
 test("validateGitIdentity allows maintainer noreply and official GitHub bots only", () => {
   assert.equal(validateGitIdentity("Xavier189 <63280269+Xavier189@users.noreply.github.com>").ok, true);
@@ -31,4 +31,10 @@ test("scanLineForLeaks catches local home paths, keys, and tokens while allowing
   assert.match(scanLineForLeaks(antKey) || "", /Anthropic API Key/);
   assert.match(scanLineForLeaks(ghPat) || "", /GitHub Fine-Grained PAT/);
   assert.match(scanLineForLeaks(pemHeader) || "", /Private Key PEM/);
+});
+
+test("resolveUpstreamExcludeRefs keeps pre-rewrite upstream anchor alongside active upstream ref", () => {
+  const refs = resolveUpstreamExcludeRefs();
+  assert.ok(refs.some((ref) => ref.includes("upstream")));
+  assert.ok(refs.includes("6f25b94a270436e78aa12a089cb4a28f8fcbd11e"));
 });

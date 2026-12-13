@@ -1,5 +1,12 @@
 # 更新日志
 
+## 0.1.17 - 2026-12-08
+
+- 支持 Claude Design / Design Systems 本地闭环：解锁相关实验特性开关与 `/artifacts/design` 入口，支持创建、浏览、设置组织/个人默认及置顶 Design System，并补齐 `/v1/design/*` 与 `code_artifacts` 接口，修复开启 Claude Design 后无法正常使用的问题。（#57）
+- 修复 OpenAI Responses 上游在新版 Claude Code 首轮对话报 `400 OpenAI Responses: Unsupported message role` 的问题：返回 Anthropic 风格的角色校验错误以触发 Claude Code 自动降级重试。（#59）
+- 修复 `~/.claude/skills/` 存在超限目录（总大小超过 32 MB 或文件数超过 2000）时拉取或下载技能导致本地代理进程崩溃与 POST 错误码误报的问题。（#58）
+- 下发 `1978029737` 放开原生文件预览，PDF 可在文件面板内联预览。
+
 ## 0.1.16 - 2026-12-07
 
 - 全新界面设计：重构为四栏布局（上游 / 能力解锁 / 扩展 / 设置），将各项本地解锁能力集中为带状态摘要的卡片网格；优化 macOS 标题栏拖动与红绿灯排布，禁止界面正文误选，并将所有开关收窄为仅点击右侧开关按钮触发。
