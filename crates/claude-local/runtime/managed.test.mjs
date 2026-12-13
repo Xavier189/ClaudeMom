@@ -2583,9 +2583,14 @@ test("free-tier recorded templates unlock local user access features and v6 desk
       }
       assert.equal(statusOf(features, "cobalt_plinth_presence"), "blocked_by_platform", "cobalt_plinth_presence");
     }
-    for (const id of ["520984675", "1709592054", "4112513247", "1658632017", "1868684740", "3625719812"]) {
+    for (const id of [
+      "520984675", "1709592054", "151700879", "1106965831", "1235690166", "3507975928",
+      "4112513247", "1658632017", "1868684740", "3625719812", "2811031977",
+    ]) {
       assert.deepEqual(bootstrap.org_growthbook.features[id], { defaultValue: true }, `web growthbook ${id}`);
     }
+    assert.deepEqual(bootstrap.org_growthbook.features["2431502897"], { defaultValue: "inherit" }, "cowork_subagent_model=inherit");
+    assert.deepEqual(bootstrap.org_growthbook.features["3007887412"], { defaultValue: false }, "cowork_referrals=false");
     const desktop = (await request(defaultInstance, "/api/desktop/features", { host: "claude.ai" })).json.features;
     for (const id of [
       "17519066", "1037176078", "2885273120", "3613815716", "3990395613", "2464731750", "1856403889", "3868149774", "4137635339", "2404871234",
@@ -2595,16 +2600,32 @@ test("free-tier recorded templates unlock local user access features and v6 desk
       "613003975", "510851244",
       "714014285", "66187241", "1412563253",
       "478602036", "1192160640", "2487484738",
-      "2371478310",
+      "2371478310", "857846362",
       "162211072", "2120747855", "3531779070",
+      "2751228931", "1018455323", "2787100454", "2821875191", "950465585", "1606357865",
+      "1992087837", "3419386423", "4209944320", "2036470228",
+      "2537760906", "2341459129", "2094727775",
+      "574954405", "3946462706", "4113347374",
+      "275616732", "2572195078", "45599298",
+      "123929380", "245679952", "286376943", "1696890383", "2940196192",
     ]) {
       assert.equal(desktop[id].on, true, id);
       assert.equal(desktop[id].value, true, id);
     }
+    assert.equal(desktop["1978029737"].value.coworkNativeFilePreview, true);
+    assert.equal(desktop["1978029737"].value.pluginsSkipBackgroundSyncWhenEmpty, true);
+    assert.equal(desktop["1978029737"].value.pluginsSkipQuickSyncWhenEmpty, true);
+    assert.equal(desktop["1978029737"].value.pluginsRendererSyncQuickWhenFresh, true);
+    assert.equal(desktop["3300773012"].value.scheduledTaskMacLateTimerWakeEnabled, true);
+    assert.deepEqual(desktop["1648655587"].value, { perTask: 1, global: 3 });
     // 4293378213（shouldAnnounceBridgeComputerUse）依赖云端 wss://bridge.claudeusercontent.com，无账号托管模式必须关闭防 401 重连风暴
     assert.equal(desktop["4293378213"].on, false, "4293378213 cloud bridge disabled in managed mode");
     assert.equal(desktop["4293378213"].value, false, "4293378213 value false in managed mode");
     assert.equal(desktop["2115990222"], undefined, "cloud Frame artifacts pane gate is not forced on");
+    // 严禁下发 pageCodeCacheOffLatched（1817273986）、自动更新门控、拒答改模型（1703762832）与 Spare（2543758118）
+    for (const forbidden of ["1817273986", "3366735351", "3023518717", "3691521536", "1460276729", "476513332", "1131777852", "3721802999", "1703762832", "2543758118"]) {
+      assert.equal(desktop[forbidden], undefined, `forbidden gate ${forbidden} must stay omitted`);
+    }
   } finally {
     await stop(defaultInstance);
   }
@@ -2625,13 +2646,14 @@ test("free-tier recorded templates unlock local user access features and v6 desk
     for (const id of ["520984675", "1709592054"]) {
       assert.deepEqual(bootstrap.org_growthbook.features[id], { defaultValue: true }, `web code ${id} stays on`);
     }
-    for (const id of ["4112513247", "1658632017", "1868684740", "3625719812"]) {
+    for (const id of ["4112513247", "1658632017", "1868684740", "3625719812", "2811031977"]) {
       assert.deepEqual(bootstrap.org_growthbook.features[id], { defaultValue: false }, `web cowork ${id} follows cowork=0`);
     }
     const desktop = (await request(disabledInstance, "/api/desktop/features", { host: "claude.ai" })).json.features;
     for (const id of [
       "17519066", "1037176078", "2885273120", "3613815716", "3990395613", "2464731750", "1856403889", "3868149774", "4137635339", "2404871234",
       "4293378213", "2486083521", "36693946", "2461748452",
+      "123929380", "245679952", "286376943", "1696890383", "2940196192",
     ]) {
       assert.equal(desktop[id].on, false, id);
       assert.equal(desktop[id].value, false, id);
@@ -3905,10 +3927,15 @@ test("managed desktop features unlock Quick Write, Watch Record, Simulator, Arti
     assert.equal(f["982984741"].value.enabled, true);
     assert.match(f["982984741"].value.model, /^[a-z0-9.-]{1,64}$/);
     assert.equal(f["1366886390"], undefined);
-    // Simulator (iOS + Android + logs/clipboard/editor)
-    for (const id of ["3577536076", "1403324732", "3608536666", "2852146080", "1110694084", "3892734450", "2784298314", "1328180239", "596004596", "705531665", "114137935", "1304447983", "3182074789"]) {
+    // Simulator (iOS + Android + logs/clipboard/editor/inspector/previews/grpc + build cache)
+    for (const id of [
+      "3577536076", "1403324732", "3608536666", "2852146080", "1110694084", "3892734450",
+      "2784298314", "1328180239", "596004596", "705531665", "114137935", "1304447983", "3182074789",
+      "2088149064", "3824145208", "2476640756", "2948282628", "3322959098", "1566248881",
+    ]) {
       assert.equal(f[id].value, true, `simulator flag ${id} should be on`);
     }
+    assert.equal(f["596112014"].value, "packages", "iOS simulator build cache should default to packages");
     assert.equal(f["1129419822"], undefined, "retired gate 1129419822 stays omitted");
     assert.equal(f["510851244"].value, true, "async gitStatus.listNewFiles gate 510851244 stays on");
     // ArtifactApps tiers 1-3
@@ -3923,9 +3950,10 @@ test("managed desktop features unlock Quick Write, Watch Record, Simulator, Arti
     assert.equal(f["1310399734"], undefined, "retired browser gate 1310399734 stays omitted");
     assert.equal(f["3584135426"], undefined, "retired perf gate 3584135426 stays omitted");
     assert.equal(f["1951152674"], undefined, "remote cloud browser gate 1951152674 stays omitted");
-    // Side sessions default on
+    // Side sessions default on (including btwChildSessions/jollyOrigami 857846362)
     assert.equal(f["2371478310"].value, true);
     assert.equal(f["134538538"].value, true);
+    assert.equal(f["857846362"].value, true);
   } finally {
     await stop(inst);
   }
@@ -3938,7 +3966,7 @@ test("managed desktop features unlock Quick Write, Watch Record, Simulator, Arti
   });
   try {
     const f = (await request(optOut, "/api/desktop/features", { host: "claude.ai" })).json.features;
-    for (const id of ["17519066", "82412199", "519660009", "1037176078", "1856403889", "2885273120", "3613815716", "3990395613", "3424452980", "2464731750", "3868149774", "4137635339", "2404871234", "2371478310", "134538538"]) {
+    for (const id of ["17519066", "82412199", "519660009", "1037176078", "1856403889", "2885273120", "3613815716", "3990395613", "3424452980", "2464731750", "3868149774", "4137635339", "2404871234", "2371478310", "134538538", "857846362"]) {
       assert.equal(f[id].value, false, `flag ${id} should disable independently`);
       assert.equal(f[id].on, false, `flag ${id} on should be false`);
     }
