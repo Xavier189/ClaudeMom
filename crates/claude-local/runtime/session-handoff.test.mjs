@@ -311,3 +311,73 @@ test("summarizeTranscript slices large files cleanly and falls back without drop
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("createLiveSyncEngine persists transcript index, handles corrupt cache, and runs syncOnceAsync non-blocking", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "handoff-cache-"));
+  const cliDir = path.join(tmp, "cli");
+  const stateDir = path.join(tmp, "state");
+  const desktopSessionsDir = path.join(tmp, "desktop-sessions");
+  const desktopCodeDir = path.join(tmp, "desktop-code");
+  const projectsDir = path.join(cliDir, "projects", "-tmp-big");
+  fs.mkdirSync(projectsDir, { recursive: true });
+  fs.mkdirSync(desktopSessionsDir, { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+
+  const bigCliId = "44444444-4444-4444-8444-444444444444";
+  const bigFile = path.join(projectsDir, `${bigCliId}.jsonl`);
+  const pad = "x".repeat(90 * 1024);
+  fs.writeFileSync(
+    bigFile,
+    [
+      JSON.stringify({
+        type: "user",
+        sessionId: bigCliId,
+        cwd: "/tmp/big",
+        entrypoint: "cli",
+        timestamp: new Date(1796200000000).toISOString(),
+        message: { role: "user", content: "大 CLI 记录只走头尾切片" },
+      }),
+      JSON.stringify({ type: "progress", blob: pad }),
+      JSON.stringify({ type: "progress", blob: pad }),
+      JSON.stringify({ type: "progress", blob: pad }),
+      JSON.stringify({
+        type: "assistant",
+        sessionId: bigCliId,
+        cwd: "/tmp/big",
+        entrypoint: "cli",
+        timestamp: new Date(1796200001000).toISOString(),
+        message: { role: "assistant", model: "claude-opus-4-6", content: [{ type: "text", text: "done" }] },
+      }),
+    ].join("\n") + "\n",
+    "utf8",
+  );
+
+  try {
+    const opts = { cliDir, stateDir, desktopSessionsDir, desktopCodeDir, checkAlive: () => false };
+    const engine1 = createLiveSyncEngine(opts);
+    const [r1, r1Dup] = await Promise.all([engine1.syncOnceAsync(), engine1.syncOnceAsync()]);
+    assert.equal(r1.cliImported, 1);
+    assert.deepEqual(r1Dup, r1);
+    const cacheFile = path.join(stateDir, "session-handoff-cache.json");
+    assert.ok(fs.existsSync(cacheFile), "cache file should be persisted");
+    const persisted = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
+    assert.equal(persisted.version, 1);
+    assert.ok(persisted.entries[bigFile], "big transcript should be indexed in cache");
+
+    // 模拟代理重启：新引擎加载磁盘缓存后命中 mtime+size 零重读
+    const engine2 = createLiveSyncEngine(opts);
+    const r2 = await engine2.syncOnceAsync();
+    assert.deepEqual(r2, { historyAdded: 0, cliImported: 0, desktopUpdated: 0 });
+
+    // 缓存损坏时应静默回退全量扫描，不抛出异常
+    fs.writeFileSync(cacheFile, "{broken json", "utf8");
+    const engine3 = createLiveSyncEngine(opts);
+    const r3 = await engine3.syncOnceAsync();
+    assert.equal(r3.cliImported, 0);
+    const recovered = JSON.parse(fs.readFileSync(cacheFile, "utf8"));
+    assert.equal(recovered.version, 1);
+    assert.ok(recovered.entries[bigFile]);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

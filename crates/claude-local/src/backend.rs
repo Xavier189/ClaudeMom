@@ -374,10 +374,24 @@ fn apply_code_dir(command: &mut Command, root: &Path, share_home: bool, home_cla
 /// 把一个配置目录 `projects/` 下的会话记录补进另一个（只补缺的文件，已有目录的权限不动）。
 fn merge_projects(from_config: &Path, to_config: &Path) {
     let from = from_config.join("projects");
-    if from_config == to_config || !from.is_dir() {
+    let to = to_config.join("projects");
+    if from_config == to_config {
         return;
     }
-    if let Err(error) = copy_missing_keep_existing(&from, &to_config.join("projects")) {
+    // 独立目录模式下 `projects/` 可能是指向 `~/.claude/projects` 的软链；切回共享模式时必须跳过软链及同一目录，
+    // 避免每次启动对 `~/.claude/projects` 自己递归遍历数百个会话文件。
+    if fs::symlink_metadata(&from).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return;
+    }
+    if !from.is_dir() {
+        return;
+    }
+    if let (Ok(cf), Ok(ct)) = (fs::canonicalize(&from), fs::canonicalize(&to))
+        && cf == ct
+    {
+        return;
+    }
+    if let Err(error) = copy_missing_keep_existing(&from, &to) {
         let _ = crate::host::diagnostic(
             "claude_local.merge_projects_failed",
             serde_json::json!({ "message": format!("{error:#}") }),
@@ -1065,8 +1079,27 @@ fn recorded_data_dir() -> Option<PathBuf> {
     valid(&dir).then_some(dir)
 }
 
+const ASSETS_STAMP_FILE: &str = ".assets-stamp";
+
+fn assets_stamp_matches(root: &Path) -> bool {
+    if fs::read_to_string(root.join(ASSETS_STAMP_FILE)).ok().as_deref() != Some(assets_digest()) {
+        return false;
+    }
+    if !TEMPLATE_ASSETS.is_empty() && !root.join("mock/.codex-plus-template").is_file() {
+        return false;
+    }
+    all_assets().all(|(name, contents)| {
+        fs::metadata(root.join(name))
+            .ok()
+            .is_some_and(|meta| meta.is_file() && meta.len() == contents.len() as u64)
+    })
+}
+
 fn install_assets(root: &Path) -> Result<()> {
     private_dir(root)?;
+    if assets_stamp_matches(root) {
+        return Ok(());
+    }
     for (name, contents) in all_assets() {
         let path = root.join(name);
         if fs::read(&path).is_ok_and(|existing| existing == *contents) {
@@ -1101,6 +1134,7 @@ fn install_assets(root: &Path) -> Result<()> {
     let shipped: std::collections::HashSet<PathBuf> =
         crate::extensions::BUILTIN.iter().map(|(name, _)| root.join(name)).collect();
     remove_unlisted(&builtin_dir, &shipped);
+    write_private(&root.join(ASSETS_STAMP_FILE), assets_digest().as_bytes())?;
     Ok(())
 }
 
@@ -1160,10 +1194,23 @@ fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     command
 }
 
+static NODE_RUNTIME_CACHE: Mutex<Option<(PathBuf, Option<std::time::SystemTime>)>> = Mutex::new(None);
+
 /// 第一个能跑本地服务的 Node（要有全局 `fetch` 和 `WebSocket`，即 Node 22+）。
 /// 逐个检查：系统里装的 Node 太旧时，退回下一个候选，而不是直接报「找不到 Node」。
+/// 探测结果按进程级路径 + mtime 缓存，避免每次启动/恢复都冷起一次 node 子进程。
 fn node_runtime() -> Option<PathBuf> {
-    crate::node::node_candidates().into_iter().find(|node| {
+    {
+        let cache = NODE_RUNTIME_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_path, cached_mtime)) = cache.as_ref()
+            && let Ok(meta) = fs::metadata(cached_path)
+            && meta.is_file()
+            && meta.modified().ok() == *cached_mtime
+        {
+            return Some(cached_path.clone());
+        }
+    }
+    let found = crate::node::node_candidates().into_iter().find(|node| {
         probe(
             hidden_command(node).args([
                 "-e",
@@ -1172,7 +1219,13 @@ fn node_runtime() -> Option<PathBuf> {
             PROBE_TIMEOUT,
         )
         .is_ok_and(|(success, _)| success)
-    })
+    });
+    if let Some(ref path) = found {
+        let mtime = fs::metadata(path).ok().and_then(|m| m.modified().ok());
+        let mut cache = NODE_RUNTIME_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        *cache = Some((path.clone(), mtime));
+    }
+    found
 }
 
 /// `--proxy-server` 完整标志：整词匹配，5351 不会误伤 53514。
@@ -2212,9 +2265,94 @@ fn wait_backend_ready(
     }
 }
 
+const DICTATION_READY_STAMP_FILE: &str = ".dictation-ready.json";
+const DICTATION_BACKUP_DIRS: &[&str] = &[".dictation-drain-backup", ".dictation-start-backup"];
+
+fn collect_dictation_patched_keys(cache: &Path) -> Vec<String> {
+    let mut keys = Vec::new();
+    for dir_name in DICTATION_BACKUP_DIRS {
+        let dir = cache.join(dir_name);
+        let Ok(entries) = fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut found_in_dir = false;
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".json") || name.starts_with('.') {
+                continue;
+            }
+            if entry.file_type().ok().is_some_and(|t| t.is_file()) {
+                found_in_dir = true;
+                keys.push(name);
+            }
+        }
+        if !found_in_dir {
+            return Vec::new();
+        }
+    }
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+fn dictation_ready_stamp_matches(root: &Path, cache: &Path, desktop_fp: Option<(u64, u128)>) -> bool {
+    let warning = fs::read_to_string(root.join("compatibility-warning.txt")).unwrap_or_default();
+    if !warning.trim().is_empty() {
+        return false;
+    }
+    let Ok(raw) = fs::read(root.join(DICTATION_READY_STAMP_FILE)) else {
+        return false;
+    };
+    let Ok(stamp) = serde_json::from_slice::<Value>(&raw) else {
+        return false;
+    };
+    if stamp["assetsDigest"].as_str() != Some(assets_digest()) {
+        return false;
+    }
+    let expected_fp = desktop_fp.map(|(len, mtime)| format!("{len}:{mtime}"));
+    if stamp["desktopFingerprint"].as_str() != expected_fp.as_deref() {
+        return false;
+    }
+    let Some(keys) = stamp["patchedKeys"].as_array() else {
+        return false;
+    };
+    if keys.is_empty() {
+        return false;
+    }
+    keys.iter().all(|item| {
+        let Some(key) = item.as_str() else {
+            return false;
+        };
+        let patched_exists = fs::metadata(cache.join(key)).is_ok_and(|m| m.is_file() && m.len() > 0);
+        let backup_exists = DICTATION_BACKUP_DIRS
+            .iter()
+            .any(|dir| cache.join(dir).join(key).is_file());
+        patched_exists && backup_exists
+    })
+}
+
+fn write_dictation_ready_stamp(root: &Path, cache: &Path, desktop_fp: Option<(u64, u128)>) {
+    let keys = collect_dictation_patched_keys(cache);
+    if keys.is_empty() {
+        return;
+    }
+    let payload = json!({
+        "assetsDigest": assets_digest(),
+        "desktopFingerprint": desktop_fp.map(|(len, mtime)| format!("{len}:{mtime}")),
+        "patchedKeys": keys,
+    });
+    if let Ok(bytes) = serde_json::to_vec(&payload) {
+        let _ = write_private(&root.join(DICTATION_READY_STAMP_FILE), &bytes);
+    }
+}
+
 fn prepare_dictation(root: &Path, node: &Path) -> Result<()> {
     let cache = root.join(".cache");
     private_dir(&cache)?;
+    let desktop_fp = desktop_fingerprint();
+    if dictation_ready_stamp_matches(root, &cache, desktop_fp) {
+        return Ok(());
+    }
     let upstream_proxy = upstream_web_proxy();
     let node_supports_env_proxy = upstream_proxy.is_some()
         && probe(
@@ -2271,10 +2409,12 @@ fn prepare_dictation(root: &Path, node: &Path) -> Result<()> {
         let start = probe(&mut command, DICTATION_PREPARE_TIMEOUT);
         if drain.is_ok_and(|(success, _)| success) && start.is_ok_and(|(success, _)| success) {
             write_private(&root.join("compatibility-warning.txt"), b"")?;
+            write_dictation_ready_stamp(root, &cache, desktop_fp);
             return Ok(());
         }
         last_error = Some("当前版本的听写兼容资源尚未准备完成；首次加载或客户端更新后请重新准备。");
     }
+    let _ = fs::remove_file(root.join(DICTATION_READY_STAMP_FILE));
     write_private(
         &root.join("compatibility-warning.txt"),
         last_error.unwrap_or_default().as_bytes(),
@@ -4009,47 +4149,31 @@ pub fn try_takeover_unmanaged_desktop(ignored_pids: &[u32]) -> Result<TakeoverOu
     Ok(TakeoverOutcome::TakenOver { pids, message })
 }
 
-fn launch_claude_under_lock(
-    config: &ClaudeLocalSettings,
-    root: &Path,
-    source: &Path,
-) -> Result<(String, String)> {
+fn run_prelaunch_session_tasks(config: &ClaudeLocalSettings, root: &Path) -> String {
     let mut sync_summary = String::new();
-    ensure!(
-        source_supported(source),
-        "未安装 Claude Desktop，请先安装官方应用"
-    );
-    ensure!(
-        claude_processes()?.is_empty(),
-        "Claude 正在运行，请先完全退出，再从这里启动以应用本地模式"
-    );
-    // 独立目录模式下先完成 CLI 资产/会话目录合并软链与 settings.json 合并，
-    // 让紧随其后的 session_sync 与 cli_import 立即基于统一的 `~/.claude/projects` 工作。
-    if config.enabled {
-        sync_host_code_settings(root, config)?;
-    }
     if config.session_sync {
         let sets = profile_sets();
-        let main = sets.first().context("无法定位 Claude 的 profile 目录")?;
-        match crate::session_sync::sync_sessions(
-            &main.three_p.join("claude-code-sessions"),
-            &[root.join("claude-code-3p"), home_dir().join(".claude")],
-            &main.data.join("claude-code-sessions"),
-            &full_mode_code_dirs(root, config),
-            &root.join("backups/session-sync"),
-        ) {
-            Ok(report) if report.to_full + report.to_three_p + report.updated > 0 => {
-                sync_summary = format!(
-                    "已同步会话：3p→完整 {} 个，完整→3p {} 个，更新 {} 个。",
-                    report.to_full, report.to_three_p, report.updated
-                );
-            }
-            Ok(_) => {}
-            Err(error) => {
-                let _ = crate::host::diagnostic(
-                    "claude_session_sync.launch_failed",
-                    serde_json::json!({"error": format!("{error:#}")}),
-                );
+        if let Some(main) = sets.first() {
+            match crate::session_sync::sync_sessions(
+                &main.three_p.join("claude-code-sessions"),
+                &[root.join("claude-code-3p"), home_dir().join(".claude")],
+                &main.data.join("claude-code-sessions"),
+                &full_mode_code_dirs(root, config),
+                &root.join("backups/session-sync"),
+            ) {
+                Ok(report) if report.to_full + report.to_three_p + report.updated > 0 => {
+                    sync_summary = format!(
+                        "已同步会话：3p→完整 {} 个，完整→3p {} 个，更新 {} 个。",
+                        report.to_full, report.to_three_p, report.updated
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    let _ = crate::host::diagnostic(
+                        "claude_session_sync.launch_failed",
+                        serde_json::json!({"error": format!("{error:#}")}),
+                    );
+                }
             }
         }
     }
@@ -4077,48 +4201,79 @@ fn launch_claude_under_lock(
             }
         }
     }
-    let message = if config.enabled {
-        install_assets(root)?;
-        prepare_ca(root)?;
-        // 第三方模式下 Claude 不经代理、不解密 HTTPS，证书用不上。
-        ensure!(
-            config.three_p_mode || ca_trusted(root, config.cowork),
-            "请先点击“信任本地证书”，完成系统授权后再启动"
-        );
-        let node = node_runtime().context("未找到支持 fetch 和 WebSocket 的 Node.js")?;
-        if config.voice_input {
-            prepare_dictation(root, &node)?;
-        }
-        let upstream = host().prepare_upstream(config)?;
-        sync_model_compact_windows(root, config, &upstream);
-        let port = start_backend(root, &node, config, &upstream, None)?;
-        if let Err(error) = launch_original(
-            source,
-            root,
-            Some(port),
-            config.localization,
-            Some(&upstream),
-            code_share_home(config),
-            config.three_p_mode,
-            config.cowork,
-            config.quick_write,
-            config.remote_control,
-        ) {
-            stop_backend();
-            let _ = restore_real_profile(&profile_sets(), root);
-            return Err(error);
-        }
-        if config.three_p_mode {
-            "已用第三方模式启动 Claude Desktop，推理走本地服务。".to_string()
-        } else {
-            "已通过本地兼容服务启动原版 Claude Desktop。".to_string()
-        }
-    } else {
+    sync_summary
+}
+
+fn launch_claude_under_lock(
+    config: &ClaudeLocalSettings,
+    root: &Path,
+    source: &Path,
+) -> Result<(String, String)> {
+    ensure!(
+        source_supported(source),
+        "未安装 Claude Desktop，请先安装官方应用"
+    );
+    ensure!(
+        claude_processes()?.is_empty(),
+        "Claude 正在运行，请先完全退出，再从这里启动以应用本地模式"
+    );
+    // 独立目录模式下先完成 CLI 资产/会话目录合并软链与 settings.json 合并，
+    // 让紧随其后的 session_sync 与 cli_import 立即基于统一的 `~/.claude/projects` 工作。
+    if config.enabled {
+        sync_host_code_settings(root, config)?;
+    }
+    if !config.enabled {
+        let sync_summary = run_prelaunch_session_tasks(config, root);
         stop_backend();
         // 切回 3p 前先恢复真实 profile（宿主重写 configLibrary 前，顺序不能反）。
         restore_real_profile(&profile_sets(), root)?;
         host().launch_three_p(source, root, config)?;
-        "已启动原版 Claude Desktop 的 3p 模式。".to_string()
+        return Ok(("已启动原版 Claude Desktop 的 3p 模式。".to_string(), sync_summary));
+    }
+
+    // 会话同步/CLI 导入与资产安装、证书校验、Node 探测互不重叠，并行执行压缩启动关键路径。
+    let (sync_summary, prep_result): (String, Result<PathBuf>) = std::thread::scope(|scope| {
+        let session_job = scope.spawn(|| run_prelaunch_session_tasks(config, root));
+        let prep = (|| -> Result<PathBuf> {
+            install_assets(root)?;
+            prepare_ca(root)?;
+            // 第三方模式下 Claude 不经代理、不解密 HTTPS，证书用不上。
+            ensure!(
+                config.three_p_mode || ca_trusted(root, config.cowork),
+                "请先点击“信任本地证书”，完成系统授权后再启动"
+            );
+            node_runtime().context("未找到支持 fetch 和 WebSocket 的 Node.js")
+        })();
+        let summary = session_job.join().unwrap_or_default();
+        (summary, prep)
+    });
+    let node = prep_result?;
+    if config.voice_input {
+        prepare_dictation(root, &node)?;
+    }
+    let upstream = host().prepare_upstream(config)?;
+    sync_model_compact_windows(root, config, &upstream);
+    let port = start_backend(root, &node, config, &upstream, None)?;
+    if let Err(error) = launch_original(
+        source,
+        root,
+        Some(port),
+        config.localization,
+        Some(&upstream),
+        code_share_home(config),
+        config.three_p_mode,
+        config.cowork,
+        config.quick_write,
+        config.remote_control,
+    ) {
+        stop_backend();
+        let _ = restore_real_profile(&profile_sets(), root);
+        return Err(error);
+    }
+    let message = if config.three_p_mode {
+        "已用第三方模式启动 Claude Desktop，推理走本地服务。".to_string()
+    } else {
+        "已通过本地兼容服务启动原版 Claude Desktop。".to_string()
     };
     Ok((message, sync_summary))
 }
@@ -6179,5 +6334,55 @@ RGvMS5OzZFvnFlekIHE6c+6QK9QtWD7P+PkIpRa1D01cb9SwsRHqGfs7o2UbaZxs\n\
             }];
             assert!(sync_quick_write_preference(&link_sets, true).is_err());
         }
+    }
+
+    #[test]
+    fn install_assets_stamp_fast_path_and_dictation_stamp_validation() {
+        let temp = tempfile::tempdir().unwrap();
+        install_assets(temp.path()).unwrap();
+        assert!(assets_stamp_matches(temp.path()));
+
+        // 删除单个受管资产后快路径立即失效并重新安装补齐
+        let proxy = temp.path().join("proxy.mjs");
+        fs::remove_file(&proxy).unwrap();
+        assert!(!assets_stamp_matches(temp.path()));
+        install_assets(temp.path()).unwrap();
+        assert!(proxy.is_file());
+        assert!(assets_stamp_matches(temp.path()));
+
+        // 听写就绪标记校验：存在补丁与备份且无告警时命中，版本变化或补丁缺失时失效
+        let cache = temp.path().join(".cache");
+        fs::create_dir_all(cache.join(".dictation-drain-backup")).unwrap();
+        fs::create_dir_all(cache.join(".dictation-start-backup")).unwrap();
+        fs::write(cache.join(".dictation-drain-backup/key1"), b"orig1").unwrap();
+        fs::write(cache.join(".dictation-start-backup/key2"), b"orig2").unwrap();
+        fs::write(cache.join("key1"), b"patched1").unwrap();
+        fs::write(cache.join("key2"), b"patched2").unwrap();
+        write_private(&temp.path().join("compatibility-warning.txt"), b"").unwrap();
+
+        let fp = Some((1000u64, 12345u128));
+        write_dictation_ready_stamp(temp.path(), &cache, fp);
+        assert!(dictation_ready_stamp_matches(temp.path(), &cache, fp));
+        assert!(!dictation_ready_stamp_matches(temp.path(), &cache, Some((1001, 12345))));
+        fs::remove_file(cache.join("key1")).unwrap();
+        assert!(!dictation_ready_stamp_matches(temp.path(), &cache, fp));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn merge_projects_skips_symlink_pointing_to_target() {
+        let temp = tempfile::tempdir().unwrap();
+        let home_claude = temp.path().join("home-claude");
+        let isolated = temp.path().join("isolated");
+        fs::create_dir_all(home_claude.join("projects/p1")).unwrap();
+        fs::write(home_claude.join("projects/p1/a.jsonl"), "hello\n").unwrap();
+        fs::create_dir_all(&isolated).unwrap();
+        std::os::unix::fs::symlink(home_claude.join("projects"), isolated.join("projects")).unwrap();
+        // 不应报错也不应重复复制
+        merge_projects(&isolated, &home_claude);
+        assert_eq!(
+            fs::read_to_string(home_claude.join("projects/p1/a.jsonl")).unwrap(),
+            "hello\n"
+        );
     }
 }

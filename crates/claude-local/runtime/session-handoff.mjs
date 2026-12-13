@@ -24,7 +24,10 @@ const FULL_ORG = "e0e877d3-8475-44a1-a501-4fc431b085ab";
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const LOCAL_ID_RE = /^local_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 const MAX_JSON_BODY = 64 * 1024;
-const LIVE_SYNC_INTERVAL_MS = 8_000;
+const LIVE_SYNC_FALLBACK_INTERVAL_MS = 60_000;
+const LIVE_SYNC_WATCH_DEBOUNCE_MS = 500;
+const HANDOFF_CACHE_VERSION = 1;
+const HANDOFF_CACHE_MAX_ENTRIES = 2000;
 
 export function shellQuote(value) {
   return `'${String(value ?? "").replace(/'/g, `'\\''`)}'`;
@@ -445,15 +448,61 @@ function buildDesktopSessionRecord(id, summary, nowMs) {
 }
 
 /**
- * 增量同步器状态：缓存已读 `history.jsonl` 字节偏移与各 transcript 的上次处理 mtime，
- * 无新写入时每轮耗费 < 1ms。
+ * 增量同步器状态：缓存已读 `history.jsonl` 字节偏移与各 transcript 的上次处理 mtime/size
+ * （并持久化到本地缓存文件），重启后零全量重扫；首次冷扫按文件头分流非 Desktop 大记录避免阻塞事件循环。
  */
 export function createLiveSyncEngine(opts = {}) {
   const paths = resolveHandoffPaths(opts);
+  const cachePath = opts.cachePath !== undefined
+    ? opts.cachePath
+    : (opts.stateDir
+      ? path.join(opts.stateDir, "session-handoff-cache.json")
+      : path.join(paths.cliDir, ".session-handoff-cache.json"));
   const seenHistoryKeys = new Set();
   let cliHistoryOffset = 0;
   let desktopHistoryOffset = 0;
-  const processedTranscripts = new Map(); // filePath -> mtimeMs
+  const processedTranscripts = new Map(); // filePath -> { mtimeMs, size, summary }
+  let asyncInFlight = null;
+
+  function loadPersistedCache() {
+    if (!cachePath) return;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(cachePath, "utf8"));
+      if (!parsed || parsed.version !== HANDOFF_CACHE_VERSION || !parsed.entries || typeof parsed.entries !== "object") {
+        return;
+      }
+      for (const [filePath, entry] of Object.entries(parsed.entries)) {
+        if (!entry || typeof entry !== "object") continue;
+        const mtimeMs = Number(entry.mtimeMs);
+        const size = Number(entry.size);
+        if (!Number.isFinite(mtimeMs) || !Number.isFinite(size) || size < 0) continue;
+        processedTranscripts.set(filePath, {
+          mtimeMs,
+          size,
+          summary: entry.summary && typeof entry.summary === "object"
+            ? { ...entry.summary, userEntries: [] }
+            : null,
+        });
+      }
+    } catch {
+      // 缓存缺失或损坏时静默回退全量扫描。
+    }
+  }
+
+  function savePersistedCache() {
+    if (!cachePath) return;
+    try {
+      const entriesList = [...processedTranscripts.entries()];
+      if (entriesList.length > HANDOFF_CACHE_MAX_ENTRIES) {
+        entriesList.sort((a, b) => (b[1].mtimeMs || 0) - (a[1].mtimeMs || 0));
+        entriesList.length = HANDOFF_CACHE_MAX_ENTRIES;
+      }
+      const entries = Object.fromEntries(entriesList);
+      atomicWriteJson(cachePath, { version: HANDOFF_CACHE_VERSION, entries });
+    } catch {}
+  }
+
+  loadPersistedCache();
 
   function ingestExistingCliHistory() {
     let stat;
@@ -553,22 +602,128 @@ export function createLiveSyncEngine(opts = {}) {
     return appendHistoryEntries(pending);
   }
 
+  function summarizeForSync(filePath, stat, prev) {
+    if (prev && stat.size > prev.size && prev.summary) {
+      // 增量只读新增尾部字节，避免活跃的 15MB+ 会话全量重读；仅 Desktop 来源收集 userEntries。
+      const deltaText = readTranscriptRange(filePath, prev.size, stat.size);
+      const deltaState = {
+        cwd: prev.summary.cwd,
+        customTitle: prev.summary.customTitle,
+        aiTitle: prev.summary.aiTitle,
+        firstPrompt: prev.summary.firstPrompt,
+        model: prev.summary.model,
+        permissionMode: prev.summary.permissionMode,
+        createdMs: prev.summary.createdMs,
+        hasAssistant: true,
+        entrypoint: prev.summary.entrypoint,
+        userEntries: [],
+      };
+      parseTranscriptText(deltaText, deltaState, {
+        collectUserEntries: prev.summary.entrypoint === "claude-desktop",
+      });
+      return {
+        ...prev.summary,
+        cwd: deltaState.cwd,
+        title: (deltaState.customTitle || deltaState.aiTitle || deltaState.firstPrompt).trim().slice(0, 120) || prev.summary.title,
+        customTitle: deltaState.customTitle,
+        aiTitle: deltaState.aiTitle,
+        model: deltaState.model,
+        permissionMode: deltaState.permissionMode,
+        modifiedMs: Math.round(stat.mtimeMs),
+        entrypoint: deltaState.entrypoint,
+        userEntries: deltaState.userEntries,
+      };
+    }
+    // 大于 192KB 的文件先走头尾 64KB 切片判断 entrypoint；非 claude-desktop 会话无需全量读入内存。
+    if (stat.size > TRANSCRIPT_META_SLICE_BYTES * 3) {
+      const meta = summarizeTranscript(filePath, { includeUserEntries: false });
+      if (!meta || meta.entrypoint !== "claude-desktop") return meta;
+    }
+    return summarizeTranscript(filePath, { includeUserEntries: true });
+  }
+
+  function applySyncedTranscript(id, cliKey, filePath, stat, summary, ctx) {
+    processedTranscripts.set(filePath, {
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      summary: summary ? { ...summary, userEntries: [] } : null,
+    });
+    ctx.cacheDirty = true;
+    if (!summary) return;
+
+    // 1. Desktop 产生的对话记录同步进 ~/.claude/history.jsonl
+    if (summary.entrypoint === "claude-desktop" && summary.userEntries.length) {
+      ctx.historyAdded += appendHistoryEntries(
+        summary.userEntries.map((u) => ({
+          display: u.display,
+          timestamp: u.timestamp,
+          project: u.project,
+          sessionId: id,
+        })),
+      );
+    }
+
+    // 2. CLI 新建或推进的未占用会话，热同步到 Desktop 的 claude-code-sessions/
+    const live = ctx.liveByCli.get(cliKey);
+    const heldByDesktop = live && live.entrypoint === "claude-desktop";
+    if (heldByDesktop) return;
+
+    const existing = ctx.desktopByCli.get(cliKey);
+    if (!existing) {
+      const target = path.join(paths.desktopSessionsDir, `local_${id}.json`);
+      if (!fs.existsSync(target)) {
+        atomicWriteJson(target, buildDesktopSessionRecord(id, summary, ctx.nowMs));
+        ctx.cliImported += 1;
+      }
+    } else if (summary.modifiedMs > existing.lastActivityAt + 2_000) {
+      const updated = {
+        ...existing.raw,
+        lastActivityAt: summary.modifiedMs,
+        ...(summary.customTitle ? { title: summary.customTitle } : {}),
+      };
+      atomicWriteJson(existing.filePath, updated);
+      ctx.desktopUpdated += 1;
+    }
+  }
+
+  function finalizeSyncPass(seenFiles, ctx) {
+    for (const cachedPath of processedTranscripts.keys()) {
+      if (!seenFiles.has(cachedPath)) {
+        processedTranscripts.delete(cachedPath);
+        ctx.cacheDirty = true;
+      }
+    }
+    if (ctx.cacheDirty) savePersistedCache();
+    return {
+      historyAdded: ctx.historyAdded,
+      cliImported: ctx.cliImported,
+      desktopUpdated: ctx.desktopUpdated,
+    };
+  }
+
   function syncOnce() {
     ingestExistingCliHistory();
-    let historyAdded = syncDesktopHistoryFile();
-    let cliImported = 0;
-    let desktopUpdated = 0;
+    const ctx = {
+      historyAdded: syncDesktopHistoryFile(),
+      cliImported: 0,
+      desktopUpdated: 0,
+      cacheDirty: false,
+      desktopByCli: null,
+      liveByCli: null,
+      nowMs: Date.now(),
+    };
 
     let projectDirs = [];
     try {
       projectDirs = fs.readdirSync(paths.projectsDir, { withFileTypes: true }).filter((d) => d.isDirectory());
     } catch {
-      return { historyAdded, cliImported, desktopUpdated };
+      return { historyAdded: ctx.historyAdded, cliImported: 0, desktopUpdated: 0 };
     }
 
     const { byCliId: desktopByCli, tombstones } = readDesktopMetadata(paths.desktopSessionsDir);
-    const liveByCli = readLiveSessions(paths.liveSessionsDir, opts);
-    const nowMs = Date.now();
+    ctx.desktopByCli = desktopByCli;
+    ctx.liveByCli = readLiveSessions(paths.liveSessionsDir, opts);
+    const seenFiles = new Set();
 
     for (const dir of projectDirs) {
       const dirPath = path.join(paths.projectsDir, dir.name);
@@ -584,6 +739,7 @@ export function createLiveSyncEngine(opts = {}) {
         const cliKey = id.toLowerCase();
         if (!UUID_RE.test(cliKey) || tombstones.has(cliKey) || isDeletedInProjectDir(id, names)) continue;
         const filePath = path.join(dirPath, name);
+        seenFiles.add(filePath);
         let stat;
         try {
           stat = fs.statSync(filePath);
@@ -593,112 +749,171 @@ export function createLiveSyncEngine(opts = {}) {
         const prev = processedTranscripts.get(filePath);
         if (prev && prev.mtimeMs === stat.mtimeMs && prev.size === stat.size) continue;
 
-        let summary;
-        if (prev && stat.size > prev.size && prev.summary) {
-          // 增量只读新增尾部字节，避免活跃的 15MB+ 会话每 8 秒全量重读。
-          const deltaText = readTranscriptRange(filePath, prev.size, stat.size);
-          const deltaState = {
-            cwd: prev.summary.cwd,
-            customTitle: prev.summary.customTitle,
-            aiTitle: prev.summary.aiTitle,
-            firstPrompt: prev.summary.firstPrompt,
-            model: prev.summary.model,
-            permissionMode: prev.summary.permissionMode,
-            createdMs: prev.summary.createdMs,
-            hasAssistant: true,
-            entrypoint: prev.summary.entrypoint,
-            userEntries: [],
-          };
-          parseTranscriptText(deltaText, deltaState, { collectUserEntries: true });
-          summary = {
-            ...prev.summary,
-            cwd: deltaState.cwd,
-            title: (deltaState.customTitle || deltaState.aiTitle || deltaState.firstPrompt).trim().slice(0, 120) || prev.summary.title,
-            customTitle: deltaState.customTitle,
-            aiTitle: deltaState.aiTitle,
-            model: deltaState.model,
-            permissionMode: deltaState.permissionMode,
-            modifiedMs: Math.round(stat.mtimeMs),
-            entrypoint: deltaState.entrypoint,
-            userEntries: deltaState.userEntries,
-          };
-        } else {
-          summary = summarizeTranscript(filePath, { includeUserEntries: true });
-        }
-        processedTranscripts.set(filePath, {
-          mtimeMs: stat.mtimeMs,
-          size: stat.size,
-          summary: summary ? { ...summary, userEntries: [] } : null,
-        });
-        if (!summary) continue;
-
-        // 1. Desktop 产生的对话记录同步进 ~/.claude/history.jsonl
-        if (summary.entrypoint === "claude-desktop" && summary.userEntries.length) {
-          historyAdded += appendHistoryEntries(
-            summary.userEntries.map((u) => ({
-              display: u.display,
-              timestamp: u.timestamp,
-              project: u.project,
-              sessionId: id,
-            })),
-          );
-        }
-
-        // 2. CLI 新建或推进的未占用会话，热同步到 Desktop 的 claude-code-sessions/
-        const live = liveByCli.get(cliKey);
-        const heldByDesktop = live && live.entrypoint === "claude-desktop";
-        if (heldByDesktop) continue;
-
-        const existing = desktopByCli.get(cliKey);
-        if (!existing) {
-          const target = path.join(paths.desktopSessionsDir, `local_${id}.json`);
-          if (!fs.existsSync(target)) {
-            atomicWriteJson(target, buildDesktopSessionRecord(id, summary, nowMs));
-            cliImported += 1;
-          }
-        } else if (summary.modifiedMs > existing.lastActivityAt + 2_000) {
-          const updated = {
-            ...existing.raw,
-            lastActivityAt: summary.modifiedMs,
-            ...(summary.customTitle ? { title: summary.customTitle } : {}),
-          };
-          atomicWriteJson(existing.filePath, updated);
-          desktopUpdated += 1;
-        }
+        const summary = summarizeForSync(filePath, stat, prev);
+        applySyncedTranscript(id, cliKey, filePath, stat, summary, ctx);
       }
     }
 
-    return { historyAdded, cliImported, desktopUpdated };
+    return finalizeSyncPass(seenFiles, ctx);
   }
 
-  return { syncOnce };
+  async function syncOnceAsync({ yieldEvery = 1 } = {}) {
+    if (asyncInFlight) return asyncInFlight;
+    const yieldEventLoop = () => new Promise((resolve) => setImmediate(resolve));
+    asyncInFlight = (async () => {
+      ingestExistingCliHistory();
+      const ctx = {
+        historyAdded: syncDesktopHistoryFile(),
+        cliImported: 0,
+        desktopUpdated: 0,
+        cacheDirty: false,
+        desktopByCli: null,
+        liveByCli: null,
+        nowMs: Date.now(),
+      };
+
+      let projectDirs = [];
+      try {
+        projectDirs = (await fs.promises.readdir(paths.projectsDir, { withFileTypes: true }))
+          .filter((d) => d.isDirectory());
+      } catch {
+        return { historyAdded: ctx.historyAdded, cliImported: 0, desktopUpdated: 0 };
+      }
+
+      const { byCliId: desktopByCli, tombstones } = readDesktopMetadata(paths.desktopSessionsDir);
+      ctx.desktopByCli = desktopByCli;
+      ctx.liveByCli = readLiveSessions(paths.liveSessionsDir, opts);
+      const seenFiles = new Set();
+      let processedSinceYield = 0;
+      let statsSinceYield = 0;
+
+      for (const dir of projectDirs) {
+        const dirPath = path.join(paths.projectsDir, dir.name);
+        let names;
+        try {
+          names = await fs.promises.readdir(dirPath);
+        } catch {
+          continue;
+        }
+        for (const name of names) {
+          if (!name.endsWith(".jsonl")) continue;
+          const id = name.slice(0, -".jsonl".length);
+          const cliKey = id.toLowerCase();
+          if (!UUID_RE.test(cliKey) || tombstones.has(cliKey) || isDeletedInProjectDir(id, names)) continue;
+          const filePath = path.join(dirPath, name);
+          seenFiles.add(filePath);
+          let stat;
+          try {
+            stat = await fs.promises.stat(filePath);
+          } catch {
+            continue;
+          }
+          statsSinceYield += 1;
+          const prev = processedTranscripts.get(filePath);
+          if (prev && prev.mtimeMs === stat.mtimeMs && prev.size === stat.size) {
+            if (statsSinceYield >= 32) {
+              statsSinceYield = 0;
+              await yieldEventLoop();
+            }
+            continue;
+          }
+
+          const summary = summarizeForSync(filePath, stat, prev);
+          applySyncedTranscript(id, cliKey, filePath, stat, summary, ctx);
+          processedSinceYield += 1;
+          if (processedSinceYield >= yieldEvery) {
+            processedSinceYield = 0;
+            statsSinceYield = 0;
+            await yieldEventLoop();
+          }
+        }
+      }
+
+      return finalizeSyncPass(seenFiles, ctx);
+    })().finally(() => {
+      asyncInFlight = null;
+    });
+    return asyncInFlight;
+  }
+
+  return { syncOnce, syncOnceAsync, cachePath };
 }
 
 export function startLiveSessionSync(opts = {}) {
+  const paths = resolveHandoffPaths(opts);
   const engine = createLiveSyncEngine(opts);
+  const isClientActive = typeof opts.isClientActive === "function" ? opts.isClientActive : () => true;
+  const fallbackIntervalMs = opts.intervalMs || LIVE_SYNC_FALLBACK_INTERVAL_MS;
+  const watchDebounceMs = opts.watchDebounceMs ?? LIVE_SYNC_WATCH_DEBOUNCE_MS;
   let timer = null;
+  let watchTimer = null;
+  let watcher = null;
+  let watchDirty = false;
   let stopped = false;
-  const run = () => {
+
+  const runAsync = () => {
     if (stopped) return;
-    try {
-      engine.syncOnce();
-    } catch {}
+    watchDirty = false;
+    engine.syncOnceAsync().catch(() => {});
   };
+
+  const scheduleDebouncedWatch = () => {
+    if (stopped) return;
+    watchDirty = true;
+    if (watchTimer) clearTimeout(watchTimer);
+    watchTimer = setTimeout(() => {
+      watchTimer = null;
+      runAsync();
+    }, watchDebounceMs);
+    watchTimer.unref?.();
+  };
+
+  const startWatcher = () => {
+    if (stopped || watcher || opts.disableWatch) return;
+    try {
+      if (!fs.existsSync(paths.projectsDir)) return;
+      watcher = fs.watch(paths.projectsDir, { recursive: true }, (_event, filename) => {
+        if (filename && !String(filename).endsWith(".jsonl")) return;
+        scheduleDebouncedWatch();
+      });
+      watcher.on("error", () => {
+        try { watcher?.close(); } catch {}
+        watcher = null;
+      });
+      watcher.unref?.();
+    } catch {
+      watcher = null;
+    }
+  };
+
   const initial = setTimeout(() => {
-    run();
+    runAsync();
+    startWatcher();
     if (!stopped) {
-      timer = setInterval(run, opts.intervalMs || LIVE_SYNC_INTERVAL_MS);
+      timer = setInterval(() => {
+        if (stopped) return;
+        if (!watcher) startWatcher();
+        if (!watchDirty && !isClientActive()) return;
+        runAsync();
+      }, fallbackIntervalMs);
       timer.unref?.();
     }
-  }, opts.initialDelayMs ?? 3_000);
+  }, opts.initialDelayMs ?? 4_000);
   initial.unref?.();
   return {
     syncOnce: () => engine.syncOnce(),
+    syncOnceAsync: () => engine.syncOnceAsync(),
     stop() {
       stopped = true;
       clearTimeout(initial);
+      if (watchTimer) clearTimeout(watchTimer);
+      watchTimer = null;
       if (timer) clearInterval(timer);
       timer = null;
+      if (watcher) {
+        try { watcher.close(); } catch {}
+        watcher = null;
+      }
     },
   };
 }

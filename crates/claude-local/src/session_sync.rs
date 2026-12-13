@@ -9,6 +9,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
 /// 完整功能模式的 mock 账号/组织（与 tools/claude-local/proxy.mjs 里的 ACCOUNT.id / ORG.uuid 一致）。
@@ -32,6 +33,55 @@ pub struct SyncReport {
 const LOCAL_PREFIX: &str = "local_";
 const DELETED_PREFIX: &str = "deleted_";
 const ARCHIVED_INDEX_FILE: &str = "archived-sessions.idx";
+const MAX_SESSION_SYNC_BACKUPS: usize = 5;
+
+static REPORTED_MISSING_TRANSCRIPTS: OnceLock<Mutex<HashSet<(String, String)>>> = OnceLock::new();
+
+fn should_report_missing_transcript(id: &str, cwd: &str) -> bool {
+    let seen = REPORTED_MISSING_TRANSCRIPTS.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut guard = seen.lock().unwrap_or_else(|e| e.into_inner());
+    guard.insert((id.to_string(), cwd.to_string()))
+}
+
+fn paths_same_file(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+pub(crate) fn prune_old_backups(backup_root: &Path, keep: usize) {
+    let Ok(entries) = fs::read_dir(backup_root) else {
+        return;
+    };
+    let mut dirs: Vec<(String, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if !entry.file_type().ok()?.is_dir() {
+                return None;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            // 仅清理带时间戳目录（例如 20261213-101500 或 pre-symlink-1796...）
+            if name.chars().next().is_some_and(|c| c.is_ascii_digit()) || name.starts_with("pre-symlink-") {
+                Some((name, path))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if dirs.len() <= keep {
+        return;
+    }
+    dirs.sort_by(|a, b| a.0.cmp(&b.0));
+    let remove_count = dirs.len() - keep;
+    for (_, path) in dirs.into_iter().take(remove_count) {
+        let _ = fs::remove_dir_all(path);
+    }
+}
 
 #[derive(Clone, Debug)]
 struct Tombstone {
@@ -332,21 +382,30 @@ fn sync_transcripts(
                 fs::copy(&src, &dst)?;
             }
             (Some(src), true) => {
-                let src_bytes = fs::read(&src)?;
-                let dst_bytes = fs::read(&dst)?;
-                if src_bytes != dst_bytes && src_bytes.len() > dst_bytes.len() {
-                    let backup_dir = backup.join(backup_stamp()).join("transcripts");
-                    fs::create_dir_all(&backup_dir)?;
-                    fs::copy(&dst, backup_dir.join(format!("{id}.jsonl")))?;
-                    crate::fsutil::atomic_write(&dst, &src_bytes)?;
+                // 先按 canonicalize 排除同一文件（如软链目录），再按文件长度短路：
+                // 替换条件仅为 src.len() > dst.len()，无需整文件读入内存逐字节比较。
+                if paths_same_file(&src, &dst) {
+                    continue;
                 }
+                let src_len = fs::metadata(&src)?.len();
+                let dst_len = fs::metadata(&dst)?.len();
+                if src_len <= dst_len {
+                    continue;
+                }
+                let src_bytes = fs::read(&src)?;
+                let backup_dir = backup.join(backup_stamp()).join("transcripts");
+                fs::create_dir_all(&backup_dir)?;
+                fs::copy(&dst, backup_dir.join(format!("{id}.jsonl")))?;
+                crate::fsutil::atomic_write(&dst, &src_bytes)?;
             }
             (None, exists) if !exists => {
                 report.missing_transcripts += 1;
-                let _ = crate::host::diagnostic(
-                    "claude_session_sync.missing_transcript",
-                    serde_json::json!({"cliSessionId": id, "cwd": cwd}),
-                );
+                if should_report_missing_transcript(&id, cwd) {
+                    let _ = crate::host::diagnostic(
+                        "claude_session_sync.missing_transcript",
+                        serde_json::json!({"cliSessionId": id, "cwd": cwd}),
+                    );
+                }
             }
             _ => {}
         }
@@ -355,7 +414,7 @@ fn sync_transcripts(
             let dir = config.join("projects").join(&escaped).join(&id);
             if dir.is_dir() {
                 let out = target.join("projects").join(&escaped).join(&id);
-                if !out.exists() {
+                if !out.exists() && !paths_same_file(&dir, &out) {
                     copy_dir(&dir, &out)?;
                 }
             }
@@ -595,6 +654,7 @@ pub fn sync_sessions(
     report.skipped_deleted = skipped_ids.len();
     sync_archived_index(&three_p)?;
     sync_archived_index(&full)?;
+    prune_old_backups(backup_root, MAX_SESSION_SYNC_BACKUPS);
     Ok(report)
 }
 
@@ -848,5 +908,59 @@ mod tests {
         let proxy = include_str!("../runtime/proxy.mjs");
         assert!(proxy.contains(FULL_ACCOUNT), "proxy.mjs 的 ACCOUNT.id 变了");
         assert!(proxy.contains(FULL_ORG), "proxy.mjs 的 ORG.uuid 变了");
+    }
+
+    #[test]
+    fn sync_transcripts_short_circuits_equal_length_and_same_symlink() {
+        let temp = tempfile::tempdir().unwrap();
+        let src_cfg = temp.path().join("src");
+        let dst_cfg = temp.path().join("dst");
+        let backup = temp.path().join("backup");
+        let meta = serde_json::json!({
+            "sessionId": "s1",
+            "cliSessionId": "cli-s1",
+            "cwd": "/Users/mac/Desktop/reclaude2api",
+        });
+
+        let src_file = transcript(&src_cfg, "s1", 3);
+        let dst_file = transcript(&dst_cfg, "s1", 3);
+        // 相同长度不同内容时按 len 短路：不覆盖、不建备份
+        fs::write(&dst_file, "y\ny\ny\n").unwrap();
+        let mut report = SyncReport::default();
+        sync_transcripts(&meta, &[src_cfg.clone()], &[dst_cfg.clone()], &backup, &mut report).unwrap();
+        assert_eq!(fs::read_to_string(&dst_file).unwrap(), "y\ny\ny\n");
+        assert!(!backup.exists());
+
+        // src 更长时才会备份旧 dst 并覆盖
+        fs::write(&src_file, "a\nb\nc\nd\n").unwrap();
+        sync_transcripts(&meta, &[src_cfg.clone()], &[dst_cfg.clone()], &backup, &mut report).unwrap();
+        assert_eq!(fs::read_to_string(&dst_file).unwrap(), "a\nb\nc\nd\n");
+        assert!(backup.exists());
+
+        // 软链指向同一文件时直接跳过
+        #[cfg(unix)]
+        {
+            let linked_cfg = temp.path().join("linked");
+            fs::create_dir_all(&linked_cfg).unwrap();
+            std::os::unix::fs::symlink(dst_cfg.join("projects"), linked_cfg.join("projects")).unwrap();
+            assert!(paths_same_file(
+                &linked_cfg.join("projects/-Users-mac-Desktop-reclaude2api/cli-s1.jsonl"),
+                &dst_file
+            ));
+        }
+    }
+
+    #[test]
+    fn prune_old_backups_keeps_only_newest_n() {
+        let temp = tempfile::tempdir().unwrap();
+        for name in ["20261201-010000", "20261202-010000", "20261203-010000", "20261204-010000", "other-keep"] {
+            fs::create_dir_all(temp.path().join(name)).unwrap();
+        }
+        prune_old_backups(temp.path(), 2);
+        assert!(!temp.path().join("20261201-010000").exists());
+        assert!(!temp.path().join("20261202-010000").exists());
+        assert!(temp.path().join("20261203-010000").exists());
+        assert!(temp.path().join("20261204-010000").exists());
+        assert!(temp.path().join("other-keep").exists());
     }
 }
