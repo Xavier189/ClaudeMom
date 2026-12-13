@@ -1124,6 +1124,66 @@ button.cm-update-chip:hover { background: var(--cm-accent); color: #fff; }
 .cm-crash { padding: 32px; }
 .cm-crash pre { white-space: pre-wrap; font: 12px/1.5 var(--cm-mono); color: var(--cm-danger); }
 
+/* ── 存储空间清理面板 ───────────────────────── */
+.cm-storage-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.cm-storage-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--cm-radius);
+  border: 1px solid var(--cm-line);
+  background: var(--cm-field);
+  cursor: pointer;
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+.cm-storage-row:hover { border-color: var(--cm-line-strong); }
+.cm-storage-row[data-disabled="true"] { opacity: 0.62; cursor: not-allowed; }
+.cm-storage-row input[type="checkbox"] {
+  margin-top: 2px;
+  accent-color: var(--cm-accent);
+  width: 15px;
+  height: 15px;
+  flex: none;
+}
+.cm-storage-info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 1;
+  min-width: 0;
+}
+.cm-storage-title {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.cm-storage-title strong { font-size: 12.5px; font-weight: 600; }
+.cm-storage-size {
+  font-size: 12px;
+  font-weight: 650;
+  color: var(--cm-accent);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.cm-storage-desc { font-size: 11.5px; color: var(--cm-muted); line-height: 1.45; }
+.cm-storage-path {
+  font-family: var(--cm-mono);
+  font-size: 11px;
+  color: var(--cm-muted);
+  opacity: 0.85;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cm-storage-warn { font-size: 11px; color: var(--cm-warn); }
+.cm-storage-empty { font-size: 12px; color: var(--cm-muted); padding: 4px 0; }
+
 /* 较窄窗口下能力卡片自动收敛 */
 @media (max-width: 820px) {
   .cm-feat-grid { grid-template-columns: 1fr; }

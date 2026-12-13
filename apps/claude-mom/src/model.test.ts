@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { SECRET_MASK, claudeState, compareVersions, configInputText, configValues, emptyProfile, extensionRuntimeNote, formatWindow, hostOf, localizedText, modelLabel, normalizeModels, parseConfigInput, profileProblem, restartMessage, setupSteps, templateLabel, type ClaudeStatus, type ExtensionConfigField, type ExtensionInfo } from "./model.ts";
+import { SECRET_MASK, claudeState, compareVersions, configInputText, configValues, emptyProfile, extensionRuntimeNote, formatBytes, formatWindow, hostOf, localizedText, modelLabel, normalizeModels, parseConfigInput, profileProblem, restartMessage, setupSteps, templateLabel, type ClaudeStatus, type ExtensionConfigField, type ExtensionInfo } from "./model.ts";
 
 const status = (patch: Partial<ClaudeStatus> = {}): ClaudeStatus => ({
   supported: true, sourceApp: "", version: "1.0", claudeRunning: false, running: false, connected: false,
@@ -180,4 +180,12 @@ test("QR encoder produces valid ISO 18004 matrices with finder/timing patterns a
   const svg = qrSvgData(url, 2);
   assert.equal(svg.viewBoxSize, qr.size + 4);
   assert.ok(svg.path.startsWith("M2,2h1v1h-1z"));
+});
+
+test("formatBytes formats byte sizes cleanly across B/KB/MB/GB", () => {
+  assert.equal(formatBytes(0), "0 B");
+  assert.equal(formatBytes(512), "512 B");
+  assert.equal(formatBytes(1536), "1.5 KB");
+  assert.equal(formatBytes(156 * 1024 * 1024), "156 MB");
+  assert.equal(formatBytes(Math.round(9.9 * 1024 * 1024 * 1024)), "9.9 GB");
 });
