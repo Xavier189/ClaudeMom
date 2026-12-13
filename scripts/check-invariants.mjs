@@ -168,7 +168,7 @@ export const PERSONAL_INVARIANTS = [
     mustContain: [
       'from "./session-handoff.mjs"',
       "handleSessionHandoffRequest(req, res, url",
-      "startLiveSessionSync()",
+      "startLiveSessionSync(",
       "STATIC_ASSET_LRU",
       "sendResolvedBootstrap(",
       'features["4293378213"] = forcedDesktopFeature(false)',

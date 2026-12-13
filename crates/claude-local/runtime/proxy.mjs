@@ -241,6 +241,7 @@ const POLICY_LIMITS = { restrictions: {}, compliance_taints: [], defaults: {}, a
 const DICTATION_ALLOWED_HOSTS = new Set(["claude.ai", "claude.com", "api.anthropic.com"]);
 const DESKTOP_WEB_ORIGINS = new Set(["https://claude.ai", "https://claude.com"]);
 let lastClientAt = null;
+let lastClientMs = 0;
 let listeningPort = PORT;
 let persistenceWarning = null;
 
@@ -598,11 +599,12 @@ function writeReady() {
 
 function noteClient() {
   lastClientAt = now();
+  lastClientMs = Date.now();
   if (!readyWriteTimer) {
     readyWriteTimer = setTimeout(() => {
       readyWriteTimer = undefined;
       writeReady();
-    }, 500);
+    }, 2_000);
     readyWriteTimer.unref();
   }
 }
@@ -5082,7 +5084,10 @@ outer.on("connect", (req, clientSocket, head) => {
 });
 
 const liveSessionSync = runtime.managed && process.env.CLAUDE_LOCAL_DISABLE_LIVE_SYNC !== "1"
-  ? startLiveSessionSync()
+  ? startLiveSessionSync({
+      stateDir: READY_FILE ? path.dirname(READY_FILE) : here,
+      isClientActive: () => lastClientMs > 0 && Date.now() - lastClientMs < 10 * 60_000,
+    })
   : null;
 
 outer.listen(PORT, "127.0.0.1", () => {
