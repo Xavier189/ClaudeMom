@@ -1306,6 +1306,10 @@ fn gracefully_close_desktop_pids(pids: &[u32], timeout: Duration) -> Result<bool
     Ok(claude_processes()?.is_empty())
 }
 
+pub(crate) fn is_claude_running() -> bool {
+    claude_processes().is_ok_and(|pids| !pids.is_empty())
+}
+
 /// 进程列表里有没有本程序在这个端口上启动的 Claude（`--proxy-server` 或第三方模式的标记）：
 /// 逐行、按空白切分，整词等于完整标志才算。
 fn processes_use_proxy(processes: &str, port: u16) -> bool {

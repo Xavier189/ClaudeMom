@@ -418,3 +418,39 @@ export function templateLabel(template: { build: string; builtAt: number | null 
   const day = `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
   return `${day} · ${template.build}`;
 }
+
+export type StorageItem = {
+  id: string;
+  title: string;
+  description: string;
+  pathDisplay: string;
+  bytes: number;
+  recommended: boolean;
+  requiresStopped: boolean;
+  warning?: string;
+};
+
+export type StorageReport = {
+  totalBytes: number;
+  items: StorageItem[];
+};
+
+export type StorageCleanupResult = {
+  freedBytes: number;
+  cleanedIds: string[];
+  skipped: string[];
+  report: StorageReport;
+};
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let value = bytes;
+  let idx = 0;
+  while (value >= 1024 && idx < units.length - 1) {
+    value /= 1024;
+    idx += 1;
+  }
+  const decimals = idx === 0 ? 0 : value >= 100 ? 0 : value >= 10 ? 1 : 2;
+  return `${Number(value.toFixed(decimals))} ${units[idx]}`;
+}

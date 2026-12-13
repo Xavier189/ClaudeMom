@@ -47,6 +47,7 @@ import {
   configValues,
   emptyProfile,
   extensionRuntimeNote,
+  formatBytes,
   formatWindow,
   hostOf,
   isOk,
@@ -63,6 +64,8 @@ import {
   type ClaudeStatus,
   type CommandResult,
   type ExtensionConfigField,
+  type StorageCleanupResult,
+  type StorageReport,
   type ExtensionInfo,
   type MarketEntry,
   type RemoteControlInfo,
@@ -1798,7 +1801,7 @@ function SystemSettings({ status, busy, onConfigure, onAction, onNotice }: {
         <span className="cm-card-label">会话与 Claude Code</span>
         <Toggle
           checked={config.codeShareHome ?? true}
-          detail="开：Code 页签和命令行共用 ~/.claude（会话、MCP、插件同一份；~/.claude/settings.json 里的接口地址优先）。关：用独立目录，走这里选的上游。"
+          detail="开（推荐）：只维护一份 ~/.claude，会话、插件、Skills 与写入权限完全原生无软链限制（~/.claude/settings.json 里的接口地址优先）。关：用独立目录，走这里选的上游。"
           disabled={disabled}
           label="和命令行共用 ~/.claude"
           onChange={(next) => onConfigure({ codeShareHome: next })}
@@ -1816,6 +1819,8 @@ function SystemSettings({ status, busy, onConfigure, onAction, onNotice }: {
           </button>
         </div>
       </section>
+
+      <StorageCleanupSection claudeRunning={status.claudeRunning} disabled={disabled} onNotice={onNotice} />
 
       <section className="cm-card">
         <span className="cm-card-label">模拟账号外观</span>
@@ -1862,5 +1867,143 @@ function SystemSettings({ status, busy, onConfigure, onAction, onNotice }: {
         </div>
       </section>
     </div>
+  );
+}
+
+function StorageCleanupSection({ claudeRunning, disabled, onNotice }: {
+  claudeRunning: boolean;
+  disabled: boolean;
+  onNotice: (text: string, tone?: "ok" | "error") => void;
+}) {
+  const [report, setReport] = useState<StorageReport | null>(null);
+  const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  const [scanning, setScanning] = useState(false);
+  const [cleaning, setCleaning] = useState(false);
+
+  const runScan = useCallback(async () => {
+    setScanning(true);
+    try {
+      const res = await invoke<CommandResult<StorageReport>>("claude_local_storage_scan");
+      if (!isOk(res)) {
+        onNotice(res.message || "扫描存储失败", "error");
+        return;
+      }
+      setReport({ totalBytes: res.totalBytes, items: res.items });
+      setSelected(new Set(res.items.filter((item) => item.recommended && (!item.requiresStopped || !claudeRunning)).map((item) => item.id)));
+    } catch (error) {
+      onNotice(String(error), "error");
+    } finally {
+      setScanning(false);
+    }
+  }, [claudeRunning, onNotice]);
+
+  useEffect(() => {
+    void runScan();
+  }, [runScan]);
+
+  const toggleItem = (id: string) => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const selectedItems = useMemo(
+    () => (report?.items ?? []).filter((item) => selected.has(item.id)),
+    [report, selected],
+  );
+  const selectedBytes = useMemo(
+    () => selectedItems.reduce((sum, item) => sum + item.bytes, 0),
+    [selectedItems],
+  );
+
+  const runClean = async () => {
+    if (selectedItems.length === 0) return;
+    const ok = await ask(
+      `确定清理已勾选的 ${selectedItems.length} 项（预计释放 ${formatBytes(selectedBytes)}）？\n\n仅清理白名单中的旧缓存、历史备份与未使用模式目录；绝不触碰 ~/.claude、当前内置 CLI 与听写补丁。`,
+      { title: "清理可回收存储", kind: "warning", okLabel: "确认清理", cancelLabel: "取消" },
+    );
+    if (!ok) return;
+    setCleaning(true);
+    try {
+      const res = await invoke<CommandResult<StorageCleanupResult>>("claude_local_storage_clean", {
+        ids: selectedItems.map((item) => item.id),
+      });
+      if (!isOk(res)) {
+        onNotice(res.message || "清理存储失败", "error");
+        return;
+      }
+      setReport(res.report);
+      setSelected(new Set());
+      const freedText = res.freedBytes > 0 ? `已释放 ${formatBytes(res.freedBytes)}。` : "";
+      onNotice(`${freedText}${res.message}`.trim(), "ok");
+    } catch (error) {
+      onNotice(String(error), "error");
+    } finally {
+      setCleaning(false);
+    }
+  };
+
+  const busyNow = disabled || scanning || cleaning;
+
+  return (
+    <section className="cm-card">
+      <div className="cm-card-head">
+        <span className="cm-card-label">存储空间清理</span>
+        <span className="cm-tag" data-tone={report && report.totalBytes > 0 ? "accent" : "ok"}>
+          {scanning ? "扫描中…" : report ? (report.totalBytes > 0 ? `可回收 ${formatBytes(report.totalBytes)}` : "无需清理") : "未扫描"}
+        </span>
+      </div>
+      <span className="cm-toggle-desc">
+        仅列出可安全回收的旧 3P 残留、旧独立目录、历史备份与过期缓存，自动保护 ~/.claude、听写补丁与 VM 增量基座。
+      </span>
+      {report && report.items.length > 0 ? (
+        <div className="cm-storage-list">
+          {report.items.map((item) => {
+            const blockedByRun = item.requiresStopped && claudeRunning;
+            const checked = selected.has(item.id) && !blockedByRun;
+            return (
+              <label className="cm-storage-row" data-disabled={blockedByRun || undefined} key={item.id}>
+                <input
+                  checked={checked}
+                  disabled={busyNow || blockedByRun}
+                  onChange={() => toggleItem(item.id)}
+                  type="checkbox"
+                />
+                <div className="cm-storage-info">
+                  <div className="cm-storage-title">
+                    <strong>{item.title}</strong>
+                    <span className="cm-storage-size">{formatBytes(item.bytes)}</span>
+                  </div>
+                  <span className="cm-storage-desc">{item.description}</span>
+                  <span className="cm-storage-path">{item.pathDisplay}</span>
+                  {item.warning ? <span className="cm-storage-warn">{item.warning}</span> : null}
+                </div>
+              </label>
+            );
+          })}
+        </div>
+      ) : report ? (
+        <span className="cm-storage-empty">没有发现多余的旧缓存或备份目录。</span>
+      ) : null}
+      <div className="cm-row-actions">
+        <button className="cm-btn cm-btn-small" disabled={busyNow} onClick={() => void runScan()} type="button">
+          {scanning ? <Loader2 className="cm-spin" /> : <RefreshCw />}重新扫描
+        </button>
+        {report && report.items.length > 0 ? (
+          <button
+            className="cm-btn cm-btn-small cm-btn-danger"
+            disabled={busyNow || selectedItems.length === 0}
+            onClick={() => void runClean()}
+            type="button"
+          >
+            {cleaning ? <Loader2 className="cm-spin" /> : <Trash2 />}
+            清理所选项{selectedBytes > 0 ? `（${formatBytes(selectedBytes)}）` : ""}
+          </button>
+        ) : null}
+      </div>
+    </section>
   );
 }

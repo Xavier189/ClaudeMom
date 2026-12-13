@@ -90,6 +90,8 @@ pub fn run() {
             commands::claude_mom_set_autostart,
             commands::dictation_local_model_status,
             commands::download_dictation_local_model,
+            commands::claude_local_storage_scan,
+            commands::claude_local_storage_clean,
         ])
         .build(tauri::generate_context!());
     let app = match app {

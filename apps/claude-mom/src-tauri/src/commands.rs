@@ -414,3 +414,33 @@ pub async fn download_dictation_local_model() -> CommandResult<Value> {
         Err(error) => failed(&error.message, json!({})),
     }
 }
+
+// ── 本机存储空间扫描与安全清理 ────────────────────────────────────────────
+
+#[tauri::command]
+pub async fn claude_local_storage_scan() -> CommandResult<claude_local::storage::StorageReport> {
+    match tauri::async_runtime::spawn_blocking(claude_local::storage::scan).await {
+        Ok(Ok(report)) => ok("存储空间扫描完成。", report),
+        Ok(Err(error)) => failed(&format!("{error:#}"), claude_local::storage::StorageReport::default()),
+        Err(error) => failed(&format!("扫描存储空间失败：{error}"), claude_local::storage::StorageReport::default()),
+    }
+}
+
+#[tauri::command]
+pub async fn claude_local_storage_clean(ids: Vec<String>) -> CommandResult<claude_local::storage::CleanupResult> {
+    match tauri::async_runtime::spawn_blocking(move || claude_local::storage::clean(&ids)).await {
+        Ok(Ok(result)) => {
+            let mut message = if result.cleaned_ids.is_empty() {
+                "没有清理任何项。".to_string()
+            } else {
+                format!("已清理 {} 项。", result.cleaned_ids.len())
+            };
+            if !result.skipped.is_empty() {
+                message.push_str(&format!(" 已跳过：{}。", result.skipped.join("；")));
+            }
+            ok(&message, result)
+        }
+        Ok(Err(error)) => failed(&format!("{error:#}"), claude_local::storage::CleanupResult::default()),
+        Err(error) => failed(&format!("清理存储失败：{error}"), claude_local::storage::CleanupResult::default()),
+    }
+}

@@ -12,6 +12,7 @@ mod host;
 pub mod node;
 pub mod session_sync;
 pub mod settings;
+pub mod storage;
 pub mod sysproxy;
 #[doc(hidden)]
 pub mod test_sandbox;
