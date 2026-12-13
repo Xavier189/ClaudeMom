@@ -654,6 +654,10 @@ const projectApi = createProjectApi({
   decodeJsonBody,
 });
 
+function isRetryableStaleSocketError(reqObj, err) {
+  return Boolean(reqObj?.reusedSocket && (err?.code === "ECONNRESET" || err?.code === "EPIPE"));
+}
+
 function completeWithGateway({ system, user, model, maxTokens = 2048 }) {
   return new Promise((resolve, reject) => {
     let target;
@@ -671,24 +675,23 @@ function completeWithGateway({ system, user, model, maxTokens = 2048 }) {
       ...(system ? { system } : {}),
       messages: [{ role: "user", content: user }],
     });
-    const greq = gatewayRequest(
-      target,
-      {
-        hostname: target.hostname,
-        port: target.port || (target.protocol === "https:" ? 443 : 80),
-        path: target.pathname + target.search,
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "content-length": Buffer.byteLength(payload),
-          "x-api-key": runtime.key,
-          authorization: `Bearer ${runtime.key}`,
-          "anthropic-version": "2023-06-01",
-          ...opencodeSessionHeaders(target, () => null),
-        },
-        timeout: 25000,
+    const reqOptions = {
+      hostname: target.hostname,
+      port: target.port || (target.protocol === "https:" ? 443 : 80),
+      path: target.pathname + target.search,
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "content-length": Buffer.byteLength(payload),
+        "x-api-key": runtime.key,
+        authorization: `Bearer ${runtime.key}`,
+        "anthropic-version": "2023-06-01",
+        ...opencodeSessionHeaders(target, () => null),
       },
-      (gres) => {
+      timeout: 25000,
+    };
+    const sendAttempt = (attempt) => {
+      const greq = gatewayRequest(target, reqOptions, (gres) => {
         const chunks = [];
         let size = 0;
         gres.on("data", (c) => { if (size < 256 * 1024) { chunks.push(c); size += c.length; } });
@@ -708,11 +711,17 @@ function completeWithGateway({ system, user, model, maxTokens = 2048 }) {
           }
         });
         gres.on("error", reject);
-      },
-    );
-    greq.on("timeout", () => greq.destroy(new Error("Memory gateway request timed out")));
-    greq.on("error", reject);
-    greq.end(payload);
+      });
+      greq.on("timeout", () => greq.destroy(new Error("Memory gateway request timed out")));
+      greq.on("error", (err) => {
+        if (attempt === 0 && isRetryableStaleSocketError(greq, err)) {
+          return sendAttempt(1);
+        }
+        reject(err);
+      });
+      greq.end(payload);
+    };
+    sendAttempt(0);
   });
 }
 
@@ -1022,14 +1031,29 @@ function mergeSettingsPatch(target, patch) {
   return next;
 }
 
-function readMockTemplate(slug, synthetic) {
-  const f = path.join(POC_MOCK, "api", `${slug}.json`);
-  if (!dataManaged && fs.existsSync(f)) {
-    try {
-      return JSON.parse(fs.readFileSync(f, "utf8"));
-    } catch {}
+const JSON_FILE_CACHE = new Map(); // filePath -> { mtimeMs, size, value }
+
+function readCachedJsonFile(filePath) {
+  try {
+    const stat = fs.statSync(filePath);
+    const cached = JSON_FILE_CACHE.get(filePath);
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      return cached.value;
+    }
+    const value = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    JSON_FILE_CACHE.set(filePath, { mtimeMs: stat.mtimeMs, size: stat.size, value });
+    return value;
+  } catch {
+    JSON_FILE_CACHE.delete(filePath);
+    return undefined;
   }
-  return synthetic;
+}
+
+function readMockTemplate(slug, synthetic) {
+  if (dataManaged) return synthetic;
+  const f = path.join(POC_MOCK, "api", `${slug}.json`);
+  const cached = readCachedJsonFile(f);
+  return cached !== undefined ? structuredClone(cached) : synthetic;
 }
 
 function localMembership() {
@@ -1557,13 +1581,8 @@ let REST_CONV_TEMPLATE = null;
 function loadRecordedSkills() {
   if (dataManaged) return [];
   const f = path.join(POC_MOCK, "api", "skills.json");
-  if (!fs.existsSync(f)) return [];
-  try {
-    const data = JSON.parse(fs.readFileSync(f, "utf8"));
-    return Array.isArray(data?.skills) ? data.skills : [];
-  } catch {
-    return [];
-  }
+  const data = readCachedJsonFile(f);
+  return Array.isArray(data?.skills) ? data.skills : [];
 }
 
 // 记忆（#43 + 本地 Melange 扩展）：设置页按前端 Zod 契约读写并随 state.json 持久化；
@@ -3352,23 +3371,46 @@ function forwardGateway(req, res, requestPath, raw) {
   const beta = gatewayBetaHeader(headers["anthropic-beta"], runtime.key);
   if (beta) headers["anthropic-beta"] = beta;
   else delete headers["anthropic-beta"];
-  const up = gatewayRequest(target, {
+  const reqOptions = {
     hostname: target.hostname, port: target.port || (target.protocol === "https:" ? 443 : 80),
     path: target.pathname + target.search, method: req.method, headers, timeout: 300000,
-  }, (response) => {
-    res.socket?.setNoDelay?.(true);
-    res.writeHead(response.statusCode, response.headers);
-    response.on("error", () => res.destroy());
-    response.pipe(res);
-  });
-  up.on("timeout", () => up.destroy(new Error("gateway timeout")));
-  up.on("error", () => {
-    if (res.headersSent) return res.destroy();
-    json(res, { type: "error", error: { type: "api_error", message: "Local gateway unavailable" } }, 502);
-  });
-  req.once("aborted", () => up.destroy());
-  res.once("close", () => { if (!res.writableEnded) up.destroy(); });
-  up.end(body);
+  };
+  let activeUp = null;
+  let clientClosed = false;
+  const onClientAbort = () => {
+    clientClosed = true;
+    activeUp?.destroy();
+  };
+  const onResClose = () => {
+    if (!res.writableEnded) {
+      clientClosed = true;
+      activeUp?.destroy();
+    }
+  };
+  req.once("aborted", onClientAbort);
+  res.once("close", onResClose);
+
+  const sendAttempt = (attempt) => {
+    const up = gatewayRequest(target, reqOptions, (response) => {
+      res.socket?.setNoDelay?.(true);
+      res.writeHead(response.statusCode, response.headers);
+      response.on("error", () => res.destroy());
+      response.pipe(res);
+    });
+    activeUp = up;
+    up.on("timeout", () => up.destroy(new Error("gateway timeout")));
+    up.on("error", (err) => {
+      if (up !== activeUp) return;
+      if (attempt === 0 && !clientClosed && !res.headersSent && isRetryableStaleSocketError(up, err)) {
+        log(`gateway stale keep-alive socket reset (${err.code}); retrying once`);
+        return sendAttempt(1);
+      }
+      if (res.headersSent) return res.destroy();
+      json(res, { type: "error", error: { type: "api_error", message: "Local gateway unavailable" } }, 502);
+    });
+    up.end(body);
+  };
+  sendAttempt(0);
 }
 
 // 测试/运维可把某主机的上游重定向到本地 fixture；默认保留原始主机走 https。
@@ -3496,18 +3538,18 @@ function upstreamRequest(target, options, callback) {
   return https.request({ ...options, agent: viaProxy ? tunnelAgent : directAgent }, callback);
 }
 
-// 模型请求使用专用长连接池（保活 60s + LIFO 复用热连接 + 禁 Nagle），避免每轮思考/阅读超 5s 后重做 TCP+TLS 握手，
-// 且不设窄并发上限，防止并行子代理/工具流互相排队。
+// 模型请求使用专用长连接池（保活 25s + LIFO 复用热连接 + 禁 Nagle），主动早于常见中转网关/ALB
+// 空闲超时回收连接并配合 reusedSocket 单次重试，避免思考后复用半开连接偶发 502；不设窄并发上限，防止并行子代理排队。
 const GATEWAY_DIRECT_POOL = {
   keepAlive: true,
-  keepAliveMsecs: 30_000,
+  keepAliveMsecs: 15_000,
   maxSockets: 64,
-  timeout: 60_000,
+  timeout: 25_000,
   scheduling: "lifo",
 };
 const gatewayHttpAgent = new http.Agent(GATEWAY_DIRECT_POOL);
 const gatewayHttpsAgent = new https.Agent(GATEWAY_DIRECT_POOL);
-const gatewayTunnelAgent = UPSTREAM_PROXY ? new UpstreamTunnelAgent({ keepAlive: true, keepAliveMsecs: 30_000, scheduling: "lifo" }) : null;
+const gatewayTunnelAgent = UPSTREAM_PROXY ? new UpstreamTunnelAgent({ keepAlive: true, keepAliveMsecs: 15_000, timeout: 25_000, scheduling: "lifo" }) : null;
 
 /**
  * 发往模型网关（用户配置的上游）的请求。配置了出站代理、上游又在公网上时经代理走：
@@ -4278,7 +4320,7 @@ function handle(req, res, hostHeader) {
       // 模板模式下 frame-shell.html 来自本机 ion-dist，它引用的 /assets/v1/* 也必须同源从本机出。
       if (!FRAME_ASSETS_AVAILABLE || !isMainClaudeHost) return null;
       if (!/^\/assets\/v1\/[^\s]+\.(?:m?js|css|woff2?|ttf|otf|png|jpe?g|webp|gif|svg|ico|wasm|json)$/.test(url.pathname)) return null;
-      return officialAssets.read(url.pathname) ? url.pathname : null;
+      return officialAssets.has(url.pathname) ? url.pathname : null;
     }
     const mapI18nPath = (pathname) => {
       const match = pathname.match(/^\/i18n\/(?:(s|dynamic)\/)?([a-zA-Z-]+)\.json$/);
@@ -4313,6 +4355,12 @@ function handle(req, res, hostHeader) {
     return null;
   })();
   if (officialResourcePath) {
+    const lruKey = `official:${hostName}:${officialResourcePath}`;
+    const memHit = readStaticAssetLru(lruKey);
+    if (memHit) {
+      res.writeHead(200, memHit.headers);
+      return res.end(req.method === "HEAD" ? undefined : memHit.body);
+    }
     const resource = officialAssets.read(officialResourcePath);
     if (!resource) {
       if (hostName !== "assets-proxy.anthropic.com") {
@@ -4327,6 +4375,9 @@ function handle(req, res, hostHeader) {
         "x-content-type-options": "nosniff",
       };
       if (hostName === "assets-proxy.anthropic.com") headers["access-control-allow-origin"] = "*";
+      if (!resource.isHtml) {
+        writeStaticAssetLru(lruKey, { headers, body: resource.body });
+      }
       if (req.method === "HEAD") {
         res.writeHead(200, headers);
         return res.end();
@@ -4742,8 +4793,10 @@ function handle(req, res, hostHeader) {
   res.end("not found (demo mode)\n");
 }
 
-// 内层 HTTP server：处理解密后的请求
+// 内层 HTTP server：处理解密后的请求（延长 keepAliveTimeout 避免 Chromium 每 5s 空闲重做 CONNECT+TLS 握手）
 const inner = http.createServer((req, res) => handle(req, res, req.headers.host));
+inner.keepAliveTimeout = 65_000;
+inner.headersTimeout = 70_000;
 
 let activeDictationWsConnections = 0;
 
@@ -5147,12 +5200,60 @@ outer.on("connect", (req, clientSocket, head) => {
   inner.emit("connection", tlsSocket);
 });
 
+const DISK_CACHE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+const DISK_CACHE_MAX_BYTES = 300 * 1024 * 1024;
+const DISK_CACHE_TARGET_BYTES = 240 * 1024 * 1024;
+
+async function evictStaleDiskCache(cacheDir) {
+  if (!cacheDir) return;
+  try {
+    const entries = await fs.promises.readdir(cacheDir, { withFileTypes: true });
+    const protectedKeys = new Set();
+    for (const dirName of [".dictation-drain-backup", ".dictation-start-backup"]) {
+      try {
+        for (const name of await fs.promises.readdir(path.join(cacheDir, dirName))) {
+          if (!name.startsWith(".")) protectedKeys.add(name.replace(/\.json$/, ""));
+        }
+      } catch {}
+    }
+    const items = [];
+    let totalBytes = 0;
+    const nowMs = Date.now();
+    for (const entry of entries) {
+      if (!entry.isFile() || entry.name.startsWith(".") || entry.name.endsWith(".json")) continue;
+      if (protectedKeys.has(entry.name)) continue;
+      const filePath = path.join(cacheDir, entry.name);
+      try {
+        const st = await fs.promises.stat(filePath);
+        totalBytes += st.size;
+        items.push({ filePath, metaPath: `${filePath}.json`, size: st.size, mtimeMs: st.mtimeMs });
+      } catch {}
+    }
+    items.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    for (const item of items) {
+      const expired = nowMs - item.mtimeMs > DISK_CACHE_MAX_AGE_MS;
+      const overBudget = totalBytes > DISK_CACHE_MAX_BYTES && totalBytes > DISK_CACHE_TARGET_BYTES;
+      if (!expired && !overBudget) break;
+      try {
+        await fs.promises.unlink(item.filePath);
+        await fs.promises.unlink(item.metaPath).catch(() => {});
+        totalBytes -= item.size;
+      } catch {}
+    }
+  } catch {}
+}
+
 const liveSessionSync = runtime.managed && process.env.CLAUDE_LOCAL_DISABLE_LIVE_SYNC !== "1"
   ? startLiveSessionSync({
       stateDir: READY_FILE ? path.dirname(READY_FILE) : here,
       isClientActive: () => lastClientMs > 0 && Date.now() - lastClientMs < 10 * 60_000,
     })
   : null;
+
+const diskCacheEvictTimer = runtime.managed && CACHE_DIR
+  ? setTimeout(() => { evictStaleDiskCache(CACHE_DIR).catch(() => {}); }, 15_000)
+  : null;
+diskCacheEvictTimer?.unref?.();
 
 outer.listen(PORT, "127.0.0.1", () => {
   listeningPort = outer.address().port;
@@ -5171,6 +5272,7 @@ function shutdown() {
   if (stopping) return;
   stopping = true;
   clearTimeout(readyWriteTimer);
+  if (diskCacheEvictTimer) clearTimeout(diskCacheEvictTimer);
   liveSessionSync?.stop();
   stateStore.flush();
   directAgent.destroy();

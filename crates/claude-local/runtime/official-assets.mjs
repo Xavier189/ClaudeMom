@@ -534,6 +534,13 @@ export function createOfficialAssets(resourcesDir) {
     buildId: archive.buildId,
     indexHtml: archive.indexHtml,
     i18nLocales: archive.i18nLocales,
+    has(pathname) {
+      if (closed) return false;
+      const member = normalizeMember(pathname);
+      if (!member) return false;
+      const entry = archive.entries.get(member);
+      return Boolean(entry && entry.size <= MAX_RESOURCE_BYTES);
+    },
     read(pathname) {
       if (closed) return null;
       const member = normalizeMember(pathname);

@@ -14,6 +14,7 @@ import { fileURLToPath } from "node:url";
 import { crc32, gzipSync, gunzipSync } from "node:zlib";
 import { startupAssets } from "./scripts/patch-dictation-start.mjs";
 import { facadeFixture, recorderFixture } from "./scripts/fixtures/dictation-start.mjs";
+import { gatewayBody } from "./runtime.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const testCaDir = process.env.CLAUDE_LOCAL_TEST_CA_DIR || path.join(here, "ca");
@@ -1684,4 +1685,32 @@ test("cowork sysprompt map, trusted CORS on org directory, and marketplace helpe
   const ccMarketplaces = await request("/api/claude_code/organizations/local/plugins/marketplaces", { host: "claude.ai" });
   assert.equal(ccMarketplaces.status, 200);
   assert.equal(ccMarketplaces.body.marketplaces[0].name, "anthropic-plugin-directory");
+});
+
+test("gatewayBody zero-copy fast path skips JSON.parse for large routed payloads and falls back on diagnostics or unrouted models", () => {
+  const cfg = { managed: true, model: "claude-opus-4-6", models: ["claude-opus-4-6", "claude-sonnet-4-6"] };
+  const bigText = "a".repeat(40 * 1024);
+  const directRaw = Buffer.from(JSON.stringify({
+    model: "claude-sonnet-4-6",
+    max_tokens: 1024,
+    messages: [{ role: "user", content: bigText }],
+  }));
+  const directOut = gatewayBody(cfg, directRaw);
+  assert.equal(directOut, directRaw, "large routed payload without diagnostics should pass through zero-copy");
+
+  const withDiagRaw = Buffer.from(JSON.stringify({
+    model: "claude-sonnet-4-6",
+    diagnostics: { trace: "drop-me" },
+    messages: [{ role: "user", content: bigText }],
+  }));
+  const withDiagOut = JSON.parse(gatewayBody(cfg, withDiagRaw).toString("utf8"));
+  assert.equal("diagnostics" in withDiagOut, false);
+  assert.equal(withDiagOut.model, "claude-sonnet-4-6");
+
+  const unroutedRaw = Buffer.from(JSON.stringify({
+    model: "unknown-model-xyz",
+    messages: [{ role: "user", content: bigText }],
+  }));
+  const unroutedOut = JSON.parse(gatewayBody(cfg, unroutedRaw).toString("utf8"));
+  assert.equal(unroutedOut.model, "claude-opus-4-6");
 });

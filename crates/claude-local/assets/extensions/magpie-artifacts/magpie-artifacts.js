@@ -1634,22 +1634,45 @@
     }
   }
 
+  let pendingSidebarSync = false;
+  let pendingLayoutSync = false;
+  let domFrameId = null;
+
+  function flushDomFrame() {
+    domFrameId = null;
+    const doSidebar = pendingSidebarSync;
+    const doLayout = pendingLayoutSync;
+    pendingSidebarSync = false;
+    pendingLayoutSync = false;
+    if (doSidebar) ensureSidebarEntry();
+    else if (doLayout) updateSidebarOffset();
+  }
+
+  function queueDomFrame(sidebar, layout) {
+    if (sidebar) pendingSidebarSync = true;
+    if (layout) pendingLayoutSync = true;
+    if (domFrameId !== null) return;
+    domFrameId = window.requestAnimationFrame(flushDomFrame);
+  }
+
   function scheduleDomSync(mutations) {
     if (Array.isArray(mutations)) {
       let needsSidebar = !navInjected?.isConnected;
       let needsLayout = false;
       const trackSidePane = state.active || Boolean(state.drawer) || observedRightPane !== null;
       for (const m of mutations) {
-        if (m.target instanceof Element && m.target.closest(".cm-ma-root, .cm-ma-drawer, .cm-ma-dialog")) continue;
-        if (!needsSidebar && m.target instanceof Element && m.target.closest(".dframe-sidebar, [data-app-frame-sidebar], nav")) {
+        if (m.type !== "childList" || (m.addedNodes.length === 0 && m.removedNodes.length === 0)) continue;
+        const targetEl = m.target instanceof Element ? m.target : null;
+        if (targetEl && (rootEl?.contains(targetEl) || targetEl.closest(".cm-ma-root, .cm-ma-drawer, .cm-ma-dialog"))) continue;
+        if (!needsSidebar && targetEl && targetEl.closest(".dframe-sidebar, [data-app-frame-sidebar], nav")) {
           needsSidebar = true;
         }
-        if (trackSidePane && !needsLayout && m.target instanceof Element && m.target.closest(SIDE_PANE_MUTATION_SELECTOR)) {
+        if (trackSidePane && !needsLayout && targetEl && targetEl.closest(SIDE_PANE_MUTATION_SELECTOR)) {
           needsLayout = true;
         }
         for (const node of m.addedNodes) {
           if (!(node instanceof Element)) continue;
-          if (node.closest(".cm-ma-root, .cm-ma-drawer, .cm-ma-dialog")) continue;
+          if (rootEl?.contains(node) || node.closest(".cm-ma-root, .cm-ma-drawer, .cm-ma-dialog")) continue;
           const tag = node.tagName;
           if (pendingScanRoots.size < 40 && (tag === "A" || tag === "CODE" || node.childElementCount > 0)) {
             pendingScanRoots.add(node);
@@ -1671,8 +1694,7 @@
           }
         }
       }
-      if (needsSidebar) ensureSidebarEntry();
-      else if (needsLayout) updateSidebarOffset();
+      if (needsSidebar || needsLayout) queueDomFrame(needsSidebar, needsLayout);
       if (pendingScanRoots.size === 0) return;
     }
     if (chatScanTimer) return;
