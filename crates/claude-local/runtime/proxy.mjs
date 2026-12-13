@@ -1320,11 +1320,18 @@ function allowProjectImages(result, template) {
 // 托管模式下补全录制模板（免费账号 a4ced7f85b）中锁死为 false 的纯本地 Web GrowthBook 门控：
 // - 520984675 (chilling_sloth_multi)：Code 多会话/多栏桌面体验
 // - 1709592054 (autoModeCode)：Code 自动模式门控
+// - 151700879 (voice_web_disable_apm_m4_macos26)：M4 + macOS 26 听写关闭 APM 音频处理修复
+// - 1106965831 (ccr_thinking_token_count)：思考 token 计数展示
+// - 1235690166 (cai_epitaxy_worktree)：Code 文件夹 worktree UI
+// - 3507975928：定时任务复用已批准权限（approvedPermissions）
 // - 4112513247 (frontend_preview_external_domains)：内置浏览器外站浏览与 URL 地址栏（缺失会降级为 legacyPreview、无地址栏）
 // - 1658632017 / 1868684740 / 3625719812 (yukon_silver_thinking / settings / folders)：Cowork 思考模式、设置页与多目录选择
-const LOCAL_WEB_CODE_FEATURE_IDS = ["520984675", "1709592054"];
+// - 2811031977 (cowork_warn_midsession_model_main)：Cowork 会话中途切换模型提示
+// - 2431502897 (cowork_subagent_model)：子代理模型默认 inherit（对齐官方 3P 与代理模型映射）
+// - 3007887412 (cowork_referrals)：关闭云端推荐码入口
+const LOCAL_WEB_CODE_FEATURE_IDS = ["520984675", "1709592054", "151700879", "1106965831", "1235690166", "3507975928"];
 const LOCAL_WEB_BROWSER_FEATURE_IDS = ["4112513247"];
-const LOCAL_WEB_COWORK_FEATURE_IDS = ["1658632017", "1868684740", "3625719812"];
+const LOCAL_WEB_COWORK_FEATURE_IDS = ["1658632017", "1868684740", "3625719812", "2811031977"];
 function enableLocalWebFeatures(result, template) {
   if (!runtime.managed || !template?.org_growthbook?.features || !result.org_growthbook?.features) return;
   const browserEnabled = runtime.cowork && runtime.builtinBrowser;
@@ -1332,6 +1339,8 @@ function enableLocalWebFeatures(result, template) {
     ...LOCAL_WEB_CODE_FEATURE_IDS.map((id) => [id, { defaultValue: true }]),
     ...LOCAL_WEB_BROWSER_FEATURE_IDS.map((id) => [id, { defaultValue: browserEnabled }]),
     ...LOCAL_WEB_COWORK_FEATURE_IDS.map((id) => [id, { defaultValue: runtime.cowork }]),
+    ["2431502897", { defaultValue: "inherit" }],
+    ["3007887412", { defaultValue: false }],
   ]);
   result.org_growthbook = {
     ...result.org_growthbook,
@@ -2169,9 +2178,19 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
       "2340532315": forcedDesktopFeature(true),
       // 连接器登录在应用内完成（见 connectors.mjs）：关着时桌面端不报这个能力，页面会改走经过真 claude.ai 的登录。
       "600735300": forcedDesktopFeature(true),
-      // Cowork 杂项配置：放开原生文件预览（PDF 走 Chromium 内置插件，不依赖 VM）。
+      // Cowork 杂项配置：放开原生文件预览（PDF 走 Chromium 内置插件，不依赖 VM），
+      // 托管模式下同步开启空列表插件同步节流（pluginsSkip*WhenEmpty / QuickWhenFresh），避免无远端插件时的空轮询。
       // 只要 /api/desktop/features 返回了列表，客户端就不再使用内置兜底表，缺项会导致右侧文件面板无法内联预览 PDF；其余字段走客户端默认值。
-      "1978029737": forcedDesktopFeature({ coworkNativeFilePreview: true }),
+      "1978029737": forcedDesktopFeature({
+        coworkNativeFilePreview: true,
+        ...(runtime.managed
+          ? {
+              pluginsSkipBackgroundSyncWhenEmpty: true,
+              pluginsSkipQuickSyncWhenEmpty: true,
+              pluginsRendererSyncQuickWhenFresh: true,
+            }
+          : {}),
+      }),
     };
     if (runtime.managed) {
       // Claude Desktop 18.57950.2 内置浏览器 / Cowork 浏览器面板桌面门控（对齐官方 forcedFor.builtinBrowser 并保留本分支本地增强）：
@@ -2202,8 +2221,22 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
       // - 478602036 / 1192160640 / 2487484738：冗余内置工具裁剪、本地 MCP 延迟接入与低内存后台 Shell 自动回收（已移除 19.9903.0 下线的 1129419822）
       // - 510851244：非 Windows 异步获取未跟踪新文件列表（gitStatus.listNewFiles，600ms 超时兜底）
       // - 162211072 / 2120747855 / 3531779070：提示词建议与思考摘要
-      //   （默认使用内置 magpie-artifacts 扩展，不再强开 2115990222；
-      //     16GB 内存机器不开 2543758118 Spare 预热池，避免内存压力下与 CliGovernor 反复驱逐颠簸）
+      // - 19.9903.1 1P 专属启动性能 latched 门控（写入本地偏好，下次启动生效；绝不下发 1817273986 pageCodeCacheOffLatched）：
+      //   * 2751228931 (largerThreadPoolLatched)：主进程 UV_THREADPOOL_SIZE 4→8（初始化后清除，不污染子进程）
+      //   * 1018455323 (freeWindowBuffersLatched)：窗口隐藏时释放合成缓冲（显著缓解 16GB 内存压力）
+      //   * 2787100454 (compressIdleScriptsLatched)：macOS 26+ 空闲脚本压缩（CompressParkableStrings）
+      //   * 2821875191 (mappedScriptTextLatched)：启动期 app.asar 脚本文本 mmap
+      //   * 950465585 / 1606357865 (earlyPageProcessLatched / earlyPageFilesLatched)：预起主视图渲染进程与页面资源预读
+      // - 19.9903.1 官方 3P forced / 纯本地能力补齐（不含任何自动更新、云端宿主或拒答改模型门控）：
+      //   * 1992087837：Code worktree 预热池（createWorktreePool）
+      //   * 3419386423 / 4209944320 / 2036470228：运行中会话/子代理插话（messageAgent）、peer_message_hold 与恢复时 MCP 状态探测
+      //   * 2537760906 / 3300773012 / 1648655587：定时任务无人应答权限超时自动拒绝、唤醒重试策略与并发上限（perTask=1, global=3）
+      //   * 2341459129 / 2094727775：Network Service 崩溃恢复清理旧请求、低流量网络暂停 warm 下载
+      //   * 574954405：Bash 子进程内存压力监控（保留 1591523231 关闭）
+      //   * 3946462706 / 4113347374：SSH 远程会话优先系统 OpenSSH 传输
+      //   * 275616732 / 2572195078 / 45599298：scratch 文件预览、MCP 服务端提问应用内应答、会话 goal 目标跟踪
+      //   （默认保留官方本地能力，仍不强开依赖云端的 2115990222 与 16GB 机器易颠簸的 2543758118 Spare 预热池；
+      //     继续省略 7 个自动更新门控防止静默升级破坏按版本适配）
       for (const id of [
         "4219913589", "2812812313", "1463346175",
         "3035426859", "3596818853", "34744562",
@@ -2211,11 +2244,34 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
         "714014285", "66187241", "1412563253",
         "478602036", "1192160640", "2487484738",
         "162211072", "2120747855", "3531779070",
+        "2751228931", "1018455323", "2787100454", "2821875191", "950465585", "1606357865",
+        "1992087837", "3419386423", "4209944320", "2036470228",
+        "2537760906", "2341459129", "2094727775",
+        "574954405", "3946462706", "4113347374",
+        "275616732", "2572195078", "45599298",
       ]) {
         features[id] = forcedDesktopFeature(true);
       }
-      // 并行子会话（sideSessions，默认开，可按需关闭）。
-      for (const id of ["2371478310", "134538538"]) {
+      features["3300773012"] = forcedDesktopFeature({
+        scheduledTaskPostWakeDelayMs: 180000,
+        scheduledTaskMacLateTimerWakeEnabled: true,
+        scheduledTaskVmWaitMaxTicks: 10,
+        scheduledTaskUnreachableMaxRetries: 8,
+        scheduledTaskUnreachableRetryStaleMinutes: 240,
+        scheduledTaskRetryServerErrors: true,
+        scheduledTaskRetrySpanMinutes: 360,
+      });
+      features["1648655587"] = forcedDesktopFeature({ perTask: 1, global: 3 });
+      // Cowork 本机能力增强（跟随 runtime.cowork）：
+      // - 123929380：coworkKappa 与内置「本会话 token 去向」技能
+      // - 245679952 / 286376943：技能建议与参数提示
+      // - 1696890383：Cowork 本地记忆指引注入（CLAUDE_COWORK_MEMORY_GUIDELINES）
+      // - 2940196192：官方 coworkArtifacts 本地产物列表与产物内推理
+      for (const id of ["123929380", "245679952", "286376943", "1696890383", "2940196192"]) {
+        features[id] = forcedDesktopFeature(runtime.cowork);
+      }
+      // 并行子会话（sideSessions + 857846362 btwChildSessions/jollyOrigami，默认开，可按需关闭）。
+      for (const id of ["2371478310", "134538538", "857846362"]) {
         features[id] = forcedDesktopFeature(runtime.sideSessions);
       }
     }
@@ -2257,9 +2313,17 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
         "114137935",  // Simulator session scope
         "1304447983", // iOS Simulator forcedFor group (19.9903.0)
         "3182074789", // iOS Simulator setup guide (19.9903.0)
+        "2088149064", // iOS Simulator inspector (19.9903.1)
+        "3824145208", // Android Emulator inspector (19.9903.1)
+        "2476640756", // iOS Simulator previews (19.9903.1)
+        "2948282628", // Android Emulator previews (19.9903.1)
+        "3322959098", // Simulator tap element (19.9903.1)
+        "1566248881", // Android Emulator gRPC (19.9903.1)
       ]) {
         features[id] = forcedDesktopFeature(true);
       }
+      // iOS Simulator 构建缓存模式（19.9903.1：支持 "packages" | "all"）
+      features["596112014"] = forcedDesktopFeature("packages");
     }
     // ArtifactApps：将原生 Frame Artifact 安装为独立 macOS .app（1=安装、2=权限、3=完整访问）。
     if (runtime.artifactApps) {
