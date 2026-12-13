@@ -412,15 +412,42 @@ export function isPrivateFile(metadata, { platform = process.platform, uid = pro
   return uid === undefined || metadata.uid === uid;
 }
 
+const GATEWAY_BODY_FAST_PATH_MIN_BYTES = 32 * 1024;
+const GATEWAY_BODY_HEAD_MODEL_RE = /"model"\s*:\s*"([^"\\]{1,128})"/;
+
+function tryFastPathGatewayBody(config, buf) {
+  if (buf.length < GATEWAY_BODY_FAST_PATH_MIN_BYTES) return null;
+  // 快速跳过大上下文 Code 请求的整包 JSON.parse：仅当首尾为 JSON 对象、无 diagnostics 字段、
+  // 且前 4KB 头部直接提取到顶层 model 且与 gatewayModel 一致时零拷贝透传；任何不确定情况回落完整解析。
+  let start = 0;
+  while (start < buf.length && (buf[start] === 0x20 || buf[start] === 0x0a || buf[start] === 0x0d || buf[start] === 0x09)) start += 1;
+  let end = buf.length - 1;
+  while (end > start && (buf[end] === 0x20 || buf[end] === 0x0a || buf[end] === 0x0d || buf[end] === 0x09)) end -= 1;
+  if (buf[start] !== 0x7b || buf[end] !== 0x7d) return null;
+  if (buf.indexOf('"diagnostics"') !== -1) return null;
+  const head = buf.subarray(start, Math.min(buf.length, start + 4096)).toString("utf8");
+  // 确保匹配到的 "model" 在任何嵌套 "messages" 数组之前，避免误命中消息正文里的字面量。
+  const messagesIdx = head.indexOf('"messages"');
+  const searchHead = messagesIdx > 0 ? head.slice(0, messagesIdx) : head;
+  const match = GATEWAY_BODY_HEAD_MODEL_RE.exec(searchHead);
+  if (!match) return null;
+  const requestedModel = match[1];
+  if (gatewayModel(config, requestedModel) !== requestedModel) return null;
+  return buf;
+}
+
 export function gatewayBody(config, raw) {
-  const value = JSON.parse(raw.toString("utf8"));
+  const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+  const fast = tryFastPathGatewayBody(config, buf);
+  if (fast) return fast;
+  const value = JSON.parse(buf.toString("utf8"));
   if (!isRecord(value)) throw new Error("Invalid model request");
   const hadDiagnostics = Object.hasOwn(value, "diagnostics") ||
     (isRecord(value.metadata) && Object.hasOwn(value.metadata, "diagnostics"));
   const resolvedModel = gatewayModel(config, value.model);
   // 大上下文 Code 请求多数无需改写 model 也不含 diagnostics：直接零拷贝透传原始 Buffer，避免每轮同步 stringify 数 MB JSON。
   if (!hadDiagnostics && value.model === resolvedModel) {
-    return Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+    return buf;
   }
   delete value.diagnostics;
   if (isRecord(value.metadata)) delete value.metadata.diagnostics;

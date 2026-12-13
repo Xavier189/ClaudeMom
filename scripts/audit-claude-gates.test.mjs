@@ -1,0 +1,51 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { auditGates, extractProxyDesktopGates, parseAuditArgs } from "./audit-claude-gates.mjs";
+
+test("parseAuditArgs parses flags and rejects unknown arguments", () => {
+  assert.deepEqual(parseAuditArgs(["--json", "--strict", "--asar", "/tmp/a.asar"]), {
+    asarPath: "/tmp/a.asar",
+    json: true,
+    strict: true,
+    help: false,
+  });
+  assert.throws(() => parseAuditArgs(["--bogus"]));
+});
+
+test("auditGates detects retired, forbidden, unreviewed forced, and latched gates", () => {
+  const fakeProxy = `
+    if (method === "GET" && p === "/api/desktop/features") {
+      const features = { "1978029737": forcedDesktopFeature({ coworkNativeFilePreview: true }) };
+      // 1817273986 in comment should NOT count
+      features["4293378213"] = forcedDesktopFeature(false);
+      features["2751228931"] = forcedDesktopFeature(true);
+      features["999999999"] = forcedDesktopFeature(true);
+      features["3366735351"] = forcedDesktopFeature(true);
+      return json(res, { features });
+    }
+  `;
+  const extracted = extractProxyDesktopGates(fakeProxy);
+  assert.equal(extracted.disabledIds.has("4293378213"), true);
+  assert.equal(extracted.enabledIds.has("1817273986"), false);
+  assert.equal(extracted.enabledIds.has("2751228931"), true);
+
+  const chunks = new Map([
+    [
+      ".vite/build/index.chunk-test.js",
+      `var IBo={1978029737:{rule:"forced",value:{coworkNativeFilePreview:!0}},777777777:{rule:"forced",value:!0}};
+       Y("1978029737");Y("4293378213");Y("777777777");Y("3366735351");
+       D_("2751228931","largerThreadPoolLatched");D_("1817273986","pageCodeCacheOffLatched");`,
+    ],
+  ]);
+
+  const report = auditGates(fakeProxy, chunks);
+  assert.deepEqual(report.retired, ["999999999"]);
+  assert.deepEqual(report.forbiddenEnabled.map((x) => x.id), ["3366735351"]);
+  assert.deepEqual(report.unreviewedForced, ["777777777"]);
+  const pool = report.latchedSummary.find((x) => x.id === "2751228931");
+  assert.equal(pool.emitted, true);
+  assert.equal(pool.isKillswitch, false);
+  const codeCacheOff = report.latchedSummary.find((x) => x.id === "1817273986");
+  assert.equal(codeCacheOff.emitted, false);
+  assert.equal(codeCacheOff.isKillswitch, true);
+});

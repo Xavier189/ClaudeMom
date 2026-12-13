@@ -97,7 +97,31 @@
       clearTimeout(bubbleTimer);
       bubbleTimer = setTimeout(() => bubble.classList.remove("show"), ms);
     };
-    const wake = () => { pet$.idleSince = performance.now(); };
+    let rafId = null;
+    const stopLoop = () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+    };
+    const renderPet = () => {
+      pet.className = `pet ${pet$.mode}${pet$.dir < 0 ? " left" : ""}`;
+      pet.style.transform = `translate(${pet$.x}px, ${-pet$.y}px)`;
+    };
+    const ensureLoop = () => {
+      if (rafId !== null || document.hidden || pet$.mode === "sleep" || !host.isConnected) return;
+      last = performance.now();
+      rafId = requestAnimationFrame(tick);
+    };
+    const wake = () => {
+      const now = performance.now();
+      pet$.idleSince = now;
+      if (pet$.mode === "sleep") {
+        pet$.mode = "idle";
+        pet$.until = now + 1500;
+      }
+      ensureLoop();
+    };
     const next = (now) => {
       if (Math.random() < .55) {
         pet$.mode = "walk";
@@ -111,7 +135,9 @@
 
     let last = performance.now();
     const tick = (now) => {
-      const dt = Math.min((now - last) / 1000, .05);
+      rafId = null;
+      if (document.hidden || !host.isConnected) return;
+      const dt = Math.min(0.05, (now - last) / 1000);
       last = now;
       const maxX = Math.max(0, innerWidth - SIZE);
       if (pet$.mode === "walk") {
@@ -137,11 +163,17 @@
         }
       }
       pet$.x = Math.min(Math.max(pet$.x, 0), maxX);
-      pet.className = `pet ${pet$.mode}${pet$.dir < 0 ? " left" : ""}`;
-      pet.style.transform = `translate(${pet$.x}px, ${-pet$.y}px)`;
-      requestAnimationFrame(tick);
+      renderPet();
+      if (pet$.mode !== "sleep" && !document.hidden && host.isConnected) {
+        rafId = requestAnimationFrame(tick);
+      }
     };
-    requestAnimationFrame(tick);
+    renderPet();
+    ensureLoop();
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) stopLoop();
+      else ensureLoop();
+    });
 
     // 按住拖动；几乎没动就当作点了一下。
     let grab = null;
@@ -188,10 +220,12 @@
       event.preventDefault();
       if (host.isConnected) {
         localStorage.setItem(KEY, "off");
+        stopLoop();
         host.remove();
       } else {
         localStorage.setItem(KEY, "on");
         attach();
+        wake();
         say("我回来啦");
       }
     });

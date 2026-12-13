@@ -98,34 +98,54 @@ export function resolveMagpieConfigDir(env = process.env, home = os.homedir()) {
   return path.join(home, ".config", "magpie");
 }
 
+const addrFileCache = new Map(); // gatewayPath -> { mtimeMs, size, addr }
+const binResolveCache = new Map(); // home -> { at, bin }
+const BIN_CACHE_TTL_MS = 30_000;
+
 export function resolveMagpieAddr(env = process.env, home = os.homedir()) {
   if (env.CLAUDE_LOCAL_MAGPIE_ADDR) {
     return parseLoopbackAddr(env.CLAUDE_LOCAL_MAGPIE_ADDR);
   }
+  const gatewayPath = path.join(resolveMagpieConfigDir(env, home), "gateway.json");
   try {
-    const gatewayPath = path.join(resolveMagpieConfigDir(env, home), "gateway.json");
-    const data = JSON.parse(fs.readFileSync(gatewayPath, "utf8"));
-    if (data && typeof data.addr === "string" && data.addr.trim()) {
-      return parseLoopbackAddr(data.addr);
+    const stat = fs.statSync(gatewayPath);
+    const cached = addrFileCache.get(gatewayPath);
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      return cached.addr;
     }
-  } catch {}
+    const data = JSON.parse(fs.readFileSync(gatewayPath, "utf8"));
+    const addr = data && typeof data.addr === "string" && data.addr.trim()
+      ? parseLoopbackAddr(data.addr)
+      : parseLoopbackAddr(DEFAULT_MAGPIE_ADDR);
+    addrFileCache.set(gatewayPath, { mtimeMs: stat.mtimeMs, size: stat.size, addr });
+    return addr;
+  } catch {
+    addrFileCache.delete(gatewayPath);
+  }
   return parseLoopbackAddr(DEFAULT_MAGPIE_ADDR);
 }
 
 export function resolveMagpieBin(env = process.env, home = os.homedir()) {
   if (env.CLAUDE_LOCAL_MAGPIE_BIN) return env.CLAUDE_LOCAL_MAGPIE_BIN;
+  const cached = binResolveCache.get(home);
+  const now = Date.now();
+  if (cached && now - cached.at < BIN_CACHE_TTL_MS) {
+    return cached.bin;
+  }
   const candidates = [
     "/Applications/magpie.app/Contents/MacOS/magpie",
-    path.join(home, "Applications", "magpie.app", "Contents", "MacOS", "magpie"),
+    path.join(home, "Applications", "magpie.app", "Contents/MacOS/magpie"),
     "/usr/local/bin/magpie",
     "/opt/homebrew/bin/magpie",
   ];
   for (const candidate of candidates) {
     try {
       fs.accessSync(candidate, fs.constants.X_OK);
+      binResolveCache.set(home, { at: now, bin: candidate });
       return candidate;
     } catch {}
   }
+  binResolveCache.set(home, { at: now, bin: "magpie" });
   return "magpie";
 }
 
@@ -430,27 +450,27 @@ export function isMagpieArtifactReferer(req) {
  */
 export function handleMagpieArtifactsRequest(req, res, url, opts = {}) {
   const pathname = url.pathname;
-  const target = resolveMagpieAddr(opts.env, opts.home);
+  const isMagpiePrefixed = pathname.startsWith(MAGPIE_ARTIFACTS_PREFIX);
 
-  // 来自 Magpie Artifact 预览 iframe（含 opaque sandbox origin）的根路径子请求：
-  // 1. `/_blob/<id>` 仅 Magpie 使用，claude.ai 不存在该路径；
-  // 2. `/a/<ref>/...` 在 Referer 命中或 sandboxed iframe 发起（Origin: null）时透传。
-  if (!pathname.startsWith(MAGPIE_ARTIFACTS_PREFIX) && !hasPathTraversal(pathname)) {
+  // 快速短路：绝大多数 claude.ai 请求与 Magpie 无关，先做前缀与子路径匹配再读配置文件，避免热路径每请求 sync stat/read。
+  if (!isMagpiePrefixed) {
+    if (hasPathTraversal(pathname) || (!pathname.startsWith("/_blob/") && !pathname.startsWith("/a/"))) {
+      return false;
+    }
     const isBlobAsset = BLOB_PATH_RE.test(pathname);
     const isProxiedSubPath =
-      (isMagpieArtifactReferer(req) && (pathname.startsWith("/_blob/") || pathname.startsWith("/a/"))) ||
+      isMagpieArtifactReferer(req) ||
       isBlobAsset ||
       (DIRECT_A_PATH_RE.test(pathname) && String(req.headers.origin || "").toLowerCase() === "null");
-    if (isProxiedSubPath) {
-      proxyToMagpie(req, res, `${pathname}${url.search}`, target, { publicOrigin: url.origin });
-      return true;
+    if (!isProxiedSubPath) {
+      return false;
     }
+    const target = resolveMagpieAddr(opts.env, opts.home);
+    proxyToMagpie(req, res, `${pathname}${url.search}`, target, { publicOrigin: url.origin });
+    return true;
   }
 
-  if (!pathname.startsWith(MAGPIE_ARTIFACTS_PREFIX)) {
-    return false;
-  }
-
+  const target = resolveMagpieAddr(opts.env, opts.home);
   const sub = pathname.slice(MAGPIE_ARTIFACTS_PREFIX.length);
 
   // 1. 同源反代 /__codex_plus/magpie-artifacts/a/<ref>/<rest>
