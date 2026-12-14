@@ -169,8 +169,17 @@ function anthropicTurn(messages, model, tools, signal, callbacks, request = defa
       }
     };
 
+    const MAX_SSE_BUFFER_CHARS = 32 * 1024 * 1024;
+    let pendingCr = false;
     const feed = (chunk) => {
-      buf += chunk.replace(/\r\n?/g, "\n");
+      if (settled) return;
+      let next = (pendingCr ? "\r" : "") + chunk;
+      pendingCr = next.endsWith("\r");
+      if (pendingCr) next = next.slice(0, -1);
+      buf += next.replace(/\r\n?/g, "\n");
+      if (buf.length > MAX_SSE_BUFFER_CHARS) {
+        return fail(new Error("上游流式缓冲区超出上限"));
+      }
       let index;
       while ((index = buf.indexOf("\n\n")) >= 0) {
         const block = buf.slice(0, index);
@@ -253,10 +262,20 @@ function anthropicTurn(messages, model, tools, signal, callbacks, request = defa
 // projectContext(conv) -> 项目要带给模型的上下文或 null；hasProject(uuid) -> 项目是否存在（见 projects.mjs）
 // conv 约定字段：uuid/name/created_at/updated_at/turns[]/nextIndex/leafMessageId/project_uuid
 export function createConversationService({
-  ensureConv, listConvs, log, onChange = () => {}, request = defaultGatewayRequest,
+  ensureConv, getConv = null, listConvs, log, onChange = () => {}, request = defaultGatewayRequest,
   projectContext = () => null, hasProject = () => false,
   memoryContext = () => "", onTurnComplete = () => {}, artifacts = null,
 }) {
+  const findExistingConv = (convId) => {
+    if (!convId) return null;
+    if (typeof getConv === "function") return getConv(convId);
+    return listConvs().find((c) => c.uuid === convId) || null;
+  };
+  const MAX_PERSIST_TEXT = 1_000_000;
+  const clampText = (value) => {
+    const str = String(value ?? "");
+    return str.length > MAX_PERSIST_TEXT ? str.slice(0, MAX_PERSIST_TEXT) : str;
+  };
   /** convId -> {res, convId, frames, closed, hb} */
   const streams = new Map();
 
@@ -392,10 +411,13 @@ export function createConversationService({
 
   // ── 跑一轮回复：running 快照 → 逐 delta append → 完成快照 ──
   const replying = new Set();
+  const replyingConvs = new Set();
   const controllers = new Map();
   async function ensureReply(conv) {
+    if (replyingConvs.has(conv.uuid)) return;
     const turn = conv.turns.find((t) => !t.complete && !t.replyStarted);
     if (!turn || replying.has(turn.asstId)) return;
+    replyingConvs.add(conv.uuid);
     replying.add(turn.asstId);
     turn.replyStarted = true;
     const controller = new AbortController();
@@ -417,9 +439,14 @@ export function createConversationService({
       try {
         const messages = [];
         for (const previous of conv.turns) {
+          if (previous === turn) {
+            messages.push({ role: "user", content: previous.prompt });
+            break;
+          }
+          // 跳过此前失败/取消且无助手回复文本的轮次，避免向 Anthropic 发送连续两条 role:"user" 触发 400。
+          if (!previous.text) continue;
           messages.push({ role: "user", content: previous.prompt });
-          if (previous === turn) break;
-          if (previous.text) messages.push({ role: "assistant", content: previous.text });
+          messages.push({ role: "assistant", content: previous.text });
         }
         const context = projectContext(conv);
         const memoryText = memoryContext(conv);
@@ -431,14 +458,14 @@ export function createConversationService({
             if (turn.complete || !delta) return;
             if (!turn.thinkingBlockId) {
               turn.thinkingBlockId = `tblk_${turn.asstId}`;
-              turn.thinkingText = delta;
+              turn.thinkingText = clampText(delta);
               turn.thinkingComplete = false;
               getThinkingTime(turn).startedAt ??= new Date();
               onChange();
               const s = stream();
               if (s) writeEvent(s, streamEvent({ update: buildStateUpdate(conv) }));
             } else {
-              turn.thinkingText = (turn.thinkingText || "") + delta;
+              turn.thinkingText = clampText((turn.thinkingText || "") + delta);
               onChange();
               const s = stream();
               if (s) writeEvent(s, streamEvent({ append: contentBlockAppend(turn.thinkingBlockId, delta) }));
@@ -448,7 +475,7 @@ export function createConversationService({
           onText: (delta) => {
             if (turn.complete || !delta) return;
             finishThinkingBlock();
-            turn.text += delta;
+            turn.text = clampText(turn.text + delta);
             onChange();
             const s = stream();
             if (s) writeEvent(s, streamEvent({ append: contentBlockAppend(turn.blockId, delta) }));
@@ -525,7 +552,7 @@ export function createConversationService({
         getThinkingTime(turn).completedAt ??= new Date();
       }
       turn.stopReason = turn.stopReason === "userCanceled" ? turn.stopReason : failed ? "error" : "endTurn";
-      if (failed && turn.stopReason !== "userCanceled") turn.text += `\n\n[网关错误：${failed.message}]`;
+      if (failed && turn.stopReason !== "userCanceled") turn.text = clampText(`${turn.text}\n\n[网关错误：${failed.message}]`);
       conv.updated_at = new Date().toISOString();
       onChange(true);
       // 完成快照：本轮的 message/block 置 complete + stop_reason，若有排队 turn 则保持 RUNNING
@@ -562,9 +589,10 @@ export function createConversationService({
         const s2 = stream();
         if (s2) writeEvent(s2, streamEvent({ error: streamError("api_error", failed.message, true) }));
       }
-      // 还有排队的 turn 就接着跑
-      if (next) ensureReply(conv).catch((e) => log?.(`reply error: ${e.message}`));
+      // 还有排队的 turn 就接着跑（在释放 replyingConvs 后经 microtask 调度，避免被同会话并发锁自拦）
+      if (next) queueMicrotask(() => ensureReply(conv).catch((e) => log?.(`reply error: ${e.message}`)));
     } finally {
+      replyingConvs.delete(conv.uuid);
       replying.delete(turn.asstId);
       controllers.delete(turn.asstId);
     }
@@ -587,8 +615,8 @@ export function createConversationService({
     const turn = {
       humanId: send.messageId || crypto.randomUUID(),
       humanIndex: conv.nextIndex,
-      humanParent: send.parentMessageId || conv.leafMessageId || undefined,
-      prompt: send.text,
+      humanParent: (typeof send.parentMessageId === "string" && send.parentMessageId.trim()) || conv.leafMessageId || undefined,
+      prompt: clampText(send.text),
       asstId,
       asstIndex: conv.nextIndex + 1,
       groupId: `dgrp_${asstId}`,
@@ -776,7 +804,7 @@ export function createConversationService({
 
       case "ReadConversation": {
         const convId = asStr(get(reqMsg, 1)) || "";
-        const conv = convId ? ensureConv(convId) : null;
+        const conv = findExistingConv(convId);
         return unary(res, readConversationResponse(
           conv ? buildStateUpdate(conv, { replaceAll: true }) : conversationUpdate({ replaceAll: true }),
         ));
@@ -784,7 +812,7 @@ export function createConversationService({
 
       case "ReadConversationHistory": {
         const convId = asStr(get(reqMsg, 1)) || "";
-        const conv = convId ? ensureConv(convId) : null;
+        const conv = findExistingConv(convId);
         return unary(res, readHistoryResponse(
           conv ? buildStateUpdate(conv, { replaceAll: true }) : conversationUpdate({ replaceAll: true }),
         ));

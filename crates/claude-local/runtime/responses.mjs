@@ -353,22 +353,31 @@ export function createResponsesStreamTranslator({ model = "", emit, error }) {
       }
     } else if (item.type === "reasoning") {
       const converted = reasoningBlock(merged);
-      if (converted) {
-        const block = getBlock(`${outputIndex}:reasoning`, { type: "thinking", thinking: "" });
+      const existing = blocks.get(`${outputIndex}:reasoning`);
+      if (converted || existing) {
+        const block = existing || getBlock(`${outputIndex}:reasoning`, { type: "thinking", thinking: "" });
         if (!block.stopped) {
-          appendFinal(block, converted.thinking, "thinking_delta");
-          if (converted.signature) send({ type: "content_block_delta", index: block.index,
+          if (converted?.thinking) appendFinal(block, converted.thinking, "thinking_delta");
+          if (converted?.signature) send({ type: "content_block_delta", index: block.index,
             delta: { type: "signature_delta", signature: converted.signature } });
           close(block);
         }
       }
     } else if (terminal) throw invalid(`Unsupported output item: ${item.type || "unknown"}`);
   };
+  const resolveOutputIndex = (item, fallbackIndex) => {
+    if (typeof item?.id === "string" && item.id) {
+      for (const [idx, known] of items.entries()) {
+        if (known?.id === item.id) return idx;
+      }
+    }
+    return fallbackIndex;
+  };
   const complete = (response) => {
     assertResponse(response);
     if (!Array.isArray(response.output)) throw invalid("Completed response is missing output");
     start(response);
-    response.output.forEach((item, index) => finishItem(index, item, true));
+    response.output.forEach((item, index) => finishItem(resolveOutputIndex(item, index), item, true));
     for (const block of blocks.values()) {
       if (block.initial.type === "tool_use" && !block.stopped) {
         toolBlock({ call_id: block.initial.id, name: block.initial.name, arguments: block.arguments || "{}" });

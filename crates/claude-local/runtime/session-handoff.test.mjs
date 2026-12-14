@@ -381,3 +381,51 @@ test("createLiveSyncEngine persists transcript index, handles corrupt cache, and
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("createLiveSyncEngine preserves partial trailing JSONL lines and handles history truncation", () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "handoff-partial-"));
+  const cliDir = path.join(tmp, "cli");
+  const stateDir = path.join(tmp, "state");
+  const desktopSessionsDir = path.join(tmp, "desktop-sessions");
+  const desktopCodeDir = path.join(tmp, "desktop-code");
+  fs.mkdirSync(cliDir, { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.mkdirSync(desktopSessionsDir, { recursive: true });
+  fs.mkdirSync(desktopCodeDir, { recursive: true });
+
+  const desktopHistory = path.join(desktopCodeDir, "history.jsonl");
+  const cliHistory = path.join(cliDir, "history.jsonl");
+  const idA = "11111111-1111-4111-8111-111111111111";
+  const idB = "22222222-2222-4222-8222-222222222222";
+  const idC = "33333333-3333-4333-8333-333333333333";
+  const fullLine1 = JSON.stringify({ sessionId: idA, display: "第一条完整记录", timestamp: 1796200001000, project: "/tmp/p" });
+  const fullLine2 = JSON.stringify({ sessionId: idB, display: "第二条半写记录", timestamp: 1796200002000, project: "/tmp/p" });
+  const splitAt = Math.floor(fullLine2.length / 2);
+
+  try {
+    const engine = createLiveSyncEngine({ cliDir, stateDir, desktopSessionsDir, desktopCodeDir, checkAlive: () => false });
+
+    // 1. 写入第一条完整行 + 第二条尚未写完的半行（无换行符）
+    fs.writeFileSync(desktopHistory, `${fullLine1}\n${fullLine2.slice(0, splitAt)}`, "utf8");
+    const r1 = engine.syncOnce();
+    assert.equal(r1.historyAdded, 1);
+
+    // 2. 补完第二条剩余字节与换行符，下一次同步必须完整接住，不能跳过
+    fs.appendFileSync(desktopHistory, `${fullLine2.slice(splitAt)}\n`, "utf8");
+    const r2 = engine.syncOnce();
+    assert.equal(r2.historyAdded, 1);
+
+    const syncedLines = fs.readFileSync(cliHistory, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.deepEqual(syncedLines.map((e) => e.sessionId), [idA, idB]);
+
+    // 3. 文件被截断重建后写入更短的新记录，offset 应归零并同步新内容
+    const fullLine3 = JSON.stringify({ sessionId: idC, display: "截断后新记录", timestamp: 1796200003000, project: "/tmp/p" });
+    fs.writeFileSync(desktopHistory, `${fullLine3}\n`, "utf8");
+    const r3 = engine.syncOnce();
+    assert.equal(r3.historyAdded, 1);
+    const afterTrunc = fs.readFileSync(cliHistory, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.deepEqual(afterTrunc.map((e) => e.sessionId), [idA, idB, idC]);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

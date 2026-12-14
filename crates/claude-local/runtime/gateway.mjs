@@ -58,7 +58,13 @@ export function responsesRequest(config, options, callback, transport) {
             accept: original.stream ? "text/event-stream" : "application/json",
           },
         }, (res) => consume(res, original));
-        upstream.on("error", (error) => { if (!request.destroyed) request.destroy(new Error(redact(error.message))); });
+        upstream.on("error", (error) => {
+          if (!request.destroyed) {
+            const wrapped = new Error(redact(error.message));
+            if (error?.code) wrapped.code = error.code;
+            request.destroy(wrapped);
+          }
+        });
         upstream.on("timeout", () => request.emit("timeout"));
         upstream.end(payload);
         next();
@@ -74,6 +80,9 @@ export function responsesRequest(config, options, callback, transport) {
       if (response && !ended) response.destroy();
       next(error);
     },
+  });
+  Object.defineProperty(request, "reusedSocket", {
+    get() { return Boolean(upstream?.reusedSocket); },
   });
   request.setTimeout = (ms, handler) => {
     timeout = ms;

@@ -105,19 +105,22 @@ export const asBig = (f) => (f ? f.val : undefined);
 
 import zlib from "node:zlib";
 
+const MAX_RPC_INFLATE_BYTES = 32 * 1024 * 1024;
+
 /** 从 connect+proto 请求体里取出所有消息帧的 payload（跳过结束帧） */
 export function requestMessages(buf, contentEncoding = "") {
   const out = [];
   const enc = contentEncoding.toLowerCase();
   const inflate = (payload) => {
-    if (enc === "gzip") return zlib.gunzipSync(payload);
-    if (enc === "deflate") return zlib.inflateSync(payload);
+    if (enc === "gzip") return zlib.gunzipSync(payload, { maxOutputLength: MAX_RPC_INFLATE_BYTES });
+    if (enc === "deflate") return zlib.inflateSync(payload, { maxOutputLength: MAX_RPC_INFLATE_BYTES });
     return payload;
   };
   let i = 0;
   while (i + 5 <= buf.length) {
     const flag = buf[i];
     const len = buf.readUInt32BE(i + 1);
+    if (i + 5 + len > buf.length) break;
     let payload = buf.subarray(i + 5, i + 5 + len);
     i += 5 + len;
     if (flag & 0x02) break; // 结束帧

@@ -354,6 +354,18 @@ test("handleMagpieArtifactsRequest supports native viewer shell, raw source mode
       res.write(`data: {"version":2}\n\n`);
       return res.end();
     }
+    if (req.method === "POST" && req.url === `/a/${artifactId}/_api/db`) {
+      const chunks = [];
+      req.on("data", (chunk) => chunks.push(chunk));
+      req.on("end", () => {
+        // 延迟响应以验证代理不会在 req 读完触发 close 时提前 destroy 上游请求
+        setTimeout(() => {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ ok: true, received: JSON.parse(Buffer.concat(chunks).toString("utf8")) }));
+        }, 40);
+      });
+      return;
+    }
     res.writeHead(404);
     res.end("not found");
   });
@@ -419,6 +431,15 @@ test("handleMagpieArtifactsRequest supports native viewer shell, raw source mode
     assert.equal(sseRes.status, 200);
     assert.match(sseRes.headers.get("content-type") || "", /^text\/event-stream/i);
     assert.ok((await sseRes.text()).includes(`"version":2`));
+
+    // 3b. Proxied POST with delayed upstream reply must not abort on req "close"
+    const postRes = await fetch(`${bridge.origin}${MAGPIE_ARTIFACTS_PREFIX}a/${artifactId}/_api/db`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ doc: "votes/1", value: 42 }),
+    });
+    assert.equal(postRes.status, 200);
+    assert.deepEqual(await postRes.json(), { ok: true, received: { doc: "votes/1", value: 42 } });
 
     // 4. WebSocket upgrade relay (Origin: null from sandboxed iframe -> 101 + echo)
     const wsKey = crypto.randomBytes(16).toString("base64");
@@ -531,6 +552,10 @@ test("magpie-artifacts extension script supports Claude Desktop v6 dframe sideba
     "downloadArtifactHtml",
     "AUTO_PREVIEW_KEY",
     "IFRAME_ALLOW",
+    "boundNativeNav",
+    "onCompositionstart",
+    "disconnectLayoutObserver",
+    "MAX_SOURCE_CACHE",
   ]) {
     assert.ok(script.includes(token), `magpie-artifacts.js should contain ${token}`);
   }

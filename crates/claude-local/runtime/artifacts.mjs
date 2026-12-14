@@ -136,7 +136,9 @@ function readJson(file, fallback = null) {
 
 function writeJson(file, value) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, JSON.stringify(value));
+  const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(value));
+  fs.renameSync(tmp, file);
 }
 
 function sha256(buffer) {
@@ -385,8 +387,15 @@ export function createArtifactService({
     return patchMeta(id, { starred: starred === true }) !== null;
   }
 
+  const VIEWED_TOUCH_THROTTLE_MS = 60_000;
+  const lastViewedTouch = new Map();
+
   function touchViewed(id) {
-    patchMeta(id, { last_viewed_at: new Date().toISOString() });
+    const nowMs = Date.now();
+    const prev = lastViewedTouch.get(id) || 0;
+    if (nowMs - prev < VIEWED_TOUCH_THROTTLE_MS) return;
+    lastViewedTouch.set(id, nowMs);
+    patchMeta(id, { last_viewed_at: new Date(nowMs).toISOString() });
   }
 
   /** 复制作品目录为新 uuid（duplicate）。 */
@@ -1039,16 +1048,30 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
       json(res, getTypeDefaults());
       return true;
     }
+    const safeDecode = (segment) => {
+      try { return decodeURIComponent(segment); } catch { return null; }
+    };
+    const withBody = (reqObj, resObj, handler) => {
+      readBody(reqObj)
+        .then(handler)
+        .catch((err) => {
+          if (!resObj.headersSent && !resObj.destroyed) {
+            json(resObj, { error: { type: "invalid_request_error", message: String(err?.message || "Invalid request") } }, 400);
+          }
+        });
+    };
     if (method === "GET" && /^\/api\/frame\/types\/[^/]+\/instances$/.test(p)) {
-      const slug = decodeURIComponent(p.split("/")[4]);
+      const slug = safeDecode(p.split("/")[4]);
+      if (slug === null) return json(res, { error: { type: "invalid_request_error" } }, 400), true;
       const limit = Math.min(Math.max(Number(q.get("limit")) || 200, 1), 500);
       const search = q.get("q") || "";
       json(res, listTypeInstances(slug, { limit, search }));
       return true;
     }
     if (method === "POST" && /^\/api\/frame\/types\/[^/]+\/create$/.test(p)) {
-      const slug = decodeURIComponent(p.split("/")[4]);
-      readBody(req).then((raw) => {
+      const slug = safeDecode(p.split("/")[4]);
+      if (slug === null) return json(res, { error: { type: "invalid_request_error" } }, 400), true;
+      withBody(req, res, (raw) => {
         let title = "";
         try {
           const parsed = JSON.parse(raw);
@@ -1061,14 +1084,15 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
       return true;
     }
     if (/^\/api\/frame\/types\/[^/]+\/default\/org$/.test(p)) {
-      const typeSlug = decodeURIComponent(p.split("/")[4]);
+      const typeSlug = safeDecode(p.split("/")[4]);
+      if (typeSlug === null) return json(res, { error: { type: "invalid_request_error" } }, 400), true;
       if (method === "DELETE") {
         const result = clearOrgDefault(typeSlug, q.get("artifact") || "");
         json(res, result, result.ok ? 200 : result.status || 404);
         return true;
       }
       if (method === "PUT" || method === "POST") {
-        readBody(req).then((raw) => {
+        withBody(req, res, (raw) => {
           let artifactSlug = "";
           try {
             const parsed = JSON.parse(raw);
@@ -1084,14 +1108,15 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
       return true;
     }
     if (/^\/api\/frame\/types\/[^/]+\/default\/user$/.test(p)) {
-      const typeSlug = decodeURIComponent(p.split("/")[4]);
+      const typeSlug = safeDecode(p.split("/")[4]);
+      if (typeSlug === null) return json(res, { error: { type: "invalid_request_error" } }, 400), true;
       if (method === "DELETE") {
         const result = setUserDefault(typeSlug, null);
         json(res, { ok: result.ok, default_cleared: result.ok }, result.ok ? 200 : result.status || 404);
         return true;
       }
       if (method === "PUT" || method === "POST") {
-        readBody(req).then((raw) => {
+        withBody(req, res, (raw) => {
           let artifactSlug = null;
           try {
             const parsed = JSON.parse(raw);
@@ -1107,8 +1132,11 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
     }
     if (/^\/api\/frame\/types\/[^/]+\/pins\/[^/]+$/.test(p)) {
       const parts = p.split("/");
-      const typeSlug = decodeURIComponent(parts[4]);
-      const artifactSlug = decodeURIComponent(parts[6]);
+      const typeSlug = safeDecode(parts[4]);
+      const artifactSlug = safeDecode(parts[6]);
+      if (typeSlug === null || artifactSlug === null) {
+        return json(res, { error: { type: "invalid_request_error" } }, 400), true;
+      }
       if (method === "DELETE") {
         const result = removePin(typeSlug, artifactSlug);
         json(res, result, result.ok ? 200 : result.status || 404);
@@ -1233,7 +1261,7 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
     if (method === "POST" && retitle) {
       const id = resolveId(names(), retitle[1]);
       if (!id) return notFound(), true;
-      readBody(req).then((raw) => {
+      withBody(req, res, (raw) => {
         let title = null;
         try { title = JSON.parse(raw)?.title; } catch {}
         if (typeof title === "string" && title) patchMeta(id, { title });
@@ -1279,15 +1307,15 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
       return true;
     }
     if (/^\/api\/frame\/perm\/[^/]+\/people$/.test(p) && method === "POST") {
-      readBody(req).then(() => json(res, { ok: true }));
+      withBody(req, res, () => json(res, { ok: true }));
       return true;
     }
     if (/^\/api\/frame\/perm\/[^/]+\/compartment$/.test(p) || /^\/api\/frame\/share-key\/[^/]+\/rotate$/.test(p)) {
-      readBody(req).then(() => json(res, { share_key: crypto.randomUUID() }));
+      withBody(req, res, () => json(res, { share_key: crypto.randomUUID() }));
       return true;
     }
     if (/^\/api\/frame\/perm\/[^/]+\/(listing|org)$/.test(p)) {
-      readBody(req).then(() => json(res, { ok: true }));
+      withBody(req, res, () => json(res, { ok: true }));
       return true;
     }
     if (/^\/api\/frame\/perm\/[^/]+$/.test(p)) {
@@ -1301,7 +1329,7 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
           version: crypto.randomUUID(),
         });
       } else {
-        readBody(req).then(() => json(res, { ok: true, version: crypto.randomUUID() }));
+        withBody(req, res, () => json(res, { ok: true, version: crypto.randomUUID() }));
       }
       return true;
     }
@@ -1311,7 +1339,7 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
     }
     if (/^\/api\/frame\/comments\/[^/]+\/(to-claude|reads|people)$/.test(p)) {
       if (method === "GET") json(res, { people: [] });
-      else readBody(req).then(() => json(res, { ok: true }));
+      else withBody(req, res, () => json(res, { ok: true }));
       return true;
     }
     if (/^\/api\/frame\/activity\/[^/]+$/.test(p) && method === "GET") {
@@ -1341,20 +1369,20 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
       return true;
     }
     if (/^\/api\/frame\/user\/resolve\//.test(p) && method === "POST") {
-      readBody(req).then(() => json(res, { ok: true, accounts: {}, grants: {}, names: {}, viewer: LOCAL_ACCOUNT.uuid, guests: [] }));
+      withBody(req, res, () => json(res, { ok: true, accounts: {}, grants: {}, names: {}, viewer: LOCAL_ACCOUNT.uuid, guests: [] }));
       return true;
     }
     if (/^\/api\/frame\/user\/mint\//.test(p) && method === "POST") {
-      readBody(req).then(() => json(res, { ok: true, status: 200, ids: {}, grants: {} }));
+      withBody(req, res, () => json(res, { ok: true, status: 200, ids: {}, grants: {} }));
       return true;
     }
     if (p === "/api/frame/track" && method === "POST") {
-      readBody(req).then(() => json(res, {}));
+      withBody(req, res, () => json(res, {}));
       return true;
     }
     const lookup = p.match(/^\/api\/frame\/artifact\/(lookup|search)\/([0-9A-Za-z_-]{8,64})$/);
     if (lookup && method === "POST") {
-      readBody(req).then((raw) => {
+      withBody(req, res, (raw) => {
         let body = {};
         try { body = JSON.parse(raw) || {}; } catch {}
         let rows = listArtifacts();
@@ -1371,14 +1399,14 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
       return true;
     }
     if (/^\/api\/frame\/consent\//.test(p) && method === "POST") {
-      readBody(req).then(() => json(res, { ops: [{ kind: "comments", decision: "granted", seq: 1 }] }));
+      withBody(req, res, () => json(res, { ops: [{ kind: "comments", decision: "granted", seq: 1 }] }));
       return true;
     }
     const self = p.match(/^\/api\/frame\/self\/([0-9A-Za-z_-]{8,64})$/);
     if (self && method === "POST") {
       const id = resolveId(names(), self[1]);
       if (!id) return notFound(), true;
-      readBody(req).then((raw) => {
+      withBody(req, res, (raw) => {
         try {
           const parsed = JSON.parse(raw.toString("utf8"));
           if (parsed && typeof parsed === "object") {

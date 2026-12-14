@@ -380,6 +380,7 @@ function proxyToMagpie(req, res, upstreamPath, target, { forceShell = false, raw
       delete outHeaders["content-length"];
       res.writeHead(status, outHeaders);
       res.flushHeaders?.();
+      upstreamRes.on("error", () => { if (!res.destroyed) res.destroy(); });
       upstreamRes.pipe(res);
       return;
     }
@@ -387,13 +388,38 @@ function proxyToMagpie(req, res, upstreamPath, target, { forceShell = false, raw
     const isHtml = /^text\/html\b/i.test(contentType) && req.method !== "HEAD";
     if (!isHtml || rawHtmlMode) {
       res.writeHead(status, outHeaders);
+      upstreamRes.on("error", () => { if (!res.destroyed) res.destroy(); });
       upstreamRes.pipe(res);
       return;
     }
 
+    const MAX_PROXIED_HTML_BYTES = 16 * 1024 * 1024;
     const chunks = [];
-    upstreamRes.on("data", (chunk) => chunks.push(chunk));
+    let htmlBytes = 0;
+    let htmlOverflow = false;
+    upstreamRes.on("data", (chunk) => {
+      htmlBytes += chunk.length;
+      if (htmlBytes > MAX_PROXIED_HTML_BYTES) {
+        htmlOverflow = true;
+        upstreamReq.destroy();
+        if (!res.headersSent) {
+          sendJson(res, 502, { ok: false, error: "Magpie Artifact HTML 体积超出上限" });
+        } else if (!res.destroyed) {
+          res.destroy();
+        }
+        return;
+      }
+      chunks.push(chunk);
+    });
+    upstreamRes.on("error", () => {
+      if (!res.headersSent) {
+        sendJson(res, 502, { ok: false, error: "Magpie 响应流中断" });
+      } else if (!res.destroyed) {
+        res.destroy();
+      }
+    });
     upstreamRes.on("end", () => {
+      if (htmlOverflow || res.headersSent || res.destroyed) return;
       const rawHtml = Buffer.concat(chunks).toString("utf8");
       const rewritten = Buffer.from(
         rewriteProxiedHtml(rawHtml, target.origin, publicOrigin, { isShell: forceShell }),
@@ -419,7 +445,10 @@ function proxyToMagpie(req, res, upstreamPath, target, { forceShell = false, raw
       sendJson(res, 502, { ok: false, error: `无法连接 Magpie 本地服务（${target.origin}）：${err.message}` });
     }
   });
-  req.on("close", () => {
+  req.once("aborted", () => {
+    if (!res.writableEnded) upstreamReq.destroy();
+  });
+  res.once("close", () => {
     if (!res.writableEnded) upstreamReq.destroy();
   });
 
@@ -560,7 +589,11 @@ export function handleMagpieArtifactsRequest(req, res, url, opts = {}) {
       if (payload.ok) {
         listCache.set(cacheKey, { at: Date.now(), payload });
       }
-      sendJson(res, 200, payload);
+      if (!res.headersSent && !res.destroyed) sendJson(res, 200, payload);
+    }).catch((err) => {
+      if (!res.headersSent && !res.destroyed) {
+        sendJson(res, 500, { ok: false, error: err?.message || "读取 Magpie Artifacts 列表失败", artifacts: [] });
+      }
     });
     return true;
   }
@@ -618,7 +651,11 @@ export function handleMagpieArtifactsRequest(req, res, url, opts = {}) {
         output: cliRes.stdout.trim(),
         artifact,
       });
-    })();
+    })().catch((err) => {
+      if (!res.headersSent && !res.destroyed) {
+        sendJson(res, 500, { ok: false, error: err?.message || "Magpie 操作失败" });
+      }
+    });
     return true;
   }
 
@@ -744,6 +781,10 @@ export function handleMagpieArtifactsUpgrade(req, clientSocket, head, url, opts 
   upstreamReq.setTimeout(10_000, () => upstreamReq.destroy());
   upstreamReq.on("upgrade", (response, upstreamSocket, upstreamHead) => {
     upstreamReq.setTimeout(0);
+    if (finished || clientSocket.destroyed) {
+      upstreamSocket.destroy();
+      return;
+    }
     if (
       response.statusCode !== 101 ||
       String(response.headers.upgrade || "").toLowerCase() !== "websocket" ||
@@ -776,6 +817,7 @@ export function handleMagpieArtifactsUpgrade(req, clientSocket, head, url, opts 
 
   upstreamReq.on("response", (response) => {
     const chunks = [];
+    response.on("error", () => fail());
     response.on("data", (c) => chunks.push(c));
     response.on("end", () => {
       finish();

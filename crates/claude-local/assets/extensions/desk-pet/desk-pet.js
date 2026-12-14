@@ -81,8 +81,13 @@
     const pet = shadow.querySelector(".pet");
     const bubble = shadow.querySelector(".bubble");
 
-    // 页面框架重渲染时可能把我们挪走，掉了就放回去。
-    const attach = () => { if (!host.isConnected && localStorage.getItem(KEY) !== "off") document.body.appendChild(host); };
+    // 页面框架重渲染时可能把我们挪走，掉了就放回去并重启循环。
+    const attach = () => {
+      if (!host.isConnected && localStorage.getItem(KEY) !== "off") {
+        document.body.appendChild(host);
+        ensureLoop();
+      }
+    };
     attach();
     setInterval(attach, 1000);
 
@@ -98,27 +103,58 @@
       bubbleTimer = setTimeout(() => bubble.classList.remove("show"), ms);
     };
     let rafId = null;
+    let idleTimer = null;
     const stopLoop = () => {
       if (rafId !== null) {
         cancelAnimationFrame(rafId);
         rafId = null;
+      }
+      if (idleTimer !== null) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
       }
     };
     const renderPet = () => {
       pet.className = `pet ${pet$.mode}${pet$.dir < 0 ? " left" : ""}`;
       pet.style.transform = `translate(${pet$.x}px, ${-pet$.y}px)`;
     };
+    const scheduleIdleWake = (now) => {
+      if (idleTimer !== null) clearTimeout(idleTimer);
+      const waitMs = Math.max(80, Math.min(pet$.until - now, 60000));
+      idleTimer = setTimeout(() => {
+        idleTimer = null;
+        if (document.hidden || !host.isConnected || pet$.mode !== "idle") return;
+        const current = performance.now();
+        if (current - pet$.idleSince > 45000) {
+          pet$.mode = "sleep";
+          say("困了，睡一会儿", 2000);
+          renderPet();
+          return;
+        }
+        next(current);
+        renderPet();
+        if (pet$.mode === "idle") scheduleIdleWake(current);
+        else ensureLoop();
+      }, waitMs);
+    };
     const ensureLoop = () => {
-      if (rafId !== null || document.hidden || pet$.mode === "sleep" || !host.isConnected) return;
+      if (document.hidden || pet$.mode === "sleep" || !host.isConnected) return;
+      if (pet$.mode === "idle") {
+        if (idleTimer === null) scheduleIdleWake(performance.now());
+        return;
+      }
+      if (rafId !== null) return;
       last = performance.now();
       rafId = requestAnimationFrame(tick);
     };
     const wake = () => {
+      if (!host.isConnected) return;
       const now = performance.now();
       pet$.idleSince = now;
       if (pet$.mode === "sleep") {
         pet$.mode = "idle";
         pet$.until = now + 1500;
+        renderPet();
       }
       ensureLoop();
     };
@@ -164,8 +200,9 @@
       }
       pet$.x = Math.min(Math.max(pet$.x, 0), maxX);
       renderPet();
-      if (pet$.mode !== "sleep" && !document.hidden && host.isConnected) {
-        rafId = requestAnimationFrame(tick);
+      if (!document.hidden && host.isConnected) {
+        if (pet$.mode === "idle") scheduleIdleWake(now);
+        else if (pet$.mode !== "sleep") rafId = requestAnimationFrame(tick);
       }
     };
     renderPet();
@@ -205,15 +242,21 @@
 
     // 发消息（输入框里按回车，不带 Shift）时跳一下。
     document.addEventListener("keydown", (event) => {
+      if (!host.isConnected) return;
       if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
       if (!(event.target instanceof Element) || !event.target.closest('[contenteditable="true"], textarea')) return;
       wake();
       if (pet$.mode === "drag") return;
       pet$.mode = "fall";
       pet$.vy = 520;
+      ensureLoop();
       say("收到！Claude 开工了", 1800);
     }, true);
-    document.addEventListener("pointerdown", wake, true);
+    document.addEventListener("pointerdown", (event) => {
+      // 点击桌宠本身时由 pet.pointerdown 先记录 wasSleeping 再唤醒，避免捕获阶段提前清掉 sleep 状态。
+      if (event.composedPath?.().includes(pet)) return;
+      wake();
+    }, true);
 
     addEventListener("keydown", (event) => {
       if (!event.altKey || !event.shiftKey || event.code !== "KeyP") return;

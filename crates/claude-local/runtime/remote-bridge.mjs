@@ -337,11 +337,15 @@ export function rewriteSystemModelHint(system, modelId, displayName = "") {
 }
 
 function mobilePwaHtml() {
-  const mtime = fs.statSync(REMOTE_UI_PATH).mtimeMs;
-  if (cachedRemoteUiHtml !== null && cachedRemoteUiMtime === mtime) return cachedRemoteUiHtml;
-  cachedRemoteUiHtml = fs.readFileSync(REMOTE_UI_PATH, "utf8");
-  cachedRemoteUiMtime = mtime;
-  return cachedRemoteUiHtml;
+  try {
+    const mtime = fs.statSync(REMOTE_UI_PATH).mtimeMs;
+    if (cachedRemoteUiHtml !== null && cachedRemoteUiMtime === mtime) return cachedRemoteUiHtml;
+    cachedRemoteUiHtml = fs.readFileSync(REMOTE_UI_PATH, "utf8");
+    cachedRemoteUiMtime = mtime;
+    return cachedRemoteUiHtml;
+  } catch {
+    return cachedRemoteUiHtml ?? "<!doctype html><html><body>Remote UI unavailable</body></html>";
+  }
 }
 
 /**
@@ -602,11 +606,40 @@ export function createRemoteBridge({
     }
   }
 
+  const MAX_CLIENT_EVENTS = 1000;
+  const MAX_WORKER_EVENTS = 2000;
+  const MAX_TIMELINE_ITEMS = 500;
+  const MAX_DISPATCHED_WORK_IDS = 200;
+  const MOBILE_DELTA_THROTTLE_MS = 80;
+  const mobileNotifyTimers = new Map();
+
+  function trimTimeline(session) {
+    if (session.timeline.length > MAX_TIMELINE_ITEMS) {
+      session.timeline.splice(0, session.timeline.length - MAX_TIMELINE_ITEMS);
+    }
+  }
+
   function notifyMobile(session) {
+    const pendingTimer = mobileNotifyTimers.get(session.id);
+    if (pendingTimer) {
+      clearTimeout(pendingTimer);
+      mobileNotifyTimers.delete(session.id);
+    }
+    if (!session.mobileStreams.size) return;
     const snap = sessionDetail(session);
     for (const res of [...session.mobileStreams]) {
       if (!writeSse(res, "snapshot", snap)) session.mobileStreams.delete(res);
     }
+  }
+
+  function scheduleMobileNotify(session) {
+    if (!session.mobileStreams.size || mobileNotifyTimers.has(session.id)) return;
+    const timer = setTimeout(() => {
+      mobileNotifyTimers.delete(session.id);
+      notifyMobile(session);
+    }, MOBILE_DELTA_THROTTLE_MS);
+    timer.unref?.();
+    mobileNotifyTimers.set(session.id, timer);
   }
 
   function ensureEnvironment(id, body = {}) {
@@ -752,6 +785,11 @@ export function createRemoteBridge({
       createdAt: nowIso(),
     };
     session.dispatchedWorkIds.add(workId);
+    while (session.dispatchedWorkIds.size > MAX_DISPATCHED_WORK_IDS) {
+      const oldest = session.dispatchedWorkIds.values().next().value;
+      if (oldest === undefined) break;
+      session.dispatchedWorkIds.delete(oldest);
+    }
     notifyWatchers("changed", session);
     if (env.waiters.size > 0) {
       const waiter = env.waiters.values().next().value;
@@ -774,6 +812,9 @@ export function createRemoteBridge({
       created_at: nowIso(),
     };
     session.clientEvents.push(envelope);
+    if (session.clientEvents.length > MAX_CLIENT_EVENTS) {
+      session.clientEvents.splice(0, session.clientEvents.length - MAX_CLIENT_EVENTS);
+    }
     session.updatedAt = envelope.created_at;
     for (const res of [...session.workerStreams]) {
       if (!writeSse(res, "client_event", envelope, seq)) {
@@ -926,13 +967,18 @@ export function createRemoteBridge({
         : body && typeof body === "object"
           ? [body]
           : [];
+    let hasNonDelta = false;
     for (const raw of list) {
       session.workerEvents.push(raw);
+      if (session.workerEvents.length > MAX_WORKER_EVENTS) {
+        session.workerEvents.splice(0, session.workerEvents.length - MAX_WORKER_EVENTS);
+      }
       const rawPayload = raw?.payload && typeof raw.payload === "object" ? raw.payload : raw;
       const candidateCliId = rawPayload?.session_id || raw?.session_id || rawPayload?.message?.session_id;
       if (candidateCliId) bindCliSession(session, candidateCliId);
       const item = extractWorkerItem(raw);
       if (!item) continue;
+      if (item.kind !== "delta") hasNonDelta = true;
       if (item.kind === "init") {
         if (item.model && !session.modelOverride) session.model = item.model;
         if (item.permissionMode) session.permissionMode = item.permissionMode;
@@ -985,9 +1031,11 @@ export function createRemoteBridge({
           session.timeline.push(item);
         }
       }
+      trimTimeline(session);
     }
     session.updatedAt = nowIso();
-    notifyMobile(session);
+    if (hasNonDelta) notifyMobile(session);
+    else scheduleMobileNotify(session);
     scheduleSave();
   }
 
@@ -1268,7 +1316,8 @@ export function createRemoteBridge({
     }
 
     if (method === "GET" && sub === "worker") {
-      const s = findSession(sessionId) || createSession({ id: sessionId });
+      const s = findSession(sessionId);
+      if (!s) return sendJson(res, { error: { type: "not_found_error" } }, 404), true;
       sendJson(res, {
         worker_status: s.status,
         status: s.status,
@@ -1302,7 +1351,8 @@ export function createRemoteBridge({
     }
 
     if (method === "GET" && sub === "worker/events") {
-      const s = findSession(sessionId) || createSession({ id: sessionId });
+      const s = findSession(sessionId);
+      if (!s) return sendJson(res, { error: { type: "not_found_error" } }, 404), true;
       sendJson(res, { events: s.workerEvents, data: s.workerEvents });
       return true;
     }
@@ -1372,11 +1422,13 @@ export function createRemoteBridge({
 
     // 客户端读写事件：GET/POST /v1/(code/)?sessions/:id/events
     if (sub === "events") {
-      const s = sessions.get(sessionId) || createSession({ id: sessionId });
       if (method === "GET") {
+        const s = findSession(sessionId);
+        if (!s) return sendJson(res, { error: { type: "not_found_error" } }, 404), true;
         sendJson(res, { data: s.workerEvents, events: s.workerEvents });
         return true;
       }
+      const s = findSession(sessionId) || createSession({ id: sessionId });
       if (method === "POST") {
         withBody(req, res, (raw) => {
           const body = parseJson(raw);
@@ -1397,7 +1449,12 @@ export function createRemoteBridge({
 
   // ── 手机 Web / PWA HTTP 处理器 ──────────────────────────────
   function handleMobileHttp(req, res) {
-    const url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
+    let url;
+    try {
+      url = new URL(req.url || "/", `http://${req.headers.host || "127.0.0.1"}`);
+    } catch {
+      return sendJson(res, { error: "bad_request" }, 400);
+    }
     const p = url.pathname.replace(/\/+$/, "") || "/";
     const method = req.method;
 
@@ -1667,6 +1724,8 @@ export function createRemoteBridge({
   }
 
   function close() {
+    for (const timer of mobileNotifyTimers.values()) clearTimeout(timer);
+    mobileNotifyTimers.clear();
     flushState();
     for (const env of environments.values()) {
       for (const waiter of env.waiters) waiter(null);

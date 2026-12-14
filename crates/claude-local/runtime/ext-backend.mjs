@@ -50,7 +50,9 @@ export function createBackendHost({ runner, node = process.execPath, log = () =>
       pending.reject(new Error(reason || "拓展后台已退出"));
     }
     slot.pending.clear();
-    for (const wake of slot.waiters.splice(0)) wake();
+    const waiters = [...slot.waiters];
+    slot.waiters.clear();
+    for (const wake of waiters) wake();
     try { slot.child.kill(); } catch {}
   }
 
@@ -80,7 +82,7 @@ export function createBackendHost({ runner, node = process.execPath, log = () =>
         reject(new Error(`无法启动拓展后台：${error.message}`));
         return;
       }
-      const slot = { key: spec.key, child, fingerprint: wanted, pending: new Map(), events: [], waiters: [], nextId: 1, idleTimer: null };
+      const slot = { key: spec.key, child, fingerprint: wanted, pending: new Map(), events: [], waiters: new Set(), nextId: 1, idleTimer: null };
       let settled = false;
       const settle = (error) => {
         if (settled) return;
@@ -122,7 +124,9 @@ export function createBackendHost({ runner, node = process.execPath, log = () =>
           const seq = ++eventSeq;
           slot.events.push({ seq, event: message.event, payload: message.payload ?? null });
           while (slot.events.length > EVENT_QUEUE_LIMIT) slot.events.shift();
-          for (const wake of slot.waiters.splice(0)) wake();
+          const waiters = [...slot.waiters];
+          slot.waiters.clear();
+          for (const wake of waiters) wake();
         } else if (message.ready) {
           settle();
         } else if (typeof message.fatal === "string") {
@@ -137,7 +141,10 @@ export function createBackendHost({ runner, node = process.execPath, log = () =>
   async function ensure(spec) {
     const wanted = fingerprint(spec);
     const existing = slots.get(spec.key);
-    if (existing && existing.fingerprint === wanted) return existing;
+    if (existing && existing.fingerprint === wanted) {
+      touch(existing);
+      return existing;
+    }
     if (existing) drop(spec.key, "拓展后台已按新的脚本或配置重启");
     // 同时来的几次调用共用一次启动。
     if (!starting.has(spec.key)) {
@@ -180,11 +187,13 @@ export function createBackendHost({ runner, node = process.execPath, log = () =>
         const left = deadline - Date.now();
         if (left <= 0) return { events: [], next: since, running: true };
         await new Promise((resolve) => {
-          const timer = setTimeout(resolve, left);
-          slot.waiters.push(() => {
+          const wake = () => {
             clearTimeout(timer);
+            slot.waiters.delete(wake);
             resolve();
-          });
+          };
+          const timer = setTimeout(wake, left);
+          slot.waiters.add(wake);
         });
       }
     },

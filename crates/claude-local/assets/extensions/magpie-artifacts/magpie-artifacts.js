@@ -58,6 +58,10 @@
   let observedMain = null;
   let observedRightPane = null;
   let navInjected = null;
+  let boundNativeNav = null;
+  let galleryBodySlot = null;
+  let searchDebounceTimer = null;
+  let searchComposing = false;
   let lastTopOffset = -1;
   let lastAppliedSidebar = -1;
   let lastAppliedRightPane = -1;
@@ -65,6 +69,7 @@
   let pendingShareArtifact = null;
   let chatScanTimer = null;
   let lastRouteChangeAt = Date.now();
+  const MAX_SOURCE_CACHE = 40;
   const sourceCache = new Map();
   const seenArtifactRefs = new Set();
   const dismissedAutoRefs = new Set();
@@ -223,7 +228,12 @@
 
   async function loadArtifactSource(id, version = null, { force = false } = {}) {
     const key = artifactRefKey(id, version);
-    if (!force && sourceCache.has(key)) return sourceCache.get(key);
+    if (!force && sourceCache.has(key)) {
+      const hit = sourceCache.get(key);
+      sourceCache.delete(key);
+      sourceCache.set(key, hit);
+      return hit;
+    }
     const res = await fetch(buildRawSrc(id, version), { cache: "no-store" });
     if (!res.ok) throw new Error(`读取源码失败 (${res.status})`);
     const raw = await res.text();
@@ -233,6 +243,12 @@
       lines: html ? html.split(/\r?\n/).length : 0,
       bytes: new TextEncoder().encode(html).length,
     };
+    sourceCache.delete(key);
+    while (sourceCache.size >= MAX_SOURCE_CACHE) {
+      const oldest = sourceCache.keys().next().value;
+      if (oldest === undefined) break;
+      sourceCache.delete(oldest);
+    }
     sourceCache.set(key, entry);
     return entry;
   }
@@ -714,8 +730,29 @@
     ]);
   }
 
-  function renderGallery() {
+  function buildGalleryBodyNode() {
     const items = filteredArtifacts();
+    if (state.loading && state.artifacts.length === 0) {
+      return el("div", { className: "cm-ma-empty" }, [
+        el("p", { text: "正在加载本机 Magpie Artifacts…" }),
+      ]);
+    }
+    if (items.length === 0) {
+      return buildEmptyState();
+    }
+    if (state.view === "list") {
+      return el("ul", { className: "cm-ma-list", role: "list" }, items.map(buildListRow));
+    }
+    return el("ul", { className: "cm-ma-grid", role: "list" }, items.map(buildCard));
+  }
+
+  function updateGalleryBody() {
+    if (!galleryBodySlot || !galleryBodySlot.isConnected || !state.active || state.selectedId) return;
+    clearThumbObservers();
+    galleryBodySlot.replaceChildren(buildGalleryBodyNode());
+  }
+
+  function renderGallery() {
     const sharedCount = state.artifacts.filter((a) => a.shared).length;
     const localCount = state.artifacts.length - sharedCount;
 
@@ -725,15 +762,20 @@
       placeholder: "搜索标题、描述、Agent…",
       value: state.query,
       "aria-label": "搜索 Artifacts",
+      onCompositionstart: () => {
+        searchComposing = true;
+      },
+      onCompositionend: (e) => {
+        searchComposing = false;
+        state.query = e.target.value;
+        clearTimeout(searchDebounceTimer);
+        updateGalleryBody();
+      },
       onInput: (e) => {
         state.query = e.target.value;
-        const pos = e.target.selectionStart;
-        render();
-        const nextInput = rootEl?.querySelector(".cm-ma-search");
-        if (nextInput) {
-          nextInput.focus();
-          if (typeof pos === "number") nextInput.setSelectionRange(pos, pos);
-        }
+        if (searchComposing) return;
+        clearTimeout(searchDebounceTimer);
+        searchDebounceTimer = setTimeout(updateGalleryBody, 120);
       },
     });
 
@@ -825,24 +867,13 @@
       sortSelect,
     ]);
 
-    let bodyNode;
-    if (state.loading && state.artifacts.length === 0) {
-      bodyNode = el("div", { className: "cm-ma-empty" }, [
-        el("p", { text: "正在加载本机 Magpie Artifacts…" }),
-      ]);
-    } else if (items.length === 0) {
-      bodyNode = buildEmptyState();
-    } else if (state.view === "list") {
-      bodyNode = el("ul", { className: "cm-ma-list", role: "list" }, items.map(buildListRow));
-    } else {
-      bodyNode = el("ul", { className: "cm-ma-grid", role: "list" }, items.map(buildCard));
-    }
+    galleryBodySlot = el("div", { className: "cm-ma-gallery-body" }, [buildGalleryBodyNode()]);
 
     const container = el("div", { className: "cm-ma-container" }, [
       header,
       toolbar,
       state.error && state.artifacts.length > 0 ? el("p", { className: "cm-ma-dialog-text", text: state.error }) : null,
-      bodyNode,
+      galleryBodySlot,
     ]);
     return el("div", { className: "cm-ma-gallery-scroll" }, [container]);
   }
@@ -991,11 +1022,22 @@
     return el("div", { className: "cm-ma-viewer" }, [bar, stage]);
   }
 
+  function disconnectLayoutObserver() {
+    sidebarResizeObserver?.disconnect();
+    sidebarResizeObserver = null;
+    observedSidebar = null;
+    observedMain = null;
+    observedRightPane = null;
+  }
+
   function render() {
     if (!rootEl) return;
     updateNavActiveState();
     if (!state.active) {
       rootEl.hidden = true;
+      galleryBodySlot = null;
+      clearTimeout(searchDebounceTimer);
+      if (!state.drawer) disconnectLayoutObserver();
       // 离开 Artifacts 页时彻底释放画廊中 1280×800 实时缩略图 iframe 与 ResizeObserver，避免后台持续占用 GPU 合成层与内存。
       if (rootEl.childElementCount > 0 || thumbResizeObservers.size > 0) {
         clearThumbObservers();
@@ -1156,6 +1198,7 @@
     }
     state.drawer = null;
     drawerTitleEl = null;
+    if (!state.active) disconnectLayoutObserver();
     if (drawerEl) {
       drawerEl.hidden = true;
       drawerEl.replaceChildren();
@@ -1425,6 +1468,10 @@
     return { node: target, asListItem: false };
   }
 
+  function hasActiveNavEntry() {
+    return Boolean(navInjected?.isConnected || boundNativeNav?.isConnected);
+  }
+
   function ensureSidebarEntry() {
     const nav = findSidebarNav();
     if (!nav) return;
@@ -1443,6 +1490,7 @@
     if (existing) {
       if (navInjected?.isConnected) navInjected.remove();
       navInjected = null;
+      boundNativeNav = existing;
       if (!existing.dataset.cmMaBound) {
         existing.dataset.cmMaBound = "1";
         existing.addEventListener("click", (e) => {
@@ -1454,6 +1502,7 @@
       updateNavActiveState();
       return;
     }
+    boundNativeNav = null;
 
     if (navInjected && navInjected.isConnected && nav.contains(navInjected)) {
       updateNavActiveState();
@@ -1504,8 +1553,8 @@
     if (rootEl && !rootEl.isConnected && document.body) {
       document.body.append(rootEl);
     }
-    // 常规态且侧边栏入口完好时免做布局查询与强制重排，降低流式对话期主线程负担。
-    if (navInjected?.isConnected && !state.active && !state.drawer) {
+    // 常规态且侧边栏入口完好（含已接管的官方入口或自注入入口）时免做布局查询与强制重排，降低流式对话期主线程负担。
+    if (hasActiveNavEntry() && !state.active && !state.drawer) {
       return;
     }
     ensureSidebarEntry();
@@ -1515,6 +1564,7 @@
   // ── 会话中自动识别 Magpie Artifact 链接并加快捷预览按钮（增量扫描，避免流式输出全树遍历） ──
 
   const pendingScanRoots = new Set();
+  let scanFallbackFull = false;
 
   function markRouteTransition() {
     lastRouteChangeAt = Date.now();
@@ -1624,10 +1674,14 @@
 
   function flushDomSync() {
     chatScanTimer = null;
-    if (!navInjected?.isConnected || !rootEl?.isConnected) {
+    if (!hasActiveNavEntry() || !rootEl?.isConnected) {
       ensureMounted();
     }
-    if (pendingScanRoots.size > 0) {
+    if (scanFallbackFull) {
+      scanFallbackFull = false;
+      pendingScanRoots.clear();
+      scanConversationLinks();
+    } else if (pendingScanRoots.size > 0) {
       const batch = [...pendingScanRoots];
       pendingScanRoots.clear();
       scanConversationLinks(batch);
@@ -1657,7 +1711,7 @@
 
   function scheduleDomSync(mutations) {
     if (Array.isArray(mutations)) {
-      let needsSidebar = !navInjected?.isConnected;
+      let needsSidebar = !hasActiveNavEntry();
       let needsLayout = false;
       const trackSidePane = state.active || Boolean(state.drawer) || observedRightPane !== null;
       for (const m of mutations) {
@@ -1674,8 +1728,9 @@
           if (!(node instanceof Element)) continue;
           if (rootEl?.contains(node) || node.closest(".cm-ma-root, .cm-ma-drawer, .cm-ma-dialog")) continue;
           const tag = node.tagName;
-          if (pendingScanRoots.size < 40 && (tag === "A" || tag === "CODE" || node.childElementCount > 0)) {
-            pendingScanRoots.add(node);
+          if (tag === "A" || tag === "CODE" || node.childElementCount > 0) {
+            if (pendingScanRoots.size < 40) pendingScanRoots.add(node);
+            else scanFallbackFull = true;
           }
           if (!needsSidebar && (node.matches(".dframe-sidebar, [data-nav-list]") || node.querySelector?.("[data-nav-item]"))) {
             needsSidebar = true;
@@ -1695,7 +1750,7 @@
         }
       }
       if (needsSidebar || needsLayout) queueDomFrame(needsSidebar, needsLayout);
-      if (pendingScanRoots.size === 0) return;
+      if (pendingScanRoots.size === 0 && !scanFallbackFull) return;
     }
     if (chatScanTimer) return;
     const schedule = typeof window.requestIdleCallback === "function"
