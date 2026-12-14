@@ -20,6 +20,22 @@ use crate::settings::ClaudeLocalSettings;
 const STALE_CACHE_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const KEEP_RECENT_SYNC_BACKUPS: usize = 2;
 const DICTATION_BACKUP_DIRS: &[&str] = &[".dictation-drain-backup", ".dictation-start-backup"];
+/// `Claude-3p` 中仅允许清理的可重建 VM/缓存子目录（严格保留 `configLibrary*`、`claude-code-sessions` 与配置文件）。
+const THREE_P_CLEANABLE_SUBDIRS: &[&str] = &[
+    "vm_bundles",
+    "claude-code",
+    "claude-code-vm",
+    "Cache",
+    "Cache.noindex",
+    "Code Cache",
+    "GPUCache",
+    "GPUPersistentCache",
+    "DawnGraphiteCache",
+    "DawnWebGPUCache",
+    "GraphiteDawnCache",
+    "Partitions",
+    "local-agent-mode-sessions",
+];
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -99,25 +115,32 @@ fn dir_size_no_follow(path: &Path) -> u64 {
     total
 }
 
-/// 删除文件、软链或目录树，遇到软链只解除链接本身，绝不跟随删除目标内容。
+/// 删除文件、软链、Unix socket/FIFO 或目录树，遇到软链只解除链接本身，绝不跟随删除目标内容。
 fn remove_path_no_follow(path: &Path) -> Result<()> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(err.into()),
     };
-    if meta.file_type().is_symlink() || meta.is_file() {
-        fs::remove_file(path)?;
-        return Ok(());
-    }
     if meta.is_dir() {
         for entry in fs::read_dir(path)? {
             let entry = entry?;
             remove_path_no_follow(&entry.path())?;
         }
         fs::remove_dir(path)?;
+    } else {
+        // symlink_metadata.is_dir() 对软链恒为 false；regular file / symlink / socket / FIFO 均经 unlink 删除。
+        fs::remove_file(path)?;
     }
     Ok(())
+}
+
+fn list_three_p_cleanable_dirs(three_p_dir: &Path) -> Vec<PathBuf> {
+    THREE_P_CLEANABLE_SUBDIRS
+        .iter()
+        .map(|name| three_p_dir.join(name))
+        .filter(|path| fs::symlink_metadata(path).is_ok())
+        .collect()
 }
 
 fn parse_semver_tuple(name: &str) -> Option<Vec<u64>> {
@@ -232,20 +255,21 @@ fn list_stale_cache_files(cache_dir: &Path, now: SystemTime) -> Vec<(PathBuf, u6
 fn scan_with_layout(layout: &StorageLayout, now: SystemTime) -> StorageReport {
     let mut items = Vec::new();
 
-    // 1. 未使用的 3P 本机版配置目录（含独立 VM 镜像，通常 8-10 GB）
+    // 1. 未使用的 3P 模式可重建 VM/缓存子目录（严格保留 configLibrary、备份与 3P 会话记录）
     if !layout.three_p_mode {
         let three_p_dir = layout.app_support.join("Claude-3p");
-        let bytes = dir_size_no_follow(&three_p_dir);
+        let cleanable = list_three_p_cleanable_dirs(&three_p_dir);
+        let bytes: u64 = cleanable.iter().map(|dir| dir_size_no_follow(dir)).sum();
         if bytes > 0 {
             items.push(StorageItem {
                 id: "three_p_profile".into(),
-                title: "未使用的 3P 模式目录".into(),
-                description: "当前运行在录制登录模式，Claude-3p 里的旧 VM 镜像与缓存不再使用。".into(),
-                path_display: "~/Library/Application Support/Claude-3p".into(),
+                title: "未使用的 3P 模式 VM 与缓存".into(),
+                description: "仅清理 Claude-3p 内可重建的 VM 镜像与浏览器缓存子目录，严格保留 configLibrary、备份与 3P 会话记录。".into(),
+                path_display: "~/Library/Application Support/Claude-3p/{vm_bundles,Cache,...}".into(),
                 bytes,
-                recommended: true,
-                requires_stopped: false,
-                warning: Some("若日后切回 3P 本机版会重新初始化该目录。".into()),
+                recommended: false,
+                requires_stopped: true,
+                warning: Some("请先退出 Claude Desktop 再清理；若日后切回 3P 本机版会按需重建 VM 与缓存。".into()),
             });
         }
 
@@ -260,8 +284,8 @@ fn scan_with_layout(layout: &StorageLayout, now: SystemTime) -> StorageReport {
                 path_display: "~/.claude-mom/claude-local/claude-code-3p".into(),
                 bytes,
                 recommended: true,
-                requires_stopped: false,
-                warning: None,
+                requires_stopped: true,
+                warning: Some("请先退出 Claude Desktop 再清理。".into()),
             });
         }
     }
@@ -364,10 +388,17 @@ fn clean_with_layout(
             continue;
         }
         let outcome: Result<()> = match item.id.as_str() {
-            "three_p_profile" => remove_path_no_follow(&layout.app_support.join("Claude-3p")),
+            "three_p_profile" => list_three_p_cleanable_dirs(&layout.app_support.join("Claude-3p"))
+                .iter()
+                .try_for_each(|dir| remove_path_no_follow(dir)),
             "legacy_3p_projects" => remove_path_no_follow(&layout.state_root.join("claude-code-3p")),
             "isolated_code_home" => {
-                remove_path_no_follow(&layout.home.join(".claude-desktop-local").join("claude-code"))
+                let isolated = layout.home.join(".claude-desktop-local").join("claude-code");
+                // 删除前先无损补齐独立目录中尚未合并的真实 projects 记录到 ~/.claude（软链会被自动跳过），
+                // 若抢救复制失败则中止删除，绝不丢失未合并会话。
+                crate::backend::merge_projects_checked(&isolated, &layout.home.join(".claude"))
+                    .context("清理前抢救合并独立目录会话记录失败")
+                    .and_then(|()| remove_path_no_follow(&isolated))
             }
             "session_sync_backups" => list_old_sync_backup_dirs(&layout.state_root.join("backups/session-sync"))
                 .iter()
@@ -375,19 +406,22 @@ fn clean_with_layout(
             "old_cli_versions" => list_old_cli_version_dirs(&layout.app_support.join("Claude/claude-code"))
                 .iter()
                 .try_for_each(|dir| remove_path_no_follow(dir)),
-            "stale_http_cache" => {
-                for (path, _) in list_stale_cache_files(&layout.state_root.join(".cache"), now) {
-                    let _ = fs::remove_file(&path);
-                    let meta_path = PathBuf::from(format!("{}.json", path.display()));
-                    let _ = fs::remove_file(&meta_path);
-                }
-                Ok(())
-            }
+            "stale_http_cache" => list_stale_cache_files(&layout.state_root.join(".cache"), now)
+                .iter()
+                .try_for_each(|(path, _)| -> Result<()> {
+                    for target in [path.clone(), PathBuf::from(format!("{}.json", path.display()))] {
+                        match fs::remove_file(&target) {
+                            Ok(()) => {}
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(err) => return Err(err.into()),
+                        }
+                    }
+                    Ok(())
+                }),
             _ => continue,
         };
         match outcome {
             Ok(()) => {
-                freed_bytes = freed_bytes.saturating_add(item.bytes);
                 cleaned_ids.push(item.id.clone());
             }
             Err(err) => {
@@ -397,6 +431,12 @@ fn clean_with_layout(
     }
 
     let report = scan_with_layout(layout, now);
+    // 用清理前后扫描体积的实际差值计算释放字节数（防止部分跳过或竞态虚报）。
+    for id in &cleaned_ids {
+        let before_bytes = before.items.iter().find(|i| &i.id == id).map_or(0, |i| i.bytes);
+        let after_bytes = report.items.iter().find(|i| &i.id == id).map_or(0, |i| i.bytes);
+        freed_bytes = freed_bytes.saturating_add(before_bytes.saturating_sub(after_bytes));
+    }
     CleanupResult {
         freed_bytes,
         cleaned_ids,
@@ -411,6 +451,7 @@ pub fn scan() -> Result<StorageReport> {
 }
 
 pub fn clean(ids: &[String]) -> Result<CleanupResult> {
+    let _guard = crate::backend::try_lock_operation()?;
     let layout = current_layout()?;
     let claude_running = crate::backend::is_claude_running();
     Ok(clean_with_layout(&layout, ids, claude_running, SystemTime::now()))
@@ -506,5 +547,84 @@ mod tests {
         assert!(cache.join("keepme").is_file(), "dictation patched file must stay protected");
         assert!(!cache.join("stalekey").exists());
         assert!(!cache.join("stalekey.json").exists());
+    }
+
+    #[test]
+    fn clean_three_p_preserves_config_library_backups_and_sessions() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = test_layout(temp.path(), false, true);
+        let three_p = layout.app_support.join("Claude-3p");
+        fs::create_dir_all(three_p.join("vm_bundles")).unwrap();
+        fs::create_dir_all(three_p.join("Cache")).unwrap();
+        fs::create_dir_all(three_p.join("configLibrary")).unwrap();
+        fs::create_dir_all(three_p.join("configLibrary.codex-plus-backup")).unwrap();
+        fs::create_dir_all(three_p.join("claude-code-sessions")).unwrap();
+        fs::write(three_p.join("vm_bundles/rootfs.img"), vec![7u8; 8192]).unwrap();
+        fs::write(three_p.join("Cache/entry"), vec![9u8; 1024]).unwrap();
+        fs::write(three_p.join("configLibrary/egress.json"), "keep-egress").unwrap();
+        fs::write(three_p.join("configLibrary.codex-plus-backup/orig.json"), "keep-backup").unwrap();
+        fs::write(three_p.join("claude-code-sessions/local_s1.json"), "keep-session").unwrap();
+        fs::write(three_p.join("config.json"), "keep-config").unwrap();
+
+        let report = scan_with_layout(&layout, SystemTime::now());
+        let item = report.items.iter().find(|i| i.id == "three_p_profile").unwrap();
+        assert_eq!(item.bytes, 8192 + 1024);
+        assert!(!item.recommended);
+        assert!(item.requires_stopped);
+
+        // Claude 运行时拒绝清理
+        let blocked = clean_with_layout(&layout, &["three_p_profile".into()], true, SystemTime::now());
+        assert!(blocked.cleaned_ids.is_empty());
+        assert!(three_p.join("vm_bundles/rootfs.img").is_file());
+
+        // 停止后仅删除可重建子目录，关键配置与会话全部保留
+        let cleaned = clean_with_layout(&layout, &["three_p_profile".into()], false, SystemTime::now());
+        assert_eq!(cleaned.cleaned_ids, vec!["three_p_profile"]);
+        assert_eq!(cleaned.freed_bytes, 8192 + 1024);
+        assert!(!three_p.join("vm_bundles").exists());
+        assert!(!three_p.join("Cache").exists());
+        assert_eq!(fs::read_to_string(three_p.join("configLibrary/egress.json")).unwrap(), "keep-egress");
+        assert_eq!(
+            fs::read_to_string(three_p.join("configLibrary.codex-plus-backup/orig.json")).unwrap(),
+            "keep-backup"
+        );
+        assert_eq!(
+            fs::read_to_string(three_p.join("claude-code-sessions/local_s1.json")).unwrap(),
+            "keep-session"
+        );
+        assert_eq!(fs::read_to_string(three_p.join("config.json")).unwrap(), "keep-config");
+    }
+
+    #[test]
+    fn clean_isolated_code_home_rescues_unmerged_projects() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = test_layout(temp.path(), false, true);
+        let isolated = layout.home.join(".claude-desktop-local/claude-code");
+        fs::create_dir_all(isolated.join("projects/demo")).unwrap();
+        fs::write(isolated.join("projects/demo/unmerged.jsonl"), "rescue-me\n").unwrap();
+
+        let cleaned = clean_with_layout(&layout, &["isolated_code_home".into()], false, SystemTime::now());
+        assert_eq!(cleaned.cleaned_ids, vec!["isolated_code_home"]);
+        assert!(!isolated.exists());
+        assert_eq!(
+            fs::read_to_string(layout.home.join(".claude/projects/demo/unmerged.jsonl")).unwrap(),
+            "rescue-me\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_path_no_follow_removes_directories_containing_unix_sockets() {
+        // macOS SUN_LEN 限制为 104 字节，使用短临时目录绑定 Unix socket 验证清理逻辑
+        let short_dir = tempfile::Builder::new().prefix("cms").tempdir_in("/tmp").unwrap();
+        let target_dir = short_dir.path().join("d");
+        fs::create_dir_all(&target_dir).unwrap();
+        let sock_path = target_dir.join("s.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+        drop(_listener);
+        assert!(fs::symlink_metadata(&sock_path).is_ok());
+
+        remove_path_no_follow(&target_dir).unwrap();
+        assert!(!target_dir.exists());
     }
 }

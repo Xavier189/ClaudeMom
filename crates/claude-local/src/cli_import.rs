@@ -267,6 +267,9 @@ fn parse_timestamp_ms(text: &str) -> Option<i64> {
     let (clock, fraction) = time.split_once('.').unwrap_or((time, "0"));
     let mut clock_parts = clock.split(':').map(|part| part.parse::<u8>().ok());
     let (hour, minute, second) = (clock_parts.next()??, clock_parts.next()??, clock_parts.next()??);
+    if !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let millis: i64 = format!("{:0<3}", &fraction[..fraction.len().min(3)]).parse().ok()?;
     let date = time::Date::from_calendar_date(year, time::Month::try_from(month as u8).ok()?, day as u8).ok()?;
     let clock = time::Time::from_hms(hour, minute, second).ok()?;
@@ -404,6 +407,7 @@ mod tests {
     fn timestamps_and_ids_parse_strictly() {
         assert_eq!(parse_timestamp_ms("1970-01-01T00:00:01.5Z"), Some(1500));
         assert_eq!(parse_timestamp_ms("2026-11-09T12:34:56Z"), Some(1_794_227_696_000));
+        assert_eq!(parse_timestamp_ms("2026-11-09T12:34:56.你好Z"), None);
         assert_eq!(parse_timestamp_ms("not a time"), None);
         assert!(is_uuid(CLI));
         assert!(!is_uuid("agent-1234"));

@@ -367,13 +367,7 @@ fn codexpp_info(
 
 /// 只有本人可读的原子写入（配置和注入计划里可能有密钥）。
 pub(crate) fn write_private(path: &Path, body: &[u8]) -> Result<()> {
-    crate::fsutil::atomic_write(path, body)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
+    crate::fsutil::atomic_write_private(path, body)
 }
 
 pub(crate) fn read_configs(root: &Path) -> BTreeMap<String, Map<String, Value>> {

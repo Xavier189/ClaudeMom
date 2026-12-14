@@ -302,7 +302,7 @@ pub fn validate_config_values(schema: &[ExtensionConfigField], values: &Map<Stri
     Ok(())
 }
 
-/// 把新给的值并进已存的值：已存值里不再声明的键丢掉；secret 项传回打码值时保留原值。
+/// 把新给的值并进已存的值：已存值里不再声明的键丢掉；secret 项（含嵌套对象属性）传回打码值时保留原值。
 pub fn merge_config_values(
     schema: &[ExtensionConfigField],
     stored: Option<&Map<String, Value>>,
@@ -311,8 +311,19 @@ pub fn merge_config_values(
     let mut merged = stored.cloned().unwrap_or_default();
     merged.retain(|name, _| schema.iter().any(|field| &field.key == name));
     for (name, value) in values {
-        let secret = schema.iter().any(|field| &field.key == name && field.secret);
-        if secret && value.as_str() == Some(SECRET_MASK) {
+        let Some(field) = schema.iter().find(|field| &field.key == name) else {
+            merged.insert(name.clone(), value.clone());
+            continue;
+        };
+        if field.secret && value.as_str() == Some(SECRET_MASK) {
+            continue;
+        }
+        if field.kind == "object"
+            && let Value::Object(incoming_obj) = value
+        {
+            let stored_obj = merged.get(name).and_then(Value::as_object);
+            let nested = merge_config_values(&field.properties, stored_obj, incoming_obj);
+            merged.insert(name.clone(), Value::Object(nested));
             continue;
         }
         merged.insert(name.clone(), value.clone());
@@ -374,11 +385,14 @@ mod tests {
     #[test]
     fn saving_validates_keys_and_keeps_masked_secrets() {
         let schema = schema();
-        let stored = json!({ "token": "sk-1", "gone": 1 });
-        let values = json!({ "token": SECRET_MASK, "minutes": 10 });
+        let stored = json!({ "token": "sk-1", "gone": 1, "proxy": { "host": "old", "key": "nested-secret", "extra": 2 } });
+        let values = json!({ "token": SECRET_MASK, "minutes": 10, "proxy": { "host": "new", "key": SECRET_MASK } });
         assert!(validate_config_values(&schema, values.as_object().unwrap()).is_ok());
         let merged = merge_config_values(&schema, stored.as_object(), values.as_object().unwrap());
-        assert_eq!(Value::Object(merged), json!({ "token": "sk-1", "minutes": 10 }));
+        assert_eq!(
+            Value::Object(merged),
+            json!({ "token": "sk-1", "minutes": 10, "proxy": { "host": "new", "key": "nested-secret" } })
+        );
         assert!(validate_config_values(&schema, json!({ "nope": 1 }).as_object().unwrap()).is_err());
         assert!(validate_config_values(&schema, json!({ "minutes": 0 }).as_object().unwrap()).is_err());
     }

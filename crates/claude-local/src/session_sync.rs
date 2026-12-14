@@ -198,12 +198,12 @@ fn file_mtime_ms(path: &Path) -> Option<f64> {
     file_mtime_secs(path).map(|s| s * 1000.0)
 }
 
-/// 会话用于判定「新对话进展」的活跃度：JSON 里的 `lastActivityAt`，缺失时退回文件 mtime（秒）。
+/// 会话用于判定「新对话进展」的活跃度：JSON 里的 `lastActivityAt`（毫秒），缺失时退回文件 mtime（毫秒）。
 fn activity_score(path: &Path, meta: &Value) -> f64 {
     if let Some(activity) = meta.get("lastActivityAt").and_then(Value::as_f64) {
         return activity;
     }
-    file_mtime_secs(path).unwrap_or(0.0)
+    file_mtime_ms(path).unwrap_or(0.0)
 }
 
 fn is_archived(meta: &Value) -> bool {
@@ -384,19 +384,18 @@ fn sync_transcripts(
             (Some(src), true) => {
                 // 先按 canonicalize 排除同一文件（如软链目录），再按文件长度短路：
                 // 替换条件仅为 src.len() > dst.len()，无需整文件读入内存逐字节比较。
-                if paths_same_file(&src, &dst) {
-                    continue;
+                // 注意：不能在此处 `continue` 跳出外层循环，否则会跳过下方同名子目录（子代理输出）的复制。
+                if !paths_same_file(&src, &dst) {
+                    let src_len = fs::metadata(&src)?.len();
+                    let dst_len = fs::metadata(&dst)?.len();
+                    if src_len > dst_len {
+                        let src_bytes = fs::read(&src)?;
+                        let backup_dir = backup.join(backup_stamp()).join("transcripts");
+                        fs::create_dir_all(&backup_dir)?;
+                        fs::copy(&dst, backup_dir.join(format!("{id}.jsonl")))?;
+                        crate::fsutil::atomic_write(&dst, &src_bytes)?;
+                    }
                 }
-                let src_len = fs::metadata(&src)?.len();
-                let dst_len = fs::metadata(&dst)?.len();
-                if src_len <= dst_len {
-                    continue;
-                }
-                let src_bytes = fs::read(&src)?;
-                let backup_dir = backup.join(backup_stamp()).join("transcripts");
-                fs::create_dir_all(&backup_dir)?;
-                fs::copy(&dst, backup_dir.join(format!("{id}.jsonl")))?;
-                crate::fsutil::atomic_write(&dst, &src_bytes)?;
             }
             (None, exists) if !exists => {
                 report.missing_transcripts += 1;
@@ -924,12 +923,22 @@ mod tests {
 
         let src_file = transcript(&src_cfg, "s1", 3);
         let dst_file = transcript(&dst_cfg, "s1", 3);
-        // 相同长度不同内容时按 len 短路：不覆盖、不建备份
+        // 源端独有子代理输出目录（等长短路时仍必须复制，避免丢失子代理记录）
+        copy_dir_prep(&src_cfg, "s1");
+        // 相同长度不同内容时按 len 短路：不覆盖主记录、不建备份，但仍复制源端独有子目录
         fs::write(&dst_file, "y\ny\ny\n").unwrap();
         let mut report = SyncReport::default();
         sync_transcripts(&meta, &[src_cfg.clone()], &[dst_cfg.clone()], &backup, &mut report).unwrap();
         assert_eq!(fs::read_to_string(&dst_file).unwrap(), "y\ny\ny\n");
         assert!(!backup.exists());
+        assert_eq!(
+            fs::read_to_string(
+                dst_cfg.join("projects/-Users-mac-Desktop-reclaude2api/cli-s1/sub/out.txt")
+            )
+            .unwrap(),
+            "o",
+            "等长 transcript 短路不应跳过同名子目录（子代理输出）的复制"
+        );
 
         // src 更长时才会备份旧 dst 并覆盖
         fs::write(&src_file, "a\nb\nc\nd\n").unwrap();
@@ -948,6 +957,20 @@ mod tests {
                 &dst_file
             ));
         }
+    }
+
+    #[test]
+    fn activity_score_fallback_uses_milliseconds_not_seconds() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("local_s1.json");
+        fs::write(&file, r#"{"sessionId":"s1"}"#).unwrap();
+        let mtime = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        fs::File::options().write(true).open(&file).unwrap().set_modified(mtime).unwrap();
+        let score = activity_score(&file, &serde_json::json!({"sessionId": "s1"}));
+        assert!(
+            (score - 1_700_000_000_000.0).abs() < 10.0,
+            "missing lastActivityAt should fall back to millisecond epoch, got {score}"
+        );
     }
 
     #[test]
