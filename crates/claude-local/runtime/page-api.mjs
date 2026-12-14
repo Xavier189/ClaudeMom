@@ -87,6 +87,9 @@ export function createPageApi({ plan, backends, token, origins, statusFile, host
         reject(new PageApiError(503, "拓展后台由 Codex++ 托管，但它没有在运行：请先启动 Codex++", "host_offline"));
         return;
       }
+      let settled = false;
+      const doneResolve = (val) => { if (!settled) { settled = true; resolve(val); } };
+      const doneReject = (err) => { if (!settled) { settled = true; reject(err); } };
       const payload = Buffer.from(JSON.stringify(body));
       // 走 node:http 直连回环：本进程可能挂着系统代理，回环请求不该被它接管。
       const request = http.request({
@@ -100,14 +103,16 @@ export function createPageApi({ plan, backends, token, origins, statusFile, host
           if (size > MAX_RESULT_BYTES) request.destroy(new Error("后台返回的内容太大"));
           else chunks.push(chunk);
         });
+        response.on("error", (error) => doneReject(new PageApiError(502, `Codex++ 拓展后台响应中断：${error.message}`, "host_offline")));
+        response.on("aborted", () => doneReject(new PageApiError(502, "Codex++ 拓展后台响应被中断", "host_offline")));
         response.on("end", () => {
           let reply = null;
           try { reply = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch {}
-          if (reply && reply.ok === true) resolve(reply.result ?? null);
-          else reject(new PageApiError(response.statusCode >= 400 ? response.statusCode : 502, String(reply?.error || `Codex++ 返回 ${response.statusCode}`), reply?.code));
+          if (reply && reply.ok === true) doneResolve(reply.result ?? null);
+          else doneReject(new PageApiError(response.statusCode >= 400 ? response.statusCode : 502, String(reply?.error || `Codex++ 返回 ${response.statusCode}`), reply?.code));
         });
       });
-      request.on("error", (error) => reject(new PageApiError(502, `连不上 Codex++ 的拓展后台：${error.message}`, "host_offline")));
+      request.on("error", (error) => doneReject(new PageApiError(502, `连不上 Codex++ 的拓展后台：${error.message}`, "host_offline")));
       request.setTimeout(timeoutMs, () => request.destroy(new Error("超时")));
       request.end(payload);
     });

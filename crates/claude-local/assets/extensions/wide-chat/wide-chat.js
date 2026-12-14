@@ -12,6 +12,10 @@
 
   const style = document.createElement("style");
   style.id = "claude-mom-ext-wide-chat";
+  const nonce = document.querySelector("script[nonce], link[nonce], style[nonce]")?.nonce ||
+    document.querySelector("script[nonce], link[nonce], style[nonce]")?.getAttribute("nonce") ||
+    "";
+  if (nonce) style.nonce = nonce;
   style.textContent = `
     :root { --transcript-width: ${WIDTH} !important; }
     :root, [data-transcript-width] { --transcript-measure: ${WIDTH} !important; }

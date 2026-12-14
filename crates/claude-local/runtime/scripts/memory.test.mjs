@@ -147,3 +147,30 @@ test("looksMemoryWorthy and runAutoMemoryExtraction only save durable preference
   assert.equal(extractJsonObject('prefix {"ok":true} suffix').ok, true);
   assert.equal(parseMemoryMarkdown("# Title\n\nBody line", "preferences/x.md").name, "Title");
 });
+
+test("memory store skips rewriting .index.json during unchanged list and read calls", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "claude-memory-noindex-"));
+  try {
+    const store = createMemoryStore(dir);
+    store.write("preferences/tone.md", {
+      name: "语气偏好",
+      description: "保持直接简洁",
+      body: "- 直接先给结论",
+    });
+    const indexPath = path.join(dir, ".index.json");
+    assert.ok(fs.existsSync(indexPath));
+    // 人工回拨 .index.json mtime，验证只读 list/read/promptContext 不会重写该文件
+    const past = new Date(Date.now() - 60_000);
+    fs.utimesSync(indexPath, past, past);
+    const beforeMtime = fs.statSync(indexPath).mtimeMs;
+
+    assert.equal(store.list().length, 1);
+    assert.ok(store.read("preferences/tone.md"));
+    assert.match(store.promptContext(), /直接先给结论/);
+
+    const afterMtime = fs.statSync(indexPath).mtimeMs;
+    assert.equal(afterMtime, beforeMtime, "unchanged list/read must not rewrite .index.json");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

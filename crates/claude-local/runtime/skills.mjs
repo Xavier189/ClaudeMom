@@ -482,6 +482,7 @@ function collectDirectoryFiles(rootDir, prefixName, options = {}) {
   const maxFiles = options.maxFiles ?? MAX_ZIP_FILES;
   const maxTotalBytes = options.maxTotalBytes ?? MAX_ZIP_TOTAL_BYTES;
   const realRoot = fs.realpathSync(rootDir);
+  const visitedDirs = new Set([realRoot]);
   const entries = [];
   let totalBytes = 0;
 
@@ -505,7 +506,7 @@ function collectDirectoryFiles(rootDir, prefixName, options = {}) {
       } catch {
         continue;
       }
-      // 防止符号链接逃出技能目录
+      // 防止符号链接逃出技能目录或形成目录环
       let resolved;
       try {
         resolved = fs.realpathSync(full);
@@ -514,6 +515,8 @@ function collectDirectoryFiles(rootDir, prefixName, options = {}) {
       }
       if (resolved !== realRoot && !resolved.startsWith(realRoot + path.sep)) continue;
       if (stat.isDirectory()) {
+        if (visitedDirs.has(resolved)) continue;
+        visitedDirs.add(resolved);
         walk(full, rel);
       } else if (stat.isFile()) {
         if (entries.length >= maxFiles) throw skillLimitError("技能目录文件数量超出上限");
@@ -1382,10 +1385,15 @@ export function createSkillService({ stateDir, discoverySources, log = () => {} 
           }, 404);
           return true;
         }
+        const rawFilename = String(packaged.filename || "skill.skill").replace(/["\r\n\\]/g, "_");
+        const asciiFallback = rawFilename.replace(/[^\x20-\x7e]/g, "_").replace(/^_+(?=\.)/, "skill") || "skill.skill";
+        const contentDisposition = asciiFallback === rawFilename
+          ? `attachment; filename="${asciiFallback}"`
+          : `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodeURIComponent(rawFilename)}`;
         res.writeHead(200, {
           "content-type": "application/zip",
           "content-length": packaged.zip.length,
-          "content-disposition": `attachment; filename="${packaged.filename.replace(/"/g, "")}"`,
+          "content-disposition": contentDisposition,
           "cache-control": "no-store",
         });
         res.end(packaged.zip);

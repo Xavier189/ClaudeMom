@@ -413,25 +413,89 @@ export function isPrivateFile(metadata, { platform = process.platform, uid = pro
 }
 
 const GATEWAY_BODY_FAST_PATH_MIN_BYTES = 32 * 1024;
-const GATEWAY_BODY_HEAD_MODEL_RE = /"model"\s*:\s*"([^"\\]{1,128})"/;
+const GATEWAY_BODY_FAST_PATH_SCAN_BYTES = 4096;
+
+/**
+ * 仅在 JSON 顶层（大括号深度 === 1）扫描指定字符串字段，正确跳过嵌套对象/数组与转义引号，
+ * 避免 `tools`/`metadata`/`system` 内的同名 `"model"` 误命中。
+ */
+function findTopLevelJsonStringField(text, fieldName) {
+  let i = 0;
+  const n = text.length;
+  while (i < n && (text[i] === " " || text[i] === "\n" || text[i] === "\r" || text[i] === "\t")) i += 1;
+  if (i >= n || text[i] !== "{") return null;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (; i < n; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) { escaped = false; continue; }
+      if (ch === "\\") { escaped = true; continue; }
+      if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === "{") { depth += 1; continue; }
+    if (ch === "}") { depth -= 1; if (depth <= 0) return null; continue; }
+    if (ch === "[") { depth += 1; continue; }
+    if (ch === "]") { depth -= 1; continue; }
+    if (ch === '"') {
+      if (depth === 1) {
+        // 读取顶层字符串字面量，若后面紧跟 ':' 则它是对象键名
+        const keyStart = i + 1;
+        let keyEnd = -1;
+        let keyEsc = false;
+        for (let j = keyStart; j < n; j += 1) {
+          const c = text[j];
+          if (keyEsc) { keyEsc = false; continue; }
+          if (c === "\\") { keyEsc = true; continue; }
+          if (c === '"') { keyEnd = j; break; }
+        }
+        if (keyEnd < 0) return null;
+        let k = keyEnd + 1;
+        while (k < n && (text[k] === " " || text[k] === "\n" || text[k] === "\r" || text[k] === "\t")) k += 1;
+        if (k < n && text[k] === ":") {
+          const key = text.slice(keyStart, keyEnd);
+          k += 1;
+          while (k < n && (text[k] === " " || text[k] === "\n" || text[k] === "\r" || text[k] === "\t")) k += 1;
+          if (key === fieldName) {
+            if (k >= n || text[k] !== '"') return null;
+            const valStart = k + 1;
+            for (let j = valStart; j < n; j += 1) {
+              const c = text[j];
+              if (c === "\\") return null; // 含转义字符回退完整 JSON.parse
+              if (c === '"') {
+                const value = text.slice(valStart, j);
+                return value.length >= 1 && value.length <= 128 ? value : null;
+              }
+            }
+            return null;
+          }
+          i = k - 1;
+          continue;
+        }
+        i = keyEnd;
+        continue;
+      }
+      inString = true;
+    }
+  }
+  return null;
+}
 
 function tryFastPathGatewayBody(config, buf) {
   if (buf.length < GATEWAY_BODY_FAST_PATH_MIN_BYTES) return null;
   // 快速跳过大上下文 Code 请求的整包 JSON.parse：仅当首尾为 JSON 对象、无 diagnostics 字段、
-  // 且前 4KB 头部直接提取到顶层 model 且与 gatewayModel 一致时零拷贝透传；任何不确定情况回落完整解析。
+  // 且前 4KB 头部经深度精确扫描提取到顶层 model 且与 gatewayModel 一致时零拷贝透传；任何不确定情况回落完整解析。
   let start = 0;
   while (start < buf.length && (buf[start] === 0x20 || buf[start] === 0x0a || buf[start] === 0x0d || buf[start] === 0x09)) start += 1;
   let end = buf.length - 1;
   while (end > start && (buf[end] === 0x20 || buf[end] === 0x0a || buf[end] === 0x0d || buf[end] === 0x09)) end -= 1;
   if (buf[start] !== 0x7b || buf[end] !== 0x7d) return null;
   if (buf.indexOf('"diagnostics"') !== -1) return null;
-  const head = buf.subarray(start, Math.min(buf.length, start + 4096)).toString("utf8");
-  // 确保匹配到的 "model" 在任何嵌套 "messages" 数组之前，避免误命中消息正文里的字面量。
-  const messagesIdx = head.indexOf('"messages"');
-  const searchHead = messagesIdx > 0 ? head.slice(0, messagesIdx) : head;
-  const match = GATEWAY_BODY_HEAD_MODEL_RE.exec(searchHead);
-  if (!match) return null;
-  const requestedModel = match[1];
+  const head = buf.subarray(start, Math.min(buf.length, start + GATEWAY_BODY_FAST_PATH_SCAN_BYTES)).toString("utf8");
+  const requestedModel = findTopLevelJsonStringField(head, "model");
+  if (!requestedModel) return null;
   if (gatewayModel(config, requestedModel) !== requestedModel) return null;
   return buf;
 }
@@ -1015,7 +1079,7 @@ export function createStateStore(file, conversations, notifications, warn = () =
     flush,
     changed() {
       if (!file || disabled || timer) return;
-      timer = setTimeout(flush, 250);
+      timer = setTimeout(flush, 2000);
       timer.unref();
     },
   };

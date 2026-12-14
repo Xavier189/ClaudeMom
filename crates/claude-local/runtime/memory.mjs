@@ -193,20 +193,31 @@ export function createMemoryStore(dir = "") {
     const version = hashContent(content);
     const memoryId = existing?.memory_id || crypto.randomUUID();
     const ts = existing && existing.version === version && existing.updated_at ? existing.updated_at : (updatedAt || nowIso());
-    index[relPath] = {
-      memory_id: memoryId,
-      version,
-      updated_at: ts,
-      project_uuid: existing?.project_uuid ?? null,
-    };
+    const projectUuid = existing?.project_uuid ?? null;
+    const indexChanged = !existing ||
+      existing.memory_id !== memoryId ||
+      existing.version !== version ||
+      existing.updated_at !== ts ||
+      (existing.project_uuid ?? null) !== projectUuid;
+    if (indexChanged) {
+      index[relPath] = {
+        memory_id: memoryId,
+        version,
+        updated_at: ts,
+        project_uuid: projectUuid,
+      };
+    }
     return {
-      path: relPath,
-      memory_id: memoryId,
-      version,
-      updated_at: ts,
-      description: parsed.description,
-      category_id: categoryOfPath(relPath),
-      project_uuid: existing?.project_uuid ?? null,
+      indexChanged,
+      meta: {
+        path: relPath,
+        memory_id: memoryId,
+        version,
+        updated_at: ts,
+        description: parsed.description,
+        category_id: categoryOfPath(relPath),
+        project_uuid: projectUuid,
+      },
     };
   }
 
@@ -215,30 +226,32 @@ export function createMemoryStore(dir = "") {
   function list() {
     if (!rootDir) {
       return [...memFiles.entries()]
-        .map(([relPath, entry]) => buildMeta(relPath, entry.content, entry.updated_at))
+        .map(([relPath, entry]) => buildMeta(relPath, entry.content, entry.updated_at).meta)
         .sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
     }
     loadIndex();
     const found = walkMarkdown(rootDir);
     const seen = new Set();
     const items = [];
+    let dirty = false;
     for (const { rel, full } of found) {
       try {
         const stat = fs.statSync(full);
         if (stat.size > MAX_FILE_BYTES) continue;
         const content = fs.readFileSync(full, "utf8");
         seen.add(rel);
-        items.push(buildMeta(rel, content, stat.mtime.toISOString()));
+        const built = buildMeta(rel, content, stat.mtime.toISOString());
+        if (built.indexChanged) dirty = true;
+        items.push(built.meta);
       } catch {}
     }
-    let pruned = false;
     for (const key of Object.keys(index)) {
       if (!seen.has(key)) {
         delete index[key];
-        pruned = true;
+        dirty = true;
       }
     }
-    if (pruned || items.length > 0) {
+    if (dirty) {
       try { saveIndex(); } catch {}
     }
     return items.sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
@@ -266,8 +279,8 @@ export function createMemoryStore(dir = "") {
         return null;
       }
     }
-    const meta = buildMeta(relPath, content, updatedAt);
-    if (rootDir) {
+    const { meta, indexChanged } = buildMeta(relPath, content, updatedAt);
+    if (rootDir && indexChanged) {
       try { saveIndex(); } catch {}
     }
     const parsed = parseMemoryMarkdown(content, relPath);
@@ -290,12 +303,12 @@ export function createMemoryStore(dir = "") {
       loadIndex();
       const full = diskPath(relPath);
       fs.mkdirSync(path.dirname(full), { recursive: true, mode: 0o700 });
-      const tmp = `${full}.${process.pid}.tmp`;
+      const tmp = `${full}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
       fs.writeFileSync(tmp, content, { mode: 0o600 });
       fs.renameSync(tmp, full);
     }
-    const meta = buildMeta(relPath, content, ts);
-    index[relPath].updated_at = ts;
+    const { meta } = buildMeta(relPath, content, ts);
+    index[relPath] = { ...index[relPath], updated_at: ts };
     meta.updated_at = ts;
     if (rootDir) saveIndex();
     return { ...meta, content, parsed: parseMemoryMarkdown(content, relPath) };
@@ -617,29 +630,32 @@ export function createMemoryApi({
     writeStatusByConv.set(conversationId, entries.slice(-40));
   }
 
+  function runSerialized(task) {
+    const next = extractQueue.then(task, task);
+    extractQueue = next.catch(() => {});
+    return next;
+  }
+
   /** 对话结束后异步调度自动记忆提炼（串行化，不阻塞主对话，不抛未捕获异常）。 */
   function scheduleAutoExtract({ conversationId, prompt, reply, model }) {
     if (!isEnabled()) return;
     const text = String(prompt ?? "").trim();
     if (!looksMemoryWorthy(text)) return;
-    extractQueue = extractQueue
-      .then(async () => {
-        const res = await runAutoMemoryExtraction({
-          conversationId,
-          prompt: text,
-          reply,
-          model,
-          sensitiveAllowed: isSensitiveAllowed(),
-          store,
-          complete,
-        });
-        if (res.written.length || res.deleted.length) {
-          recordConvWrites(conversationId, res.written, res.deleted);
-          log("memory.auto", { conversationId, written: res.written, deleted: res.deleted });
-        }
-      })
-      .catch(() => {});
-    return extractQueue;
+    return runSerialized(async () => {
+      const res = await runAutoMemoryExtraction({
+        conversationId,
+        prompt: text,
+        reply,
+        model,
+        sensitiveAllowed: isSensitiveAllowed(),
+        store,
+        complete,
+      });
+      if (res.written.length || res.deleted.length) {
+        recordConvWrites(conversationId, res.written, res.deleted);
+        log("memory.auto", { conversationId, written: res.written, deleted: res.deleted });
+      }
+    }).catch(() => {});
   }
 
   function sendSse(res, event, data) {
@@ -682,24 +698,30 @@ export function createMemoryApi({
 
     if (sub === "delete" && method === "POST") {
       readBody(req, (raw) => {
-        const body = decodeJsonBody(req, raw) || {};
-        const result = store.remove(body.path, { ifVersion: body.if_version });
-        if (result.status === "not_found") {
-          return json(res, { type: "error", error: { type: "not_found_error", message: "Memory file not found" } }, 404);
-        }
-        if (result.status === "conflict") {
-          return json(res, {
-            type: "error",
-            error: { type: "conflict_error", code: "memory_file_changed", message: "Memory file changed" },
-          }, 409);
-        }
-        return json(res, { deleted: true, path: result.path });
+        runSerialized(() => {
+          const body = decodeJsonBody(req, raw) || {};
+          const result = store.remove(body.path, { ifVersion: body.if_version });
+          if (result.status === "not_found") {
+            return json(res, { type: "error", error: { type: "not_found_error", message: "Memory file not found" } }, 404);
+          }
+          if (result.status === "conflict") {
+            return json(res, {
+              type: "error",
+              error: { type: "conflict_error", code: "memory_file_changed", message: "Memory file changed" },
+            }, 409);
+          }
+          return json(res, { deleted: true, path: result.path });
+        }).catch((err) => {
+          if (!res.headersSent) {
+            json(res, { type: "error", error: { type: "api_error", message: String(err?.message || err || "Memory delete failed") } }, 500);
+          }
+        });
       });
       return true;
     }
 
     if (sub === "edit" && method === "POST") {
-      readBody(req, async (raw) => {
+      readBody(req, (raw) => {
         const body = decodeJsonBody(req, raw) || {};
         const instruction = typeof body.instruction === "string" ? body.instruction.trim() : "";
         if (!instruction) {
@@ -720,72 +742,89 @@ export function createMemoryApi({
           type: "message_start",
           message: { id: `msg_${crypto.randomUUID().slice(0, 12)}`, type: "message", role: "assistant", content: [] },
         });
-        try {
-          const result = await runMemoryEdit({
-            instruction,
-            scopePath: typeof body.path === "string" ? body.path : null,
-            model: typeof body.model === "string" ? body.model : null,
-            sensitiveAllowed: isSensitiveAllowed(),
-            store,
-            complete,
-          });
-          if (result.reply) {
-            sendSse(res, "content_block_start", {
-              type: "content_block_start",
-              index: 0,
-              content_block: { type: "text", text: "" },
+        runSerialized(() => runMemoryEdit({
+          instruction,
+          scopePath: typeof body.path === "string" ? body.path : null,
+          model: typeof body.model === "string" ? body.model : null,
+          sensitiveAllowed: isSensitiveAllowed(),
+          store,
+          complete,
+        }))
+          .then((result) => {
+            if (result.reply) {
+              sendSse(res, "content_block_start", {
+                type: "content_block_start",
+                index: 0,
+                content_block: { type: "text", text: "" },
+              });
+              sendSse(res, "content_block_delta", {
+                type: "content_block_delta",
+                index: 0,
+                delta: { type: "text_delta", text: result.reply },
+              });
+              sendSse(res, "content_block_stop", { type: "content_block_stop", index: 0 });
+            }
+            sendSse(res, "melange_edit_result", {
+              written: result.written,
+              deleted: result.deleted,
+              rejected: result.rejected ?? null,
             });
-            sendSse(res, "content_block_delta", {
-              type: "content_block_delta",
-              index: 0,
-              delta: { type: "text_delta", text: result.reply },
+            sendSse(res, "message_stop", { type: "message_stop" });
+            if (!res.writableEnded) res.end();
+          })
+          .catch((err) => {
+            sendSse(res, "error", {
+              type: "error",
+              error: { type: "api_error", message: String(err?.message || err || "Memory edit failed") },
             });
-            sendSse(res, "content_block_stop", { type: "content_block_stop", index: 0 });
-          }
-          sendSse(res, "melange_edit_result", {
-            written: result.written,
-            deleted: result.deleted,
-            rejected: result.rejected ?? null,
+            if (!res.writableEnded) res.end();
           });
-          sendSse(res, "message_stop", { type: "message_stop" });
-          res.end();
-        } catch (err) {
-          sendSse(res, "error", {
-            type: "error",
-            error: { type: "api_error", message: String(err?.message || err || "Memory edit failed") },
-          });
-          res.end();
-        }
       });
       return true;
     }
 
     if (sub === "import_external" && method === "POST") {
-      readBody(req, async (raw) => {
+      readBody(req, (raw) => {
         const body = decodeJsonBody(req, raw) || {};
         const importedText = String(body.content ?? body.text ?? body.raw ?? body.memory ?? "").trim();
         if (!importedText) {
           return json(res, { type: "error", error: { type: "invalid_request_error", message: "Empty import content" } }, 400);
         }
-        const beforePaths = new Set(store.list().map((i) => i.path));
-        const resEdit = await runMemoryEdit({
-          instruction: `请将以下从其他 AI 导入的用户记忆整理并保存到合适的记忆文件中：\n\n${importedText.slice(0, 12000)}`,
-          sensitiveAllowed: isSensitiveAllowed(),
-          store,
-          complete,
+        runSerialized(async () => {
+          const beforePaths = new Set(store.list().map((i) => i.path));
+          const resEdit = await runMemoryEdit({
+            instruction: `请将以下从其他 AI 导入的用户记忆整理并保存到合适的记忆文件中：\n\n${importedText.slice(0, 12000)}`,
+            sensitiveAllowed: isSensitiveAllowed(),
+            store,
+            complete,
+          });
+          const created = resEdit.written.filter((w) => !beforePaths.has(w)).length;
+          const appended = resEdit.written.filter((w) => beforePaths.has(w)).length;
+          lastImportStatus = {
+            status: "completed",
+            created,
+            appended,
+            rejected: resEdit.rejected ? 1 : 0,
+            raw_hash: hashContent(importedText),
+            ts: nowIso(),
+            error_reason: null,
+          };
+          if (!res.headersSent) json(res, lastImportStatus);
+        }).catch((err) => {
+          const reason = String(err?.message || err || "Memory import failed");
+          lastImportStatus = {
+            status: "failed",
+            created: 0,
+            appended: 0,
+            rejected: 0,
+            raw_hash: hashContent(importedText),
+            ts: nowIso(),
+            error_reason: reason,
+          };
+          if (!res.headersSent) {
+            json(res, { type: "error", error: { type: "api_error", message: reason } }, 500);
+          }
         });
-        const created = resEdit.written.filter((w) => !beforePaths.has(w)).length;
-        const appended = resEdit.written.filter((w) => beforePaths.has(w)).length;
-        lastImportStatus = {
-          status: "completed",
-          created,
-          appended,
-          rejected: resEdit.rejected ? 1 : 0,
-          raw_hash: hashContent(importedText),
-          ts: nowIso(),
-          error_reason: null,
-        };
-        return json(res, lastImportStatus);
       });
       return true;
     }

@@ -654,8 +654,11 @@ const projectApi = createProjectApi({
   decodeJsonBody,
 });
 
-function isRetryableStaleSocketError(reqObj, err) {
-  return Boolean(reqObj?.reusedSocket && (err?.code === "ECONNRESET" || err?.code === "EPIPE"));
+function isRetryableStaleSocketError(reqObj, err, startedAt = 0) {
+  if (!reqObj?.reusedSocket) return false;
+  if (err?.code !== "ECONNRESET" && err?.code !== "EPIPE") return false;
+  // 非幂等 POST 仅在写管道已断开、请求体尚未发完或 2s 极短连接复用窗口内重试，避免上游执行后重复计费。
+  return err.code === "EPIPE" || !reqObj.writableFinished || (startedAt > 0 && Date.now() - startedAt < 2000);
 }
 
 function completeWithGateway({ system, user, model, maxTokens = 2048 }) {
@@ -691,7 +694,10 @@ function completeWithGateway({ system, user, model, maxTokens = 2048 }) {
       timeout: 25000,
     };
     const sendAttempt = (attempt) => {
+      const startedAt = Date.now();
+      let gotResponse = false;
       const greq = gatewayRequest(target, reqOptions, (gres) => {
+        gotResponse = true;
         const chunks = [];
         let size = 0;
         gres.on("data", (c) => { if (size < 256 * 1024) { chunks.push(c); size += c.length; } });
@@ -714,7 +720,7 @@ function completeWithGateway({ system, user, model, maxTokens = 2048 }) {
       });
       greq.on("timeout", () => greq.destroy(new Error("Memory gateway request timed out")));
       greq.on("error", (err) => {
-        if (attempt === 0 && isRetryableStaleSocketError(greq, err)) {
+        if (attempt === 0 && !gotResponse && isRetryableStaleSocketError(greq, err, startedAt)) {
           return sendAttempt(1);
         }
         reject(err);
@@ -834,6 +840,7 @@ function ensureConv(uuid) {
 // claudeai-rpc 服务：StreamTimeline / PerformAction / 其余 ConversationService 方法
 const conversationService = createConversationService({
   ensureConv,
+  getConv: (uuid) => CONV_STATE.get(uuid) || null,
   listConvs: () => [...CONV_STATE.values()],
   log,
   onChange: (flush) => flush ? stateStore.flush() : stateStore.changed(),
@@ -858,15 +865,20 @@ const conversationService = createConversationService({
   artifacts: chatArtifactsService,
 });
 
+const MAX_PERSIST_MESSAGE_TEXT = 1_000_000;
+
 function pushMessage(conv, msg) {
   const index = conv.chat_messages.length;
+  const rawText = String(msg.text ?? "");
+  const text = rawText.length > MAX_PERSIST_MESSAGE_TEXT ? rawText.slice(0, MAX_PERSIST_MESSAGE_TEXT) : rawText;
+  const parent = typeof msg.parent === "string" && msg.parent.trim() ? msg.parent.trim() : null;
   const m = {
     uuid: msg.uuid,
     sender: msg.sender,
     index,
-    parent_message_uuid: msg.parent ?? null,
-    text: msg.text ?? "",
-    content: [{ type: "text", text: msg.text ?? "", citations: [] }],
+    parent_message_uuid: parent,
+    text,
+    content: [{ type: "text", text, citations: [] }],
     created_at: now(),
     updated_at: now(),
     ...(msg.stop_reason ? { stop_reason: msg.stop_reason } : {}),
@@ -1094,7 +1106,10 @@ function fakeAccount() {
     never_accepted_legal_document_types: [],
     accepted_clickwrap_versions: {},
     avatar_image_url: LOCAL_SETTINGS.accountProfile?.avatar_image_url ?? null,
-    display_avatar: LOCAL_SETTINGS.accountProfile?.display_avatar ?? null,
+    display_avatar: LOCAL_SETTINGS.accountProfile?.display_avatar ??
+      (LOCAL_SETTINGS.accountProfile?.avatar_image_url
+        ? { type: "uploaded_image", url: LOCAL_SETTINGS.accountProfile.avatar_image_url }
+        : null),
     settings: effectiveAccountSettings(),
     memberships: [membership],
     memberships_incomplete: false,
@@ -1156,9 +1171,13 @@ function normalizeAccountProfile(source = {}) {
   const org = effectiveOrg();
   const membership = localMembership();
   const { fullName, preferredName } = savedAccountFields();
+  const savedProfile = LOCAL_SETTINGS.accountProfile || {};
+  const derivedDisplayAvatar = savedProfile.display_avatar ??
+    (savedProfile.avatar_image_url ? { type: "uploaded_image", url: savedProfile.avatar_image_url } : null);
   return {
     ...profile,
-    ...(LOCAL_SETTINGS.accountProfile || {}),
+    ...savedProfile,
+    display_avatar: derivedDisplayAvatar,
     account: localAccount(profile.account),
     organization: org,
     organization_uuid: ORG.uuid,
@@ -1800,7 +1819,15 @@ function generateSessionTitle(rawText, requestedModel, emptyFallback, callback, 
     },
     (gres) => {
       const chunks = [];
-      gres.on("data", (chunk) => chunks.push(chunk));
+      let size = 0;
+      gres.on("data", (chunk) => {
+        if (size < 256 * 1024) {
+          chunks.push(chunk);
+          size += chunk.length;
+        }
+      });
+      gres.on("error", () => finish(fallback));
+      gres.on("aborted", () => finish(fallback));
       gres.on("end", () => {
         if (gres.statusCode !== 200) return finish(fallback);
         try {
@@ -1976,7 +2003,9 @@ function mockApi(req, res, url) {
 
   const convGet = p.match(/\/chat_conversations\/([0-9a-f-]{36})$/);
   if (convGet && method === "GET") {
-    return json(res, convToRest(ensureConv(convGet[1]), { messages: true }));
+    const existing = CONV_STATE.get(convGet[1]);
+    if (!existing) return json(res, { error: "not found" }, 404);
+    return json(res, convToRest(existing, { messages: true }));
   }
 
   // 会话列表：静态模板 + 运行期动态会话（RPC 建的）合并，按更新时间倒序
@@ -2074,11 +2103,17 @@ function mockApi(req, res, url) {
       const mime = file.mime === "image/jpg" ? "image/jpeg" : file.mime;
       const urlData = `data:${mime};base64,${file.data.toString("base64")}`;
       const displayAvatar = { type: "uploaded_image", url: urlData };
-      LOCAL_SETTINGS.accountProfile = {
+      // 仅持久化一份 avatar_image_url，避免双份 base64 撑爆 1 MiB localSettings 持久化上限（display_avatar 动态派生）。
+      const nextAccountProfile = {
         ...(LOCAL_SETTINGS.accountProfile || {}),
         avatar_image_url: urlData,
-        display_avatar: displayAvatar,
       };
+      delete nextAccountProfile.display_avatar;
+      const candidateSettings = { ...LOCAL_SETTINGS, accountProfile: nextAccountProfile };
+      if (Buffer.byteLength(JSON.stringify(candidateSettings)) > 1024 * 1024) {
+        return json(res, { error: { message: "Avatar image exceeds local storage limit" } }, 413);
+      }
+      LOCAL_SETTINGS.accountProfile = nextAccountProfile;
       resolvedBootstrapCache = undefined;
       stateStore.flush();
       return json(res, { avatar_image_url: urlData, display_avatar: displayAvatar });
@@ -2250,8 +2285,7 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
       //   * 1992087837：Code worktree 预热池（createWorktreePool）
       //   * 3419386423 / 4209944320 / 2036470228：运行中会话/子代理插话（messageAgent）、peer_message_hold 与恢复时 MCP 状态探测
       //   * 2537760906 / 3300773012 / 1648655587：定时任务无人应答权限超时自动拒绝、唤醒重试策略与并发上限（perTask=1, global=3）
-      //   * 2341459129 / 2094727775：Network Service 崩溃恢复清理旧请求、低流量网络暂停 warm 下载
-      //   * 574954405：Bash 子进程内存压力监控（保留 1591523231 关闭）
+      //   * 2094727775：低流量网络暂停 warm 下载（574954405/2341459129 为反转 killswitch，true 会关闭 Bash 内存压力监控与 NetworkService 崩溃恢复，必须保持关闭）
       //   * 3946462706 / 4113347374：SSH 远程会话优先系统 OpenSSH 传输
       //   * 275616732 / 2572195078 / 45599298：scratch 文件预览、MCP 服务端提问应用内应答、会话 goal 目标跟踪
       //   （默认保留官方本地能力，仍不强开依赖云端的 2115990222 与 16GB 机器易颠簸的 2543758118 Spare 预热池；
@@ -2265,8 +2299,8 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
         "162211072", "2120747855", "3531779070",
         "2751228931", "1018455323", "2787100454", "2821875191", "950465585", "1606357865",
         "1992087837", "3419386423", "4209944320", "2036470228",
-        "2537760906", "2341459129", "2094727775",
-        "574954405", "3946462706", "4113347374",
+        "2537760906", "2094727775",
+        "3946462706", "4113347374",
         "275616732", "2572195078", "45599298",
       ]) {
         features[id] = forcedDesktopFeature(true);
@@ -2499,7 +2533,10 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
   }
   const deleteCodeArtifact = p.match(/^\/api\/organizations\/[^/]+\/code_artifacts\/([^/]+)$/);
   if (method === "DELETE" && deleteCodeArtifact) {
-    const rawId = decodeURIComponent(deleteCodeArtifact[1]).replace(/^cart_/i, "");
+    let rawId = "";
+    try { rawId = decodeURIComponent(deleteCodeArtifact[1]).replace(/^cart_/i, ""); } catch {
+      return json(res, { error: { type: "invalid_request_error" } }, 400);
+    }
     const existing = artifactService.artifacts.listArtifacts().find((row) => row.id.toLowerCase() === rawId.toLowerCase());
     if (!existing) return json(res, { error: { type: "not_found_error" } }, 404);
     artifactService.artifacts.deleteArtifact(existing.id);
@@ -2625,7 +2662,11 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
       connection: "keep-alive",
     });
     res.write(`event: keep_alive\ndata: {}\n\n`);
-    const ka = setInterval(() => res.write(`event: keep_alive\ndata: {}\n\n`), 25000);
+    const ka = setInterval(() => {
+      if (res.writableEnded || res.destroyed) return clearInterval(ka);
+      res.write(`event: keep_alive\ndata: {}\n\n`);
+    }, 25000);
+    ka.unref?.();
     res.on("close", () => clearInterval(ka));
     return;
   }
@@ -2675,11 +2716,9 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
   // 空 {} 会触发 device_register_miss(no_row_pk) → "Couldn't verify your sign-in"
   if (/\/cowork\/remote_devices$/.test(p)) {
     if (req.method === "POST" || req.method === "PUT") {
-      let body = "";
-      req.on("data", (c) => (body += c));
-      req.on("end", () => {
+      return readBody(req, (raw) => {
         try {
-          const d = JSON.parse(body);
+          const d = JSON.parse(raw.toString("utf8"));
           DEVICE_ROW = {
             id: crypto.randomUUID(),
             ...d,
@@ -2690,7 +2729,6 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
         }
         return json(res, DEVICE_ROW);
       });
-      return;
     }
     return json(res, {
       devices: DEVICE_ROW ? [DEVICE_ROW] : [],
@@ -2900,10 +2938,8 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
     return json(res, { error: "not found" }, 404);
   }
   if (/\/completion$/.test(p)) {
-    const chunks = [];
-    req.on("data", (c) => chunks.push(c));
-    req.on("end", () => {
-      const body = decodeJsonBody(req, Buffer.concat(chunks));
+    return readBody(req, (rawBody) => {
+      const body = decodeJsonBody(req, rawBody);
       const prompt = (typeof body.prompt === "string" && body.prompt.trim() ? body.prompt : "")
         || firstUserText(body.messages)
         || firstUserText(body.message)
@@ -3078,7 +3114,6 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
       res.on("close", () => { if (!settled) { settled = true; greq.destroy(); } });
       greq.end(payload);
     });
-    return;
   }
   // 这两个接口 Claude 用 zod 校验：通用兜底的 {} 会报「Invalid BFF response format」，
   // Cowork 提交任务时直接中断（来自 PR #8 的排查）。
@@ -3229,11 +3264,51 @@ function serveCachedStaticAsset(req, res, url) {
   }
 }
 
-function readBody(req, cb) {
+const MAX_REQUEST_BODY_BYTES = 64 * 1024 * 1024;
+let cacheWriteSeq = 0;
+
+function writeCacheEntryAtomic(cp, body, meta) {
+  fs.mkdirSync(path.dirname(cp), { recursive: true });
+  const suffix = `${process.pid}.${++cacheWriteSeq}.tmp`;
+  const bodyTmp = `${cp}.${suffix}`;
+  const metaTmp = `${cp}.json.${suffix}`;
+  try {
+    fs.writeFileSync(bodyTmp, body);
+    fs.renameSync(bodyTmp, cp);
+    fs.writeFileSync(metaTmp, JSON.stringify(meta));
+    fs.renameSync(metaTmp, `${cp}.json`);
+  } catch (err) {
+    try { fs.unlinkSync(bodyTmp); } catch {}
+    try { fs.unlinkSync(metaTmp); } catch {}
+    throw err;
+  }
+}
+
+function readBody(req, cb, maxBytes = MAX_REQUEST_BODY_BYTES) {
   const chunks = [];
-  req.on("data", (c) => chunks.push(c));
-  req.on("end", () => cb(Buffer.concat(chunks)));
-  req.on("error", () => cb(Buffer.alloc(0)));
+  let total = 0;
+  let done = false;
+  req.on("data", (c) => {
+    if (done) return;
+    total += c.length;
+    if (total > maxBytes) {
+      done = true;
+      req.destroy();
+      return;
+    }
+    chunks.push(c);
+  });
+  req.on("end", () => {
+    if (done) return;
+    done = true;
+    cb(Buffer.concat(chunks));
+  });
+  req.on("error", () => {
+    done = true;
+  });
+  req.on("aborted", () => {
+    done = true;
+  });
 }
 
 // Chat 的 completion 请求体可能被客户端按 gzip/br/deflate 压缩；直接 JSON.parse 会得到 {}。
@@ -3241,9 +3316,9 @@ function decodeJsonBody(req, raw) {
   const encoding = String(req.headers["content-encoding"] || "").toLowerCase().trim();
   let bytes = raw;
   try {
-    if (encoding === "gzip" || encoding === "x-gzip") bytes = zlib.gunzipSync(raw);
-    else if (encoding === "br") bytes = zlib.brotliDecompressSync(raw);
-    else if (encoding === "deflate") bytes = zlib.inflateSync(raw);
+    if (encoding === "gzip" || encoding === "x-gzip") bytes = zlib.gunzipSync(raw, { maxOutputLength: MAX_REQUEST_BODY_BYTES });
+    else if (encoding === "br") bytes = zlib.brotliDecompressSync(raw, { maxOutputLength: MAX_REQUEST_BODY_BYTES });
+    else if (encoding === "deflate") bytes = zlib.inflateSync(raw, { maxOutputLength: MAX_REQUEST_BODY_BYTES });
   } catch {
     bytes = raw;
   }
@@ -3304,17 +3379,23 @@ function serveDocShell(req, res, url) {
     },
     (r) => {
       const chunks = [];
+      r.on("error", () => {
+        if (!res.headersSent) {
+          res.writeHead(502);
+          res.end("upstream shell unavailable\n");
+        } else if (!res.destroyed) {
+          res.destroy();
+        }
+      });
       r.on("data", (c) => chunks.push(c));
       r.on("end", () => {
+        if (res.headersSent || res.destroyed) return;
         const body = Buffer.concat(chunks);
         if (r.statusCode === 200 && body.length >= 4096) {
           const cp = cachePathFor(`${host}/epitaxy`);
-          fs.mkdirSync(path.dirname(cp), { recursive: true });
-          fs.writeFileSync(cp, body);
-          fs.writeFileSync(
-            `${cp}.json`,
-            JSON.stringify({ status: 200, headers: { "content-type": "text/html" }, url: `${host}/epitaxy` }),
-          );
+          try {
+            writeCacheEntryAtomic(cp, body, { status: 200, headers: { "content-type": "text/html" }, url: `${host}/epitaxy` });
+          } catch {}
         }
         const page = r.statusCode === 200 && !r.headers["content-encoding"] ? addExtensions(body) : body;
         res.writeHead(r.statusCode || 502, {
@@ -3327,6 +3408,7 @@ function serveDocShell(req, res, url) {
   );
   up.on("timeout", () => up.destroy(new Error("timeout")));
   up.on("error", () => {
+    if (res.headersSent) return res.destroy();
     res.writeHead(502);
     res.end("upstream shell unavailable\n");
   });
@@ -3391,9 +3473,12 @@ function forwardGateway(req, res, requestPath, raw) {
   res.once("close", onResClose);
 
   const sendAttempt = (attempt) => {
+    const startedAt = Date.now();
+    let gotResponse = false;
     const up = gatewayRequest(target, reqOptions, (response) => {
+      gotResponse = true;
       res.socket?.setNoDelay?.(true);
-      res.writeHead(response.statusCode, response.headers);
+      res.writeHead(response.statusCode, streamedResponseHeaders(response.headers));
       response.on("error", () => res.destroy());
       response.pipe(res);
     });
@@ -3401,7 +3486,7 @@ function forwardGateway(req, res, requestPath, raw) {
     up.on("timeout", () => up.destroy(new Error("gateway timeout")));
     up.on("error", (err) => {
       if (up !== activeUp) return;
-      if (attempt === 0 && !clientClosed && !res.headersSent && isRetryableStaleSocketError(up, err)) {
+      if (attempt === 0 && !gotResponse && !clientClosed && !res.headersSent && isRetryableStaleSocketError(up, err, startedAt)) {
         log(`gateway stale keep-alive socket reset (${err.code}); retrying once`);
         return sendAttempt(1);
       }
@@ -3671,12 +3756,9 @@ function proxyUpstream(req, res, url) {
           up.statusCode === 200 && !up.headers["set-cookie"] &&
           !/\b(?:private|no-store)\b/i.test(String(up.headers["cache-control"] || ""))
         ))) {
-          fs.mkdirSync(path.dirname(cp), { recursive: true });
-          fs.writeFileSync(cp, body);
-          fs.writeFileSync(
-            metaPath,
-            JSON.stringify({ status: up.statusCode, headers: bufferedResponseHeaders(up.headers, body.length), url: cacheKey }),
-          );
+          try {
+            writeCacheEntryAtomic(cp, body, { status: up.statusCode, headers: bufferedResponseHeaders(up.headers, body.length), url: cacheKey });
+          } catch {}
         }
         // 缓存里存原文，注入只改这次返回的页面。
         const page = document && isHtmlResponse(up.statusCode, up.headers) ? addExtensions(body) : body;
@@ -3711,20 +3793,25 @@ function proxyUpstream(req, res, url) {
     if (serveCachedStaticAsset(req, res, url)) return;
     // 动态接口不能回放其它会话的缓存；文档仍沿用本地外壳兜底。
     if (canCache && document && fs.existsSync(cp) && fs.existsSync(metaPath)) {
-      const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
-      const body = fs.readFileSync(cp);
-      const docStub = isDocNav(req, url) && (meta.status !== 200 || body.length < 4096);
-      if (docStub) {
-        // 桩体不落回客户端；真外壳兜底已在上层分支兜底
-        res.writeHead(502, upstreamFailureHeaders(req));
-        res.end("upstream unavailable (doc stub suppressed)\n");
+      try {
+        const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+        const body = fs.readFileSync(cp);
+        const docStub = isDocNav(req, url) && (meta.status !== 200 || body.length < 4096);
+        if (docStub) {
+          // 桩体不落回客户端；真外壳兜底已在上层分支兜底
+          res.writeHead(502, upstreamFailureHeaders(req));
+          res.end("upstream unavailable (doc stub suppressed)\n");
+          return;
+        }
+        const page = isHtmlResponse(meta.status, meta.headers) ? addExtensions(body) : body;
+        res.writeHead(meta.status || 200, bufferedResponseHeaders(meta.headers, page.length));
+        res.end(page);
+        log(`CACHE HIT ${url.pathname}`);
         return;
+      } catch {
+        try { fs.unlinkSync(metaPath); } catch {}
+        try { fs.unlinkSync(cp); } catch {}
       }
-      const page = isHtmlResponse(meta.status, meta.headers) ? addExtensions(body) : body;
-      res.writeHead(meta.status || 200, bufferedResponseHeaders(meta.headers, page.length));
-      res.end(page);
-      log(`CACHE HIT ${url.pathname}`);
-      return;
     }
     log(`UPSTREAM FAIL ${url.pathname}: ${err.message}`);
     res.writeHead(502, upstreamFailureHeaders(req));
@@ -4177,12 +4264,28 @@ function serveArtifactsMcp(req, res, url, hostName) {
   if (origin && !/^https:\/\/(?:www\.)?claude\.(?:ai|com)\/?$/i.test(origin)) {
     return json(res, { error: "origin_not_allowed" }, 403);
   }
-  return artifactService.handleMcp(req, res);
+  return Promise.resolve(artifactService.handleMcp(req, res)).catch((err) => {
+    if (!res.headersSent && !res.destroyed) {
+      json(res, { error: err?.message || "mcp_error" }, 500);
+    }
+  });
+}
+
+function safeParseUrl(rawUrl, base) {
+  try {
+    return new URL(rawUrl || "/", base);
+  } catch {
+    return null;
+  }
 }
 
 function handle(req, res, hostHeader) {
   const host = hostHeader || "claude.ai";
-  const url = new URL(req.url, `https://${host}`);
+  const url = safeParseUrl(req.url, `https://${host}`);
+  if (!url) {
+    res.writeHead(400, { "content-type": "text/plain" });
+    return res.end("bad request\n");
+  }
   noteClient();
   log(`${req.method} ${url.pathname}`);
 
@@ -4302,15 +4405,17 @@ function handle(req, res, hostHeader) {
     ["GET", "HEAD"].includes(req.method)
   ) {
     const body = localI18n(localI18nPath);
-    const headers = {
-      "content-type": "application/json; charset=utf-8",
-      "content-length": body.length,
-      "cache-control": "no-store",
-      "x-content-type-options": "nosniff",
-    };
-    if (hostName === "assets-proxy.anthropic.com") headers["access-control-allow-origin"] = "*";
-    res.writeHead(200, headers);
-    return res.end(req.method === "HEAD" ? undefined : body);
+    if (body) {
+      const headers = {
+        "content-type": "application/json; charset=utf-8",
+        "content-length": body.length,
+        "cache-control": "no-store",
+        "x-content-type-options": "nosniff",
+      };
+      if (hostName === "assets-proxy.anthropic.com") headers["access-control-allow-origin"] = "*";
+      res.writeHead(200, headers);
+      return res.end(req.method === "HEAD" ? undefined : body);
+    }
   }
 
   const officialResourcePath = (() => {
@@ -4419,28 +4524,30 @@ function handle(req, res, hostHeader) {
     const cachedPath = cachePathFor(cacheKey);
     const metaPath = `${cachedPath}.json`;
     if (fs.existsSync(cachedPath) && fs.existsSync(metaPath)) {
-      const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
-      const body = fs.readFileSync(cachedPath);
-      const patched = url.pathname === "/claude-ai/v2/assets/v1/c342ae4ef-ROR3Yba4.js"
-        ? body.includes(Buffer.from("D=125e3")) && !body.includes(Buffer.from("D=2e3"))
-        : isPatchedStartupAsset(url.pathname, body);
-      if (
-        meta.status === 200 &&
-        meta.url === cacheKey &&
-        typeof meta.headers?.["content-type"] === "string" &&
-        !meta.headers?.["content-encoding"] &&
-        patched
-      ) {
-        res.writeHead(200, {
-          ...meta.headers,
-          // 主界面从 claude.ai 跨域导入 CDN 模块，本地副本也必须保留公开资源的 CORS 契约。
-          "access-control-allow-origin": "*",
-          "content-length": body.length,
-          "cache-control": "no-store",
-        });
-        log(`LOCAL DICTATION ASSET CACHE HIT ${url.pathname}`);
-        return res.end(body);
-      }
+      try {
+        const meta = JSON.parse(fs.readFileSync(metaPath, "utf8"));
+        const body = fs.readFileSync(cachedPath);
+        const patched = url.pathname === "/claude-ai/v2/assets/v1/c342ae4ef-ROR3Yba4.js"
+          ? body.includes(Buffer.from("D=125e3")) && !body.includes(Buffer.from("D=2e3"))
+          : isPatchedStartupAsset(url.pathname, body);
+        if (
+          meta.status === 200 &&
+          meta.url === cacheKey &&
+          typeof meta.headers?.["content-type"] === "string" &&
+          !meta.headers?.["content-encoding"] &&
+          patched
+        ) {
+          res.writeHead(200, {
+            ...meta.headers,
+            // 主界面从 claude.ai 跨域导入 CDN 模块，本地副本也必须保留公开资源的 CORS 契约。
+            "access-control-allow-origin": "*",
+            "content-length": body.length,
+            "cache-control": "no-store",
+          });
+          log(`LOCAL DICTATION ASSET CACHE HIT ${url.pathname}`);
+          return res.end(body);
+        }
+      } catch {}
     }
   }
 
@@ -4733,11 +4840,9 @@ function handle(req, res, hostHeader) {
   // ── claudeai-rpc：ConversationService 全部走 conversation-service.mjs ──
   if (url.pathname.startsWith("/claudeai-rpc/")) {
     const method = url.pathname.split("/").pop();
-    const raw = [];
-    req.on("data", (c) => raw.push(c));
-    req.on("end", () => {
+    return readBody(req, (rawBody) => {
       conversationService
-        .handle(method, req, res, Buffer.concat(raw))
+        .handle(method, req, res, rawBody)
         .catch((e) => {
           log(`RPC ${method} error${runtime.managed ? "" : `: ${e.message}`}`);
           try {
@@ -4746,7 +4851,6 @@ function handle(req, res, hostHeader) {
           } catch {}
         });
     });
-    return;
   }
 
   const isApi = url.pathname.startsWith("/api/") || url.pathname.startsWith("/v1/");
@@ -4767,17 +4871,22 @@ function handle(req, res, hostHeader) {
     const cp = cachePathFor(key);
     const docNav = isDocNav(req, url);
     if (fs.existsSync(cp) && fs.existsSync(`${cp}.json`)) {
-      const meta = JSON.parse(fs.readFileSync(`${cp}.json`, "utf8"));
-      const cached = fs.readFileSync(cp);
-      // 文档导航只允许真外壳通过；桩体/重定向（登出落地页）改走外壳兜底
-      if (!docNav || (meta.status === 200 && cached.length >= 4096)) {
-        const body = docNav && !meta.headers?.["content-encoding"] ? addExtensions(cached) : cached;
-        res.writeHead(meta.status && meta.status < 400 ? 200 : meta.status, {
-          ...meta.headers,
-          "content-length": body.length,
-          "cache-control": "no-store",
-        });
-        return res.end(body);
+      try {
+        const meta = JSON.parse(fs.readFileSync(`${cp}.json`, "utf8"));
+        const cached = fs.readFileSync(cp);
+        // 文档导航只允许真外壳通过；桩体/重定向（登出落地页）改走外壳兜底
+        if (!docNav || (meta.status === 200 && cached.length >= 4096)) {
+          const body = docNav && !meta.headers?.["content-encoding"] ? addExtensions(cached) : cached;
+          res.writeHead(meta.status && meta.status < 400 ? 200 : meta.status, {
+            ...meta.headers,
+            "content-length": body.length,
+            "cache-control": "no-store",
+          });
+          return res.end(body);
+        }
+      } catch {
+        try { fs.unlinkSync(`${cp}.json`); } catch {}
+        try { fs.unlinkSync(cp); } catch {}
       }
     }
     if (docNav) return serveDocShell(req, res, url);
@@ -4952,6 +5061,10 @@ function handleDictationUpgrade(req, clientSocket, head) {
   request.setTimeout(10000, () => request.destroy());
   request.on("upgrade", (response, helperSocket, helperHead) => {
     request.setTimeout(0);
+    if (finished || clientSocket.destroyed) {
+      helperSocket.destroy();
+      return;
+    }
     if (
       response.statusCode !== 101 ||
       String(response.headers.upgrade || "").toLowerCase() !== "websocket" ||
@@ -4968,6 +5081,7 @@ function handleDictationUpgrade(req, clientSocket, head) {
     const resetIdleTimer = () => {
       clearTimeout(idleTimer);
       idleTimer = setTimeout(closeNow, MAX_DICTATION_WS_IDLE_MS);
+      idleTimer.unref?.();
     };
     const accountBytes = (chunk) => {
       transferredBytes += chunk.length;
@@ -4980,6 +5094,7 @@ function handleDictationUpgrade(req, clientSocket, head) {
     transferredBytes += helperHead.length;
     if (transferredBytes > MAX_DICTATION_WS_BYTES) return closeNow();
     durationTimer = setTimeout(closeNow, MAX_DICTATION_WS_DURATION_MS);
+    durationTimer.unref?.();
     resetIdleTimer();
     clientSocket.on("error", closeNow);
     helperSocket.on("error", closeNow);
@@ -5014,7 +5129,10 @@ function handleDictationUpgrade(req, clientSocket, head) {
 
 inner.on("upgrade", (req, clientSocket, head) => {
   if (runtime.managed && isClaudeHostname(req.headers.host)) {
-    const url = new URL(req.url || "/", `https://${req.headers.host || "claude.ai"}`);
+    const url = safeParseUrl(req.url || "/", `https://${req.headers.host || "claude.ai"}`);
+    if (!url) {
+      return rejectUpgrade(clientSocket, "400 Bad Request", "invalid url");
+    }
     if (handleMagpieArtifactsUpgrade(req, clientSocket, head, url, { allowedOrigins: DESKTOP_WEB_ORIGINS })) {
       noteClient();
       return;
@@ -5026,7 +5144,11 @@ inner.on("upgrade", (req, clientSocket, head) => {
 // 外层 HTTP server：CONNECT 做 TLS 终止；普通 HTTP（桌面 CLI 的 ANTHROPIC_BASE_URL 流量）
 // 剥掉桌面端多发、上游网关不认的字段后转给本地 magpie。
 const outer = http.createServer((req, res) => {
-  const u = new URL(req.url, `http://${req.headers.host || "127.0.0.1"}`);
+  const u = safeParseUrl(req.url, `http://${req.headers.host || "127.0.0.1"}`);
+  if (!u) {
+    res.writeHead(400, { "content-type": "text/plain" });
+    return res.end("bad request\n");
+  }
   // 连接器登录的回调是浏览器直接打开的，带不了本地凭据：凭的是登录开始时发出去的随机 state。
   if (req.method === "GET" && u.pathname === CONNECTOR_SIGN_IN_PATH) return connectorSignInCallback(res, u);
   if (runtime.managed && req.headers.origin !== undefined) return json(res, { error: "Browser origins are not allowed" }, 403);
@@ -5158,7 +5280,7 @@ function passThrough(clientSocket, host, port, head) {
   };
 
   if (UPSTREAM_PROXY && !isLoopbackHost(host)) {
-    const authority = `${host}:${port}`;
+    const authority = host.includes(":") && !host.startsWith("[") ? `[${host}]:${port}` : `${host}:${port}`;
     pending = http.request({
       host: UPSTREAM_PROXY.hostname,
       port: Number(UPSTREAM_PROXY.port || 80),
@@ -5176,13 +5298,48 @@ function passThrough(clientSocket, host, port, head) {
     pending.end();
     return;
   }
-  attach(net.connect(Number(port), host, () => established()));
+  const dialHost = host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+  attach(net.connect(port, dialHost, () => established()));
+}
+
+function parseConnectAuthority(raw) {
+  const text = String(raw || "").trim();
+  if (!text) return null;
+  let host = "";
+  let portStr = "443";
+  if (text.startsWith("[")) {
+    const closeIdx = text.indexOf("]");
+    if (closeIdx <= 1) return null;
+    host = text.slice(1, closeIdx);
+    const rest = text.slice(closeIdx + 1);
+    if (rest) {
+      if (!rest.startsWith(":")) return null;
+      portStr = rest.slice(1);
+    }
+  } else {
+    const colonIdx = text.lastIndexOf(":");
+    if (colonIdx > 0) {
+      host = text.slice(0, colonIdx);
+      portStr = text.slice(colonIdx + 1);
+    } else {
+      host = text;
+    }
+  }
+  if (!host || /\s/.test(host) || !/^\d{1,5}$/.test(portStr)) return null;
+  const port = Number(portStr);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  return { host, port };
 }
 
 outer.on("connect", (req, clientSocket, head) => {
   noteClient();
   clientSocket.on("error", () => {});
-  const [host, port = "443"] = req.url.split(":");
+  const parsed = parseConnectAuthority(req.url);
+  if (!parsed) {
+    clientSocket.end("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+    return;
+  }
+  const { host, port } = parsed;
   // 非 claude 域名：TCP 直通，不终止 TLS（保证 CDN / 其他服务不受影响）
   if (!MITM_HOSTS.test(host)) {
     log(`PASS-THROUGH CONNECT ${host}:${port}`);
@@ -5230,10 +5387,12 @@ async function evictStaleDiskCache(cacheDir) {
       } catch {}
     }
     items.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    // 迟滞淘汰：超过上限后一直清理直到回落到目标水位，避免刚好卡在上限线上频繁触发淘汰。
+    let trimmingBudget = totalBytes > DISK_CACHE_MAX_BYTES;
     for (const item of items) {
       const expired = nowMs - item.mtimeMs > DISK_CACHE_MAX_AGE_MS;
-      const overBudget = totalBytes > DISK_CACHE_MAX_BYTES && totalBytes > DISK_CACHE_TARGET_BYTES;
-      if (!expired && !overBudget) break;
+      if (trimmingBudget && totalBytes <= DISK_CACHE_TARGET_BYTES) trimmingBudget = false;
+      if (!expired && !trimmingBudget) break;
       try {
         await fs.promises.unlink(item.filePath);
         await fs.promises.unlink(item.metaPath).catch(() => {});
@@ -5243,6 +5402,7 @@ async function evictStaleDiskCache(cacheDir) {
   } catch {}
 }
 
+const DISK_CACHE_EVICT_INTERVAL_MS = 6 * 60 * 60 * 1000;
 const liveSessionSync = runtime.managed && process.env.CLAUDE_LOCAL_DISABLE_LIVE_SYNC !== "1"
   ? startLiveSessionSync({
       stateDir: READY_FILE ? path.dirname(READY_FILE) : here,
@@ -5254,6 +5414,10 @@ const diskCacheEvictTimer = runtime.managed && CACHE_DIR
   ? setTimeout(() => { evictStaleDiskCache(CACHE_DIR).catch(() => {}); }, 15_000)
   : null;
 diskCacheEvictTimer?.unref?.();
+const diskCacheEvictInterval = runtime.managed && CACHE_DIR
+  ? setInterval(() => { evictStaleDiskCache(CACHE_DIR).catch(() => {}); }, DISK_CACHE_EVICT_INTERVAL_MS)
+  : null;
+diskCacheEvictInterval?.unref?.();
 
 outer.listen(PORT, "127.0.0.1", () => {
   listeningPort = outer.address().port;
@@ -5273,6 +5437,7 @@ function shutdown() {
   stopping = true;
   clearTimeout(readyWriteTimer);
   if (diskCacheEvictTimer) clearTimeout(diskCacheEvictTimer);
+  if (diskCacheEvictInterval) clearInterval(diskCacheEvictInterval);
   liveSessionSync?.stop();
   stateStore.flush();
   directAgent.destroy();

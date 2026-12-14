@@ -364,3 +364,43 @@ test("handleSkillApi returns 500 for unexpected IO errors and 413 for oversized 
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("handleSkillApi downloads CJK-named skills with RFC 5987 header and skips symlink directory cycles", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "claude-skills-cjk-"));
+  const stateDir = path.join(tmp, "store");
+  const extDir = path.join(tmp, "cli-skills");
+  const skillDir = path.join(extDir, "中文技能");
+  fs.mkdirSync(path.join(skillDir, "sub"), { recursive: true });
+  fs.writeFileSync(
+    path.join(skillDir, "SKILL.md"),
+    "---\nname: 中文技能\ndescription: 中文名技能下载回归测试\n---\n内容正文\n"
+  );
+  // 构造目录符号链接环，验证打包不会无限递归
+  fs.symlinkSync(skillDir, path.join(skillDir, "sub", "loop"));
+
+  let server;
+  try {
+    const svc = createSkillService({
+      stateDir,
+      discoverySources: [{ kind: "claude-home", path: extDir }],
+    });
+    server = await startSkillApiServer(svc);
+
+    const listBody = await (await fetch(`${server.baseUrl}/skills/list-skills`)).json();
+    const skill = listBody.skills.find((s) => s.name === "中文技能");
+    assert.ok(skill, "CJK-named skill should be discovered");
+
+    const dlRes = await fetch(
+      `${server.baseUrl}/skills/download-dot-skill-file?skill_id=${encodeURIComponent(skill.id)}`
+    );
+    assert.equal(dlRes.status, 200);
+    const disp = dlRes.headers.get("content-disposition") || "";
+    assert.ok(disp.includes("filename*=UTF-8''"), `expected RFC 5987 filename*, got: ${disp}`);
+    assert.ok(disp.includes(encodeURIComponent("中文技能.skill")), `expected UTF-8 encoded CJK filename, got: ${disp}`);
+    const unpacked = parseZip(Buffer.from(await dlRes.arrayBuffer()));
+    assert.deepEqual(unpacked.files.map((f) => f.path), ["SKILL.md"]);
+  } finally {
+    if (server) await server.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

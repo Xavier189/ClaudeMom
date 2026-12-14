@@ -155,20 +155,31 @@ function readTranscriptSlices(filePath, size) {
   }
 }
 
-function readTranscriptRange(filePath, startOffset, endOffset) {
+function readCompleteLinesFromOffset(filePath, startOffset, endOffset) {
   const len = Math.max(0, endOffset - startOffset);
-  if (!len) return "";
+  if (!len) return { text: "", nextOffset: startOffset };
   const fd = fs.openSync(filePath, "r");
   try {
     const buf = Buffer.allocUnsafe(len);
     const read = fs.readSync(fd, buf, 0, len, startOffset);
-    return buf.subarray(0, read).toString("utf8");
+    if (read <= 0) return { text: "", nextOffset: startOffset };
+    const slice = buf.subarray(0, read);
+    const lastNl = slice.lastIndexOf(0x0a);
+    if (lastNl < 0) return { text: "", nextOffset: startOffset };
+    return {
+      text: slice.subarray(0, lastNl + 1).toString("utf8"),
+      nextOffset: startOffset + lastNl + 1,
+    };
   } finally {
     fs.closeSync(fd);
   }
 }
 
-function parseTranscriptText(text, state, { collectUserEntries = true } = {}) {
+function readTranscriptRange(filePath, startOffset, endOffset) {
+  return readCompleteLinesFromOffset(filePath, startOffset, endOffset);
+}
+
+function parseTranscriptText(text, state, { collectUserEntries = true, collectDesktopOnly = false } = {}) {
   for (const line of text.split("\n")) {
     if (!line) continue;
     const isUser = line.includes('"type":"user"');
@@ -182,7 +193,9 @@ function parseTranscriptText(text, state, { collectUserEntries = true } = {}) {
     } catch {
       continue;
     }
-    if (!state.entrypoint && typeof obj.entrypoint === "string") state.entrypoint = obj.entrypoint;
+    if (typeof obj.entrypoint === "string" && (!state.entrypoint || obj.entrypoint === "claude-desktop")) {
+      state.entrypoint = obj.entrypoint;
+    }
     if (isUser) {
       if (obj.isSidechain === true || obj.isMeta === true) continue;
       if (!state.cwd && typeof obj.cwd === "string" && obj.cwd.trim()) state.cwd = obj.cwd.trim();
@@ -192,7 +205,12 @@ function parseTranscriptText(text, state, { collectUserEntries = true } = {}) {
       const prompt = extractPromptText(obj.message?.content);
       if (prompt) {
         if (!state.firstPrompt) state.firstPrompt = prompt;
-        if (collectUserEntries && Number.isFinite(ts) && ts > 0) {
+        const shouldCollect = collectUserEntries && (
+          !collectDesktopOnly ||
+          obj.entrypoint === "claude-desktop" ||
+          state.entrypoint === "claude-desktop"
+        );
+        if (shouldCollect && Number.isFinite(ts) && ts > 0) {
           state.userEntries.push({
             display: prompt,
             timestamp: Math.round(ts),
@@ -517,27 +535,24 @@ export function createLiveSyncEngine(opts = {}) {
       seenHistoryKeys.clear();
     }
     if (stat.size === cliHistoryOffset) return;
-    const fd = fs.openSync(paths.cliHistoryPath, "r");
-    try {
-      const buf = Buffer.alloc(stat.size - cliHistoryOffset);
-      fs.readSync(fd, buf, 0, buf.length, cliHistoryOffset);
-      cliHistoryOffset = stat.size;
-      for (const line of buf.toString("utf8").split("\n")) {
-        if (!line.trim()) continue;
-        try {
-          const obj = JSON.parse(line);
-          if (obj?.sessionId && obj?.timestamp) {
-            seenHistoryKeys.add(`${String(obj.sessionId).toLowerCase()}:${obj.timestamp}`);
-          }
-        } catch {}
-      }
-    } finally {
-      fs.closeSync(fd);
+    const { text, nextOffset } = readCompleteLinesFromOffset(paths.cliHistoryPath, cliHistoryOffset, stat.size);
+    cliHistoryOffset = nextOffset;
+    if (!text) return;
+    for (const line of text.split("\n")) {
+      if (!line.trim()) continue;
+      try {
+        const obj = JSON.parse(line);
+        if (obj?.sessionId && obj?.timestamp) {
+          seenHistoryKeys.add(`${String(obj.sessionId).toLowerCase()}:${obj.timestamp}`);
+        }
+      } catch {}
     }
   }
 
   function appendHistoryEntries(entries) {
     if (!entries.length) return 0;
+    // 追加前先吸收终端 CLI 可能新写入的行，避免并发偏移错位与重复追加。
+    ingestExistingCliHistory();
     const lines = [];
     for (const item of entries) {
       const key = `${item.sessionId.toLowerCase()}:${item.timestamp}`;
@@ -558,7 +573,11 @@ export function createLiveSyncEngine(opts = {}) {
     try {
       const payload = Buffer.from(`${lines.join("\n")}\n`, "utf8");
       fs.writeSync(fd, payload);
-      cliHistoryOffset += payload.length;
+      try {
+        cliHistoryOffset = fs.fstatSync(fd).size;
+      } catch {
+        cliHistoryOffset += payload.length;
+      }
     } finally {
       fs.closeSync(fd);
     }
@@ -570,19 +589,16 @@ export function createLiveSyncEngine(opts = {}) {
     try {
       stat = fs.statSync(paths.desktopHistoryPath);
     } catch {
+      desktopHistoryOffset = 0;
       return 0;
     }
-    if (stat.size <= desktopHistoryOffset) return 0;
-    const fd = fs.openSync(paths.desktopHistoryPath, "r");
-    let raw = "";
-    try {
-      const buf = Buffer.alloc(stat.size - desktopHistoryOffset);
-      fs.readSync(fd, buf, 0, buf.length, desktopHistoryOffset);
-      desktopHistoryOffset = stat.size;
-      raw = buf.toString("utf8");
-    } finally {
-      fs.closeSync(fd);
+    if (stat.size < desktopHistoryOffset) {
+      desktopHistoryOffset = 0;
     }
+    if (stat.size <= desktopHistoryOffset) return 0;
+    const { text: raw, nextOffset } = readCompleteLinesFromOffset(paths.desktopHistoryPath, desktopHistoryOffset, stat.size);
+    desktopHistoryOffset = nextOffset;
+    if (!raw) return 0;
     const pending = [];
     for (const line of raw.split("\n")) {
       if (!line.trim()) continue;
@@ -604,8 +620,8 @@ export function createLiveSyncEngine(opts = {}) {
 
   function summarizeForSync(filePath, stat, prev) {
     if (prev && stat.size > prev.size && prev.summary) {
-      // 增量只读新增尾部字节，避免活跃的 15MB+ 会话全量重读；仅 Desktop 来源收集 userEntries。
-      const deltaText = readTranscriptRange(filePath, prev.size, stat.size);
+      // 增量只读新增尾部完整行（按最后一个 \n 对齐，避免截断正在写入的半行），逐行识别 Desktop 入口。
+      const { text: deltaText, nextOffset } = readTranscriptRange(filePath, prev.size, stat.size);
       const deltaState = {
         cwd: prev.summary.cwd,
         customTitle: prev.summary.customTitle,
@@ -618,34 +634,47 @@ export function createLiveSyncEngine(opts = {}) {
         entrypoint: prev.summary.entrypoint,
         userEntries: [],
       };
-      parseTranscriptText(deltaText, deltaState, {
-        collectUserEntries: prev.summary.entrypoint === "claude-desktop",
-      });
+      if (deltaText) {
+        parseTranscriptText(deltaText, deltaState, {
+          collectUserEntries: true,
+          collectDesktopOnly: true,
+        });
+      }
       return {
-        ...prev.summary,
-        cwd: deltaState.cwd,
-        title: (deltaState.customTitle || deltaState.aiTitle || deltaState.firstPrompt).trim().slice(0, 120) || prev.summary.title,
-        customTitle: deltaState.customTitle,
-        aiTitle: deltaState.aiTitle,
-        model: deltaState.model,
-        permissionMode: deltaState.permissionMode,
-        modifiedMs: Math.round(stat.mtimeMs),
-        entrypoint: deltaState.entrypoint,
-        userEntries: deltaState.userEntries,
+        processedSize: nextOffset,
+        summary: {
+          ...prev.summary,
+          cwd: deltaState.cwd,
+          title: (deltaState.customTitle || deltaState.aiTitle || deltaState.firstPrompt).trim().slice(0, 120) || prev.summary.title,
+          customTitle: deltaState.customTitle,
+          aiTitle: deltaState.aiTitle,
+          model: deltaState.model,
+          permissionMode: deltaState.permissionMode,
+          modifiedMs: Math.round(stat.mtimeMs),
+          entrypoint: deltaState.entrypoint,
+          userEntries: deltaState.userEntries,
+        },
       };
     }
     // 大于 192KB 的文件先走头尾 64KB 切片判断 entrypoint；非 claude-desktop 会话无需全量读入内存。
     if (stat.size > TRANSCRIPT_META_SLICE_BYTES * 3) {
       const meta = summarizeTranscript(filePath, { includeUserEntries: false });
-      if (!meta || meta.entrypoint !== "claude-desktop") return meta;
+      if (!meta || meta.entrypoint !== "claude-desktop") {
+        return { processedSize: stat.size, summary: meta };
+      }
     }
-    return summarizeTranscript(filePath, { includeUserEntries: true });
+    return {
+      processedSize: stat.size,
+      summary: summarizeTranscript(filePath, { includeUserEntries: true }),
+    };
   }
 
-  function applySyncedTranscript(id, cliKey, filePath, stat, summary, ctx) {
+  function applySyncedTranscript(id, cliKey, filePath, stat, result, ctx) {
+    const summary = result?.summary ?? null;
+    const recordedSize = typeof result?.processedSize === "number" ? result.processedSize : stat.size;
     processedTranscripts.set(filePath, {
-      mtimeMs: stat.mtimeMs,
-      size: stat.size,
+      mtimeMs: recordedSize === stat.size ? stat.mtimeMs : 0,
+      size: recordedSize,
       summary: summary ? { ...summary, userEntries: [] } : null,
     });
     ctx.cacheDirty = true;
@@ -686,9 +715,10 @@ export function createLiveSyncEngine(opts = {}) {
     }
   }
 
-  function finalizeSyncPass(seenFiles, ctx) {
+  function finalizeSyncPass(seenFiles, ctx, failedDirPrefixes = []) {
     for (const cachedPath of processedTranscripts.keys()) {
       if (!seenFiles.has(cachedPath)) {
+        if (failedDirPrefixes.some((prefix) => cachedPath.startsWith(prefix))) continue;
         processedTranscripts.delete(cachedPath);
         ctx.cacheDirty = true;
       }
@@ -724,6 +754,7 @@ export function createLiveSyncEngine(opts = {}) {
     ctx.desktopByCli = desktopByCli;
     ctx.liveByCli = readLiveSessions(paths.liveSessionsDir, opts);
     const seenFiles = new Set();
+    const failedDirPrefixes = [];
 
     for (const dir of projectDirs) {
       const dirPath = path.join(paths.projectsDir, dir.name);
@@ -731,6 +762,7 @@ export function createLiveSyncEngine(opts = {}) {
       try {
         names = fs.readdirSync(dirPath);
       } catch {
+        failedDirPrefixes.push(`${dirPath}${path.sep}`);
         continue;
       }
       for (const name of names) {
@@ -749,12 +781,12 @@ export function createLiveSyncEngine(opts = {}) {
         const prev = processedTranscripts.get(filePath);
         if (prev && prev.mtimeMs === stat.mtimeMs && prev.size === stat.size) continue;
 
-        const summary = summarizeForSync(filePath, stat, prev);
-        applySyncedTranscript(id, cliKey, filePath, stat, summary, ctx);
+        const result = summarizeForSync(filePath, stat, prev);
+        applySyncedTranscript(id, cliKey, filePath, stat, result, ctx);
       }
     }
 
-    return finalizeSyncPass(seenFiles, ctx);
+    return finalizeSyncPass(seenFiles, ctx, failedDirPrefixes);
   }
 
   async function syncOnceAsync({ yieldEvery = 1 } = {}) {
@@ -784,6 +816,7 @@ export function createLiveSyncEngine(opts = {}) {
       ctx.desktopByCli = desktopByCli;
       ctx.liveByCli = readLiveSessions(paths.liveSessionsDir, opts);
       const seenFiles = new Set();
+      const failedDirPrefixes = [];
       let processedSinceYield = 0;
       let statsSinceYield = 0;
 
@@ -793,6 +826,7 @@ export function createLiveSyncEngine(opts = {}) {
         try {
           names = await fs.promises.readdir(dirPath);
         } catch {
+          failedDirPrefixes.push(`${dirPath}${path.sep}`);
           continue;
         }
         for (const name of names) {
@@ -818,8 +852,8 @@ export function createLiveSyncEngine(opts = {}) {
             continue;
           }
 
-          const summary = summarizeForSync(filePath, stat, prev);
-          applySyncedTranscript(id, cliKey, filePath, stat, summary, ctx);
+          const result = summarizeForSync(filePath, stat, prev);
+          applySyncedTranscript(id, cliKey, filePath, stat, result, ctx);
           processedSinceYield += 1;
           if (processedSinceYield >= yieldEvery) {
             processedSinceYield = 0;
@@ -829,7 +863,7 @@ export function createLiveSyncEngine(opts = {}) {
         }
       }
 
-      return finalizeSyncPass(seenFiles, ctx);
+      return finalizeSyncPass(seenFiles, ctx, failedDirPrefixes);
     })().finally(() => {
       asyncInFlight = null;
     });
@@ -849,12 +883,27 @@ export function startLiveSessionSync(opts = {}) {
   let watchTimer = null;
   let watcher = null;
   let watchDirty = false;
+  let running = false;
+  let rerunRequested = false;
   let stopped = false;
 
   const runAsync = () => {
     if (stopped) return;
+    if (running) {
+      rerunRequested = true;
+      return;
+    }
+    running = true;
     watchDirty = false;
-    engine.syncOnceAsync().catch(() => {});
+    engine.syncOnceAsync()
+      .catch(() => {})
+      .finally(() => {
+        running = false;
+        if (!stopped && (rerunRequested || watchDirty)) {
+          rerunRequested = false;
+          runAsync();
+        }
+      });
   };
 
   const scheduleDebouncedWatch = () => {
@@ -881,6 +930,8 @@ export function startLiveSessionSync(opts = {}) {
         watcher = null;
       });
       watcher.unref?.();
+      // 目录刚创建并首次挂上 watcher 时标记脏，确保补扫建目录窗口内落盘的记录。
+      watchDirty = true;
     } catch {
       watcher = null;
     }
@@ -930,6 +981,14 @@ function waitForPidExit(pid, timeoutMs = 1500, checkAlive = isPidAlive) {
   });
 }
 
+async function isClaudeProcessPid(pid) {
+  if (process.platform === "win32") return true;
+  const res = await runCommandAsync("/bin/ps", ["-p", String(pid), "-o", "comm="]);
+  if (!res.ok) return false;
+  const comm = path.basename(res.stdout.trim()).toLowerCase();
+  return comm.includes("claude") || comm === "node";
+}
+
 export async function releaseDesktopSessionProcess(cliSessionId, opts = {}) {
   const paths = resolveHandoffPaths(opts);
   const checkAlive = opts.checkAlive || isPidAlive;
@@ -947,6 +1006,13 @@ export async function releaseDesktopSessionProcess(cliSessionId, opts = {}) {
       status: live.status,
       error: `该会话当前处于 ${live.status} 状态，请等本轮回复完成后再交接给终端（避免写入冲突）`,
     };
+  }
+  // 默认 kill 路径先核验进程名，防止 PID 复用误杀无关进程（测试注入自定义 killFn 时跳过）。
+  if (!opts.killFn && !opts.skipPidVerify) {
+    const matches = await isClaudeProcessPid(live.pid);
+    if (!matches) {
+      return { ok: true, releasedPid: null };
+    }
   }
   try {
     killFn(live.pid, "SIGTERM");
@@ -1024,7 +1090,13 @@ export async function launchTerminalWithCommand(command, opts = {}) {
     const scriptDir = path.join(os.tmpdir(), "claudemom-handoff");
     fs.mkdirSync(scriptDir, { recursive: true, mode: 0o700 });
     const scriptFile = path.join(scriptDir, `resume-${Date.now()}-${crypto.randomBytes(3).toString("hex")}.command`);
-    const body = `#!/bin/zsh\nrm -f ${shellQuote(scriptFile)}\n${command}\n`;
+    const body = [
+      "#!/bin/zsh -il",
+      `rm -f ${shellQuote(scriptFile)}`,
+      'export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"',
+      command,
+      "",
+    ].join("\n");
     fs.writeFileSync(scriptFile, body, { mode: 0o700 });
     const appPath = terminalApp === "Ghostty" ? "/Applications/Ghostty.app" : "/Applications/Warp.app";
     const res = await runCommandAsync("/usr/bin/open", ["-a", appPath, scriptFile]);
@@ -1133,12 +1205,15 @@ export function handleSessionHandoffRequest(req, res, url, opts = {}) {
   }
 
   if (req.method === "POST" && sub === "api/sync-now") {
-    try {
-      const result = opts.syncEngine ? opts.syncEngine.syncOnce() : createLiveSyncEngine(opts).syncOnce();
-      sendJson(res, 200, { ok: true, ...result });
-    } catch (err) {
-      sendJson(res, 500, { ok: false, error: err.message });
-    }
+    const engine = opts.syncEngine || createLiveSyncEngine(opts);
+    const run = typeof engine.syncOnceAsync === "function" ? engine.syncOnceAsync() : Promise.resolve(engine.syncOnce());
+    run
+      .then((result) => {
+        if (!res.headersSent && !res.destroyed) sendJson(res, 200, { ok: true, ...result });
+      })
+      .catch((err) => {
+        if (!res.headersSent && !res.destroyed) sendJson(res, 500, { ok: false, error: err?.message || "sync failed" });
+      });
     return true;
   }
 
@@ -1201,7 +1276,11 @@ export function handleSessionHandoffRequest(req, res, url, opts = {}) {
         launchError,
         command,
       });
-    })();
+    })().catch((err) => {
+      if (!res.headersSent && !res.destroyed) {
+        sendJson(res, 500, { ok: false, error: err?.message || "resume in terminal failed" });
+      }
+    });
     return true;
   }
 

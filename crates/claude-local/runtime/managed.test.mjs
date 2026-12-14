@@ -2604,8 +2604,8 @@ test("free-tier recorded templates unlock local user access features and v6 desk
       "162211072", "2120747855", "3531779070",
       "2751228931", "1018455323", "2787100454", "2821875191", "950465585", "1606357865",
       "1992087837", "3419386423", "4209944320", "2036470228",
-      "2537760906", "2341459129", "2094727775",
-      "574954405", "3946462706", "4113347374",
+      "2537760906", "2094727775",
+      "3946462706", "4113347374",
       "275616732", "2572195078", "45599298",
       "123929380", "245679952", "286376943", "1696890383", "2940196192",
     ]) {
@@ -2622,8 +2622,8 @@ test("free-tier recorded templates unlock local user access features and v6 desk
     assert.equal(desktop["4293378213"].on, false, "4293378213 cloud bridge disabled in managed mode");
     assert.equal(desktop["4293378213"].value, false, "4293378213 value false in managed mode");
     assert.equal(desktop["2115990222"], undefined, "cloud Frame artifacts pane gate is not forced on");
-    // 严禁下发 pageCodeCacheOffLatched（1817273986）、自动更新门控、拒答改模型（1703762832）与 Spare（2543758118）
-    for (const forbidden of ["1817273986", "3366735351", "3023518717", "3691521536", "1460276729", "476513332", "1131777852", "3721802999", "1703762832", "2543758118"]) {
+    // 严禁下发 pageCodeCacheOffLatched（1817273986）、反向 killswitch（574954405 / 2341459129）、自动更新门控、拒答改模型（1703762832）与 Spare（2543758118）
+    for (const forbidden of ["1817273986", "574954405", "2341459129", "3366735351", "3023518717", "3691521536", "1460276729", "476513332", "1131777852", "3721802999", "1703762832", "2543758118"]) {
       assert.equal(desktop[forbidden], undefined, `forbidden gate ${forbidden} must stay omitted`);
     }
   } finally {

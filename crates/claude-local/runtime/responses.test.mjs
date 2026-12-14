@@ -305,3 +305,47 @@ test("a UTF-8 byte order mark does not swallow the first SSE event", () => {
   assert.deepEqual(result.errors, []);
   assert.equal(collect(result.events).content[0].text, "done");
 });
+
+test("streaming reasoning deltas followed by empty final summary complete without throwing", () => {
+  const chunks = [
+    sse(event("response.output_item.added", {
+      output_index: 0,
+      item: { id: "rs_1", type: "reasoning", summary: [] },
+    })),
+    sse(event("response.reasoning_summary_text.delta", {
+      output_index: 0,
+      item_id: "rs_1",
+      summary_index: 0,
+      delta: "step 1 ",
+    })),
+    sse(event("response.reasoning_summary_text.delta", {
+      output_index: 0,
+      item_id: "rs_1",
+      summary_index: 0,
+      delta: "step 2",
+    })),
+    sse(event("response.output_item.done", {
+      output_index: 0,
+      item: { id: "rs_1", type: "reasoning", summary: [], encrypted_content: "enc_sig" },
+    })),
+    sse(event("response.output_item.done", {
+      output_index: 1,
+      item: textItem("final answer"),
+    })),
+    sse(event("response.completed", {
+      response: response([
+        { id: "rs_1", type: "reasoning", summary: [], encrypted_content: "enc_sig" },
+        textItem("final answer"),
+      ]),
+    })),
+  ].map((s) => Buffer.from(s));
+
+  const result = translate(chunks);
+  assert.deepEqual(result.errors, []);
+  const msg = collect(result.events);
+  assert.equal(msg.content[0].type, "thinking");
+  assert.equal(msg.content[0].thinking, "step 1 step 2");
+  assert.match(msg.content[0].signature, /^claudemom-responses-v1:/);
+  assert.equal(msg.content[1].type, "text");
+  assert.equal(msg.content[1].text, "final answer");
+});

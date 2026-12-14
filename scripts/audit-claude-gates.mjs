@@ -23,6 +23,8 @@ const PROXY_PATH = path.join(REPO_ROOT, "crates/claude-local/runtime/proxy.mjs")
 export const FORBIDDEN_ENABLED_GATES = new Map([
   ["1817273986", "pageCodeCacheOffLatched（会设 v8CacheOptions:'none' 关闭 V8 Code Cache）"],
   ["4293378213", "shouldAnnounceBridgeComputerUse（云端 wss://bridge 401 重连风暴）"],
+  ["574954405", "反转 killswitch（true 会关闭 Bash 子进程内存压力监控）"],
+  ["2341459129", "反转 killswitch（true 会关闭 NetworkService 崩溃恢复与旧请求清理）"],
   ["2543758118", "Spare 预热池（16GB 机器内存颠簸）"],
   ["1703762832", "CLI 拒答回退改写会话模型（与代理模型映射冲突）"],
   ["1951152674", "云端会话远程操控本机浏览器"],
@@ -46,8 +48,8 @@ export const KNOWN_SKIPPED_FORCED_GATES = new Set([
   // 1P OAuth / 3P 组织策略 / 3P 网关专属 / WSL
   "884132720", "2186216562", "2703322314", "1809310457", "1215234211",
   "1143815894", "2715281412", "3724674924", "1338660703", "2794454688", "2109448860", "2019751727",
-  // 拒答改写模型 / 原生 Frame Artifacts 窗格 / git 维护 killswitch
-  "1703762832", "2115990222", "3298709439",
+  // 拒答改写模型 / 原生 Frame Artifacts 窗格 / git 维护与内存/网络恢复反转 killswitch
+  "1703762832", "2115990222", "3298709439", "574954405", "2341459129",
 ]);
 
 function readExactly(fd, length, position) {

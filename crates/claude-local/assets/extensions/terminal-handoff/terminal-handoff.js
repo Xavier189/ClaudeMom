@@ -537,6 +537,7 @@
     ]);
 
     dialogEl.addEventListener("keydown", (event) => {
+      if (event.isComposing || event.keyCode === 229) return;
       if (!visibleSessions.length) return;
       if (event.key === "ArrowDown") {
         event.preventDefault();

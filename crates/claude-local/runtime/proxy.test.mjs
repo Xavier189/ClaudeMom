@@ -1713,4 +1713,60 @@ test("gatewayBody zero-copy fast path skips JSON.parse for large routed payloads
   }));
   const unroutedOut = JSON.parse(gatewayBody(cfg, unroutedRaw).toString("utf8"));
   assert.equal(unroutedOut.model, "claude-opus-4-6");
+
+  // 嵌套字段里的 "model"（且排在顶层 "model" 之前）不能骗过快速路径
+  const nestedFirstRaw = Buffer.from(JSON.stringify({
+    tools: [{ name: "t", input_schema: { properties: { model: "claude-sonnet-4-6" } } }],
+    messages: [{ role: "user", content: bigText }],
+    model: "unknown-model-xyz",
+  }));
+  const nestedFirstOut = JSON.parse(gatewayBody(cfg, nestedFirstRaw).toString("utf8"));
+  assert.equal(nestedFirstOut.model, "claude-opus-4-6", "nested model field must not fool top-level fast path");
+});
+
+test("unknown conversation GET returns 404, bad i18n/CONNECT stay safe, and large avatar keeps single copy", async () => {
+  // 1. 不存在的会话 UUID 的只读 GET 必须返回 404，不再污染会话列表
+  const missingConv = await request(
+    "/api/organizations/local/chat_conversations/99999999-9999-4999-8999-999999999999",
+    { host: "claude.ai" },
+  );
+  assert.equal(missingConv.status, 404);
+
+  // 2. 未知的 /i18n/ 路径不应引发 TypeError 崩溃代理
+  const unknownI18n = await requestText("claude.ai", "/i18n/nonexistent-locale-xx.json");
+  assert.notEqual(unknownI18n.status, 500);
+
+  // 3. 非法端口的 CONNECT 必须返回 400 且不崩溃代理
+  const badConnectStatus = await new Promise((resolve, reject) => {
+    const req = http.request({
+      hostname: "127.0.0.1",
+      port: proxyPort,
+      method: "CONNECT",
+      path: "example.com:notaport",
+    });
+    req.on("connect", (res, sock) => {
+      sock.destroy();
+      resolve(res.statusCode);
+    });
+    req.on("response", (res) => {
+      res.resume();
+      res.on("end", () => resolve(res.statusCode));
+    });
+    req.on("error", reject);
+    req.end();
+  });
+  assert.equal(badConnectStatus, 400);
+
+  // 4. 上传约 400KB 头像不应双份写入撑爆 1 MiB localSettings，且 /api/account 仍透出 display_avatar
+  const pngPayload = Buffer.alloc(400 * 1024, 0x41);
+  const avatarUpload = await request("/api/account_avatar_image", {
+    host: "claude.ai",
+    ...formFile("avatar.png", "image/png", pngPayload),
+  });
+  assert.equal(avatarUpload.status, 200);
+  assert.match(avatarUpload.body.avatar_image_url, /^data:image\/png;base64,/);
+  const account = await request("/api/account", { host: "claude.ai" });
+  assert.equal(account.status, 200);
+  assert.equal(account.body.avatar_image_url, avatarUpload.body.avatar_image_url);
+  assert.deepEqual(account.body.display_avatar, { type: "uploaded_image", url: avatarUpload.body.avatar_image_url });
 });
