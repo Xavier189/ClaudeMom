@@ -454,3 +454,34 @@ export function formatBytes(bytes: number): string {
   const decimals = idx === 0 ? 0 : value >= 100 ? 0 : value >= 10 ? 1 : 2;
   return `${Number(value.toFixed(decimals))} ${units[idx]}`;
 }
+
+/** 扫描存储项后计算勾选集合：首次自动勾选推荐且未被运行态阻止的条目，后续重扫保留用户既有勾选。 */
+export function reconcileStorageSelection(
+  items: StorageItem[],
+  previous: ReadonlySet<string>,
+  claudeRunning: boolean,
+  initialized: boolean,
+): Set<string> {
+  if (!initialized) {
+    return new Set(
+      items
+        .filter((item) => item.recommended && (!item.requiresStopped || !claudeRunning))
+        .map((item) => item.id),
+    );
+  }
+  const validIds = new Set(items.map((item) => item.id));
+  const preserved = new Set<string>();
+  for (const id of previous) {
+    if (validIds.has(id)) preserved.add(id);
+  }
+  return preserved;
+}
+
+/** 当前真正可提交清理的条目：自动排除被运行态锁定的条目，防止隐藏未勾选项被误删。 */
+export function selectableStorageItems(
+  items: StorageItem[],
+  selected: ReadonlySet<string>,
+  claudeRunning: boolean,
+): StorageItem[] {
+  return items.filter((item) => selected.has(item.id) && !(item.requiresStopped && claudeRunning));
+}

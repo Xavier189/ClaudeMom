@@ -55,7 +55,9 @@ import {
   modelLabel,
   normalizeModels,
   profileProblem,
+  reconcileStorageSelection,
   restartMessage,
+  selectableStorageItems,
   setupSteps,
   templateLabel,
   type ApiFormat,
@@ -107,12 +109,19 @@ export function ClaudeMomApp() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [draft, setDraft] = useState<UpstreamProfile | null>(null);
   const [status, setStatus] = useState<ClaudeStatus | null>(null);
+  const [statusError, setStatusError] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [notice, setNotice] = useState<Notice>(null);
   const [tab, setTab] = useState<Tab>("upstream");
   const pending = useRef(false);
+  const statusSeq = useRef(0);
 
-  const say = (text: string, tone: "ok" | "error" = "ok") => setNotice(text ? { text, tone } : null);
+  const say = useCallback((text: string, tone: "ok" | "error" = "ok") => setNotice(text ? { text, tone } : null), []);
+  const applyStatus = useCallback((next: ClaudeStatus) => {
+    statusSeq.current += 1;
+    setStatusError(null);
+    setStatus(next);
+  }, []);
   useEffect(() => {
     if (!notice) return;
     const timer = setTimeout(() => setNotice(null), notice.tone === "error" ? 12000 : 5000);
@@ -168,14 +177,24 @@ export function ClaudeMomApp() {
   }, []);
 
   const refreshStatus = useCallback(async () => {
+    const seq = ++statusSeq.current;
     try {
       const result = await invoke<CommandResult<ClaudeStatus>>("claude_local_status");
-      if (isOk(result)) setStatus(result);
-      else say(result.message, "error");
+      if (seq !== statusSeq.current) return;
+      if (isOk(result)) {
+        setStatusError(null);
+        setStatus(result);
+      } else {
+        setStatusError(result.message || "检测 Claude 状态失败");
+        say(result.message, "error");
+      }
     } catch (cause) {
-      say(errorText(cause), "error");
+      if (seq !== statusSeq.current) return;
+      const text = errorText(cause);
+      setStatusError(text);
+      say(text, "error");
     }
-  }, []);
+  }, [say]);
 
   useEffect(() => {
     void (async () => {
@@ -188,7 +207,7 @@ export function ClaudeMomApp() {
       }
       await refreshStatus();
     })();
-  }, [acceptBook, refreshStatus]);
+  }, [acceptBook, refreshStatus, say]);
 
   useEffect(() => {
     let disposed = false;
@@ -207,12 +226,49 @@ export function ClaudeMomApp() {
       disposed = true;
       unlisten?.();
     };
-  }, [refreshStatus]);
+  }, [refreshStatus, say]);
 
   useEffect(() => {
     if ((!status?.running && !status?.claudeRunning) || busy) return;
-    const timer = setInterval(() => void refreshStatus(), 3000);
-    return () => clearInterval(timer);
+    let disposed = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const clearTimer = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+    const schedule = () => {
+      if (disposed || document.hidden) return;
+      clearTimer();
+      timer = setTimeout(() => {
+        timer = null;
+        if (disposed || document.hidden) return;
+        void refreshStatus().finally(() => {
+          if (!disposed) schedule();
+        });
+      }, 3000);
+    };
+    const wake = () => {
+      if (disposed || document.hidden) return;
+      clearTimer();
+      void refreshStatus().finally(() => {
+        if (!disposed) schedule();
+      });
+    };
+    const onVisibility = () => {
+      if (document.hidden) clearTimer();
+      else wake();
+    };
+    schedule();
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("focus", wake);
+    return () => {
+      disposed = true;
+      clearTimer();
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("focus", wake);
+    };
   }, [status?.running, status?.claudeRunning, busy, refreshStatus]);
 
   const run = async <T,>(label: string, task: () => Promise<T>): Promise<T | undefined> => {
@@ -233,23 +289,29 @@ export function ClaudeMomApp() {
   const claudeAction = (action: ClaudeAction) =>
     run(action, async () => {
       const result = await invoke<CommandResult<ClaudeStatus>>("claude_local_action", { action });
-      if (isOk(result)) setStatus(result);
+      if (isOk(result) || Boolean(result.config)) applyStatus(result);
       say(result.message, isOk(result) ? "ok" : "error");
     });
 
-  const configure = (patch: Partial<ClaudeConfig>) =>
-    run("configure", async () => {
-      if (!status) return;
+  const configure = async (patch: Partial<ClaudeConfig>): Promise<boolean> => {
+    const ok = await run("configure", async () => {
+      if (!status) return false;
       const config = { ...status.config, ...patch, enabled: true };
       const result = await invoke<CommandResult<ClaudeStatus>>("claude_local_configure", { config });
-      if (isOk(result)) setStatus(result);
-      else say(result.message, "error");
+      if (isOk(result)) {
+        applyStatus(result);
+        return true;
+      }
+      say(result.message, "error");
+      return false;
     });
+    return ok === true;
+  };
 
   const setVoice = (enabled: boolean) =>
     run("voice", async () => {
       const result = await invoke<CommandResult<ClaudeStatus>>("claude_mom_set_voice", { enabled });
-      if (isOk(result)) setStatus(result);
+      if (isOk(result)) applyStatus(result);
       say(result.message, isOk(result) ? "ok" : "error");
     });
 
@@ -269,18 +331,43 @@ export function ClaudeMomApp() {
     return !saved || JSON.stringify(saved) !== JSON.stringify(draft);
   }, [book, draft]);
 
-  const select = (id: string) => {
+  const confirmDiscardDraft = async (actionLabel: string): Promise<boolean> => {
+    if (!dirty) return true;
+    return ask(`当前上游有未保存的修改，确定放弃并${actionLabel}吗？`, {
+      title: "放弃未保存的修改",
+      kind: "warning",
+      okLabel: `放弃并${actionLabel}`,
+      cancelLabel: "继续编辑",
+    });
+  };
+
+  const select = async (id: string) => {
+    if (id === selectedId && draft?.id === id) {
+      setTab("upstream");
+      return;
+    }
     const profile = book.profiles.find((item) => item.id === id);
     if (!profile) return;
+    if (!(await confirmDiscardDraft("切换"))) return;
     setSelectedId(id);
     setDraft({ ...profile });
     setTab("upstream");
   };
 
-  const addProfile = () => {
+  const addProfile = async () => {
+    if (draft && !draft.id) {
+      setTab("upstream");
+      return;
+    }
+    if (!(await confirmDiscardDraft("新建"))) return;
     setSelectedId(null);
     setDraft(emptyProfile());
     setTab("upstream");
+  };
+
+  const activateFromList = async (id: string) => {
+    if (dirty && id !== selectedId && !(await confirmDiscardDraft("切换启用"))) return;
+    await bookCall("activate", "claude_mom_set_active", { id }, id);
   };
 
   const saveDraft = async (activate: boolean) => {
@@ -336,8 +423,8 @@ export function ClaudeMomApp() {
             aria-current={profile.id === selectedId ? "true" : undefined}
             className="cm-item"
             key={profile.id}
-            onClick={() => select(profile.id)}
-            onDoubleClick={() => void bookCall("activate", "claude_mom_set_active", { id: profile.id }, profile.id)}
+            onClick={() => void select(profile.id)}
+            onDoubleClick={() => void activateFromList(profile.id)}
             title="双击设为当前使用"
             type="button"
           >
@@ -371,7 +458,7 @@ export function ClaudeMomApp() {
         ) : null}
       </nav>
       <div className="cm-sublist-foot">
-        <button className="cm-btn cm-btn-quiet cm-btn-small" onClick={addProfile} type="button"><Plus />添加</button>
+        <button className="cm-btn cm-btn-quiet cm-btn-small" onClick={() => void addProfile()} type="button"><Plus />添加</button>
         <ImportMenu disabled={busy !== null} onPick={(source) => void bookCall("import", "claude_mom_import", { source }, selectedId)} />
       </div>
     </div>
@@ -488,7 +575,7 @@ export function ClaudeMomApp() {
                     <ShieldCheck />信任证书
                   </button>
                 ) : step.id === "upstream" && !draft ? (
-                  <button className="cm-btn cm-btn-small" onClick={addProfile} type="button">
+                  <button className="cm-btn cm-btn-small" onClick={() => void addProfile()} type="button">
                     <Plus />添加上游
                   </button>
                 ) : null}
@@ -517,6 +604,7 @@ export function ClaudeMomApp() {
                   busy={busy}
                   dirty={dirty}
                   draft={draft}
+                  key={draft.id || "__new__"}
                   onActivate={() => void bookCall("activate", "claude_mom_set_active", { id: draft.id }, draft.id)}
                   onChange={setDraft}
                   onDelete={() => void bookCall("delete", "claude_mom_delete_profile", { id: draft.id })}
@@ -531,7 +619,7 @@ export function ClaudeMomApp() {
               ) : (
                 <div className="cm-placeholder">
                   <p>选一组上游查看详情，或者新建一组。</p>
-                  <button className="cm-btn cm-btn-primary" onClick={addProfile} type="button"><Plus />添加上游</button>
+                  <button className="cm-btn cm-btn-primary" onClick={() => void addProfile()} type="button"><Plus />添加上游</button>
                 </div>
               )}
             </section>
@@ -542,10 +630,12 @@ export function ClaudeMomApp() {
               <CapabilitiesPage
                 busy={busy}
                 onAction={(action) => void claudeAction(action)}
-                onConfigure={(patch) => void configure(patch)}
+                onConfigure={configure}
+                onRetry={() => void run("detect", refreshStatus)}
                 onSwitchToRecorded={() => void configure({ threePMode: false })}
                 onVoice={(enabled) => void setVoice(enabled)}
                 status={status}
+                statusError={statusError}
                 unlockedCount={unlockedCount}
               />
             ) : tab === "extensions" ? (
@@ -554,9 +644,11 @@ export function ClaudeMomApp() {
               <SystemSettings
                 busy={busy}
                 onAction={(action) => void claudeAction(action)}
-                onConfigure={(patch) => void configure(patch)}
+                onConfigure={configure}
                 onNotice={say}
+                onRetry={() => void run("detect", refreshStatus)}
                 status={status}
+                statusError={statusError}
               />
             )}
           </section>
@@ -806,7 +898,13 @@ function UpstreamEditor({ draft, active, dirty, busy, onChange, onSave, onActiva
                   <button onClick={() => set({ model })} title={`${model}（点一下设为默认）`} type="button">{modelLabel(draft, model)}</button>
                   <button
                     aria-label={`移除 ${model}`}
-                    onClick={() => set({ models: draft.models.filter((item) => item !== model), model: draft.model === model ? "" : draft.model })}
+                    onClick={() =>
+                      set({
+                        models: draft.models.filter((item) => item !== model),
+                        model: draft.model === model ? "" : draft.model,
+                        smallModel: draft.smallModel === model ? "" : draft.smallModel,
+                      })
+                    }
                     type="button"
                   >
                     <X />
@@ -935,16 +1033,29 @@ function MiniToggle({ title, desc, checked, disabled, onChange }: {
   );
 }
 
-function CapabilitiesPage({ status, busy, unlockedCount, onConfigure, onAction, onVoice, onSwitchToRecorded }: {
+function CapabilitiesPage({ status, statusError, busy, unlockedCount, onConfigure, onAction, onVoice, onSwitchToRecorded, onRetry }: {
   status: ClaudeStatus | null;
+  statusError: string | null;
   busy: string | null;
   unlockedCount: number;
-  onConfigure: (patch: Partial<ClaudeConfig>) => void;
+  onConfigure: (patch: Partial<ClaudeConfig>) => Promise<boolean>;
   onAction: (action: ClaudeAction) => void;
   onVoice: (enabled: boolean) => void;
   onSwitchToRecorded: () => void;
+  onRetry: () => void;
 }) {
-  if (!status) return <div className="cm-placeholder"><Loader2 className="cm-spin" /></div>;
+  if (!status) {
+    return statusError ? (
+      <div className="cm-placeholder">
+        <p className="cm-warn-text">读取状态失败：{statusError}</p>
+        <button className="cm-btn cm-btn-small" disabled={busy !== null} onClick={onRetry} type="button">
+          <RefreshCw />重试
+        </button>
+      </div>
+    ) : (
+      <div className="cm-placeholder"><Loader2 className="cm-spin" /></div>
+    );
+  }
   const config = status.config;
   const disabled = busy !== null || !status.supported;
   const threeP = Boolean(config.threePMode);
@@ -1184,7 +1295,9 @@ function ExtensionConfig({ item, busy, onSave, onNotice }: {
 
 function Extensions({ threePMode, onNotice }: { threePMode: boolean; onNotice: (text: string, tone?: "ok" | "error") => void }) {
   const [items, setItems] = useState<ExtensionInfo[] | null>(null);
+  const [itemsError, setItemsError] = useState<string | null>(null);
   const [market, setMarket] = useState<MarketEntry[] | null>(null);
+  const [marketLoading, setMarketLoading] = useState(false);
   const [marketError, setMarketError] = useState<string | null>(null);
   const [view, setView] = useState<"installed" | "market">("installed");
   const [query, setQuery] = useState("");
@@ -1195,6 +1308,7 @@ function Extensions({ threePMode, onNotice }: { threePMode: boolean; onNotice: (
     setBusy(label);
     try {
       const result = await invoke<ExtensionsResult>(command, args);
+      setItemsError(null);
       setItems(result.extensions ?? []);
       if (result.message) onNotice(result.message, isOk(result) ? "ok" : "error");
     } catch (cause) {
@@ -1204,7 +1318,26 @@ function Extensions({ threePMode, onNotice }: { threePMode: boolean; onNotice: (
     }
   };
 
+  const loadExtensions = useCallback(async () => {
+    setItemsError(null);
+    try {
+      const result = await invoke<ExtensionsResult>("claude_local_extensions");
+      if (isOk(result) || Array.isArray(result.extensions)) {
+        setItems(result.extensions ?? []);
+      } else {
+        const msg = result.message || "读取扩展列表失败";
+        setItemsError(msg);
+        onNotice(msg, "error");
+      }
+    } catch (cause) {
+      const msg = errorText(cause);
+      setItemsError(msg);
+      onNotice(msg, "error");
+    }
+  }, [onNotice]);
+
   const loadMarket = useCallback(async () => {
+    setMarketLoading(true);
     setMarketError(null);
     try {
       const result = await invoke<MarketResult>("claude_local_extension_market");
@@ -1212,15 +1345,20 @@ function Extensions({ threePMode, onNotice }: { threePMode: boolean; onNotice: (
       else setMarketError(result.message);
     } catch (cause) {
       setMarketError(errorText(cause));
+    } finally {
+      setMarketLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    void invoke<ExtensionsResult>("claude_local_extensions")
-      .then((result) => setItems(result.extensions ?? []))
-      .catch((cause) => onNotice(errorText(cause), "error"));
-    void loadMarket();
-  }, []);
+    void loadExtensions();
+  }, [loadExtensions]);
+
+  useEffect(() => {
+    if (view === "market" && market === null && !marketError && !marketLoading) {
+      void loadMarket();
+    }
+  }, [view, market, marketError, marketLoading, loadMarket]);
 
   const importPackage = async () => {
     const path = await open({
@@ -1264,7 +1402,18 @@ function Extensions({ threePMode, onNotice }: { threePMode: boolean; onNotice: (
       if (!isOk(result)) onNotice(result.message, "error");
     });
 
-  if (!items) return <div className="cm-placeholder"><Loader2 className="cm-spin" /></div>;
+  if (!items) {
+    return itemsError ? (
+      <div className="cm-placeholder">
+        <p className="cm-warn-text">读取扩展失败：{itemsError}</p>
+        <button className="cm-btn cm-btn-small" onClick={() => void loadExtensions()} type="button">
+          <RefreshCw />重试
+        </button>
+      </div>
+    ) : (
+      <div className="cm-placeholder"><Loader2 className="cm-spin" /></div>
+    );
+  }
   const installed = new Map(items.map((item) => [item.id, item]));
   const updates = new Map(
     (market ?? [])
@@ -1317,7 +1466,7 @@ function Extensions({ threePMode, onNotice }: { threePMode: boolean; onNotice: (
             <button
               aria-label="刷新市场"
               className="cm-icon"
-              disabled={busy !== null}
+              disabled={busy !== null || marketLoading}
               onClick={() => {
                 setMarket(null);
                 void loadMarket();
@@ -1325,7 +1474,7 @@ function Extensions({ threePMode, onNotice }: { threePMode: boolean; onNotice: (
               title="刷新市场"
               type="button"
             >
-              <RefreshCw className={market === null && !marketError ? "cm-spin" : undefined} />
+              <RefreshCw className={marketLoading ? "cm-spin" : undefined} />
             </button>
           </>
         ) : null}
@@ -1478,11 +1627,16 @@ function RemoteControlSection({ config, disabled, running, onConfigure }: {
   config: ClaudeConfig;
   disabled: boolean;
   running: boolean;
-  onConfigure: (patch: Partial<ClaudeConfig>) => void;
+  onConfigure: (patch: Partial<ClaudeConfig>) => Promise<boolean>;
 }) {
   const [info, setInfo] = useState<RemoteControlInfo | null>(null);
   const [loading, setLoading] = useState(false);
   const [copied, setCopied] = useState(false);
+  const savedPort = config.remoteControlPort ?? 0;
+  const [portText, setPortText] = useState(String(savedPort));
+  useEffect(() => {
+    setPortText(String(savedPort));
+  }, [savedPort]);
   const enabled = config.remoteControl === true;
 
   const refresh = useCallback(async () => {
@@ -1548,20 +1702,25 @@ function RemoteControlSection({ config, disabled, running, onConfigure }: {
           />
           <Field hint="留 0 自动分配端口；配置 Tailscale 或隧道转发时可固定端口（如 8787）。" label="遥控端口">
             <input
-              defaultValue={String(config.remoteControlPort ?? 0)}
               disabled={disabled}
-              key={String(config.remoteControlPort ?? 0)}
               max={65535}
               min={0}
-              onBlur={(event) => {
-                const parsed = Number.parseInt(event.currentTarget.value, 10);
+              onBlur={() => {
+                const parsed = Number.parseInt(portText, 10);
                 const next = Number.isFinite(parsed) && parsed >= 0 && parsed <= 65535 ? parsed : 0;
-                if (next !== (config.remoteControlPort ?? 0)) onConfigure({ remoteControlPort: next });
+                setPortText(String(next));
+                if (next !== savedPort) {
+                  void onConfigure({ remoteControlPort: next }).then((ok) => {
+                    if (!ok) setPortText(String(savedPort));
+                  });
+                }
               }}
+              onChange={(event) => setPortText(event.currentTarget.value)}
               onKeyDown={(event) => {
                 if (event.key === "Enter") event.currentTarget.blur();
               }}
               type="number"
+              value={portText}
             />
           </Field>
           {running && info?.enabled && info.url ? (
@@ -1608,6 +1767,9 @@ function RemoteControlSection({ config, disabled, running, onConfigure }: {
 function VoiceModel({ onReady }: { onReady: () => void }) {
   const [state, setState] = useState<ModelState | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const onReadyRef = useRef(onReady);
+  onReadyRef.current = onReady;
+  const prevReadyRef = useRef(false);
   const refresh = useCallback(async () => {
     try {
       setState(await invoke<ModelState>("dictation_local_model_status"));
@@ -1618,6 +1780,13 @@ function VoiceModel({ onReady }: { onReady: () => void }) {
   useEffect(() => {
     void refresh();
   }, [refresh]);
+  useEffect(() => {
+    const ready = Boolean(state?.modelReady);
+    if (ready && !prevReadyRef.current) {
+      onReadyRef.current();
+    }
+    prevReadyRef.current = ready;
+  }, [state?.modelReady]);
   const downloading = state?.phase === "downloading";
   useEffect(() => {
     if (!downloading) return;
@@ -1630,7 +1799,6 @@ function VoiceModel({ onReady }: { onReady: () => void }) {
     try {
       const result = await invoke<CommandResult<ModelState>>("download_dictation_local_model");
       if (!isOk(result)) setError(result.message);
-      else onReady();
     } catch (cause) {
       setError(errorText(cause));
     }
@@ -1721,37 +1889,67 @@ function DesktopBehaviorSection({ config, disabled, onConfigure, onNotice }: {
   );
 }
 
-function SystemSettings({ status, busy, onConfigure, onAction, onNotice }: {
-  status: ClaudeStatus | null;
-  busy: string | null;
-  onConfigure: (patch: Partial<ClaudeConfig>) => void;
-  onAction: (action: ClaudeAction) => void;
-  onNotice: (text: string, tone?: "ok" | "error") => void;
+function CommittedTextField({ label, placeholder, savedValue, disabled, type = "text", onCommit }: {
+  label: string;
+  placeholder: string;
+  savedValue: string;
+  disabled: boolean;
+  type?: string;
+  onCommit: (next: string) => Promise<boolean>;
 }) {
-  if (!status) return <div className="cm-placeholder"><Loader2 className="cm-spin" /></div>;
-  const config = status.config;
-  const disabled = busy !== null || !status.supported;
-  const displayName = (config.displayName || "").trim() || "Local User";
-  const displayEmail = (config.email || "").trim() || "local@claude.local";
-  const displayPlan = (config.plan || "ultra").toUpperCase();
-
-  const textField = (key: "displayName" | "email", placeholder: string, label: string, type = "text") => (
+  const [value, setValue] = useState(savedValue);
+  useEffect(() => {
+    setValue(savedValue);
+  }, [savedValue]);
+  return (
     <Field label={label}>
       <input
-        defaultValue={config[key] ?? ""}
         disabled={disabled}
-        key={config[key] ?? ""}
-        onBlur={(event) => {
-          if (event.currentTarget.value !== (config[key] ?? "")) onConfigure({ [key]: event.currentTarget.value });
+        onBlur={() => {
+          if (value !== savedValue) {
+            void onCommit(value).then((ok) => {
+              if (!ok) setValue(savedValue);
+            });
+          }
         }}
+        onChange={(event) => setValue(event.currentTarget.value)}
         onKeyDown={(event) => {
           if (event.key === "Enter") event.currentTarget.blur();
         }}
         placeholder={placeholder}
         type={type}
+        value={value}
       />
     </Field>
   );
+}
+
+function SystemSettings({ status, statusError, busy, onConfigure, onAction, onNotice, onRetry }: {
+  status: ClaudeStatus | null;
+  statusError: string | null;
+  busy: string | null;
+  onConfigure: (patch: Partial<ClaudeConfig>) => Promise<boolean>;
+  onAction: (action: ClaudeAction) => void;
+  onNotice: (text: string, tone?: "ok" | "error") => void;
+  onRetry: () => void;
+}) {
+  if (!status) {
+    return statusError ? (
+      <div className="cm-placeholder">
+        <p className="cm-warn-text">读取设置失败：{statusError}</p>
+        <button className="cm-btn cm-btn-small" disabled={busy !== null} onClick={onRetry} type="button">
+          <RefreshCw />重试
+        </button>
+      </div>
+    ) : (
+      <div className="cm-placeholder"><Loader2 className="cm-spin" /></div>
+    );
+  }
+  const config = status.config;
+  const disabled = busy !== null || !status.supported;
+  const displayName = (config.displayName || "").trim() || "Local User";
+  const displayEmail = (config.email || "").trim() || "local@claude.local";
+  const displayPlan = (config.plan || "ultra").toUpperCase();
 
   return (
     <div className="cm-settings">
@@ -1820,7 +2018,13 @@ function SystemSettings({ status, busy, onConfigure, onAction, onNotice }: {
         </div>
       </section>
 
-      <StorageCleanupSection claudeRunning={status.claudeRunning} disabled={disabled} onNotice={onNotice} />
+      <StorageCleanupSection
+        claudeRunning={status.claudeRunning}
+        codeShareHome={config.codeShareHome ?? true}
+        disabled={disabled}
+        onNotice={onNotice}
+        threePMode={Boolean(config.threePMode)}
+      />
 
       <section className="cm-card">
         <span className="cm-card-label">模拟账号外观</span>
@@ -1833,8 +2037,21 @@ function SystemSettings({ status, busy, onConfigure, onAction, onNotice }: {
           <span className="cm-tag" data-tone="accent">{displayPlan}</span>
         </div>
         <div className="cm-form">
-          {textField("displayName", "Local User", "用户名")}
-          {textField("email", "local@claude.local", "邮箱", "email")}
+          <CommittedTextField
+            disabled={disabled}
+            label="用户名"
+            onCommit={(displayName) => onConfigure({ displayName })}
+            placeholder="Local User"
+            savedValue={config.displayName ?? ""}
+          />
+          <CommittedTextField
+            disabled={disabled}
+            label="邮箱"
+            onCommit={(email) => onConfigure({ email })}
+            placeholder="local@claude.local"
+            savedValue={config.email ?? ""}
+            type="email"
+          />
           <Field hint="只影响 Claude 界面内显示的套餐徽章与本地档位，下次启动生效。" label="套餐档位">
             <select disabled={disabled} onChange={(event) => onConfigure({ plan: event.currentTarget.value })} value={config.plan || "ultra"}>
               {["free", "pro", "max", "ultra"].map((plan) => (
@@ -1870,8 +2087,10 @@ function SystemSettings({ status, busy, onConfigure, onAction, onNotice }: {
   );
 }
 
-function StorageCleanupSection({ claudeRunning, disabled, onNotice }: {
+function StorageCleanupSection({ claudeRunning, threePMode, codeShareHome, disabled, onNotice }: {
   claudeRunning: boolean;
+  threePMode: boolean;
+  codeShareHome: boolean;
   disabled: boolean;
   onNotice: (text: string, tone?: "ok" | "error") => void;
 }) {
@@ -1879,27 +2098,37 @@ function StorageCleanupSection({ claudeRunning, disabled, onNotice }: {
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const [scanning, setScanning] = useState(false);
   const [cleaning, setCleaning] = useState(false);
+  const onNoticeRef = useRef(onNotice);
+  onNoticeRef.current = onNotice;
+  const claudeRunningRef = useRef(claudeRunning);
+  claudeRunningRef.current = claudeRunning;
+  const scanSeqRef = useRef(0);
+  const initializedSelectionRef = useRef(false);
 
   const runScan = useCallback(async () => {
+    const seq = ++scanSeqRef.current;
     setScanning(true);
     try {
       const res = await invoke<CommandResult<StorageReport>>("claude_local_storage_scan");
+      if (seq !== scanSeqRef.current) return;
       if (!isOk(res)) {
-        onNotice(res.message || "扫描存储失败", "error");
+        onNoticeRef.current(res.message || "扫描存储失败", "error");
         return;
       }
       setReport({ totalBytes: res.totalBytes, items: res.items });
-      setSelected(new Set(res.items.filter((item) => item.recommended && (!item.requiresStopped || !claudeRunning)).map((item) => item.id)));
+      setSelected((prev) => reconcileStorageSelection(res.items, prev, claudeRunningRef.current, initializedSelectionRef.current));
+      initializedSelectionRef.current = true;
     } catch (error) {
-      onNotice(String(error), "error");
+      if (seq !== scanSeqRef.current) return;
+      onNoticeRef.current(String(error), "error");
     } finally {
-      setScanning(false);
+      if (seq === scanSeqRef.current) setScanning(false);
     }
-  }, [claudeRunning, onNotice]);
+  }, []);
 
   useEffect(() => {
     void runScan();
-  }, [runScan]);
+  }, [runScan, threePMode, codeShareHome]);
 
   const toggleItem = (id: string) => {
     setSelected((prev) => {
@@ -1911,8 +2140,8 @@ function StorageCleanupSection({ claudeRunning, disabled, onNotice }: {
   };
 
   const selectedItems = useMemo(
-    () => (report?.items ?? []).filter((item) => selected.has(item.id)),
-    [report, selected],
+    () => selectableStorageItems(report?.items ?? [], selected, claudeRunning),
+    [report, selected, claudeRunning],
   );
   const selectedBytes = useMemo(
     () => selectedItems.reduce((sum, item) => sum + item.bytes, 0),

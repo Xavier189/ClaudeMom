@@ -1137,7 +1137,7 @@ button.cm-update-chip:hover { background: var(--cm-accent); color: #fff; }
   padding: 10px 12px;
   border-radius: var(--cm-radius);
   border: 1px solid var(--cm-line);
-  background: var(--cm-field);
+  background: var(--cm-recessed);
   cursor: pointer;
   transition: border-color 0.14s ease, background 0.14s ease;
 }
