@@ -3877,6 +3877,46 @@ fn strip_inherited_proxy(command: &mut Command) {
     }
 }
 
+/// 1P 完整功能模式启动 Claude Desktop 时的环境变量配置。
+/// 保持继承代理已被剥离（由 Desktop 从 `--proxy-server` 自动推导 `HTTPS_PROXY` 并维护 `NO_PROXY`），
+/// 显式补充本地 CA 证书让内置 Claude Code（ccd）通过 `https://api.anthropic.com` TLS 校验；
+/// 当未启用 `magpie-artifacts` 扩展时置空 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` 以覆盖
+/// 用户 `~/.claude/settings.json` 中的 `"1"`，使原生 `claude-artifacts` MCP 自动挂载且保留遥测关闭项。
+fn apply_one_p_launch_env(
+    command: &mut Command,
+    root: &Path,
+    port: u16,
+    token: &str,
+    extra_env: &[(String, String)],
+    remote_control: bool,
+    native_code_artifacts: bool,
+) {
+    command
+        .env("ANTHROPIC_BASE_URL", format!("http://127.0.0.1:{port}"))
+        .env("ANTHROPIC_API_KEY", token)
+        .env("ANTHROPIC_AUTH_TOKEN", token)
+        .env("NO_PROXY", "localhost,127.0.0.1")
+        .env("no_proxy", "localhost,127.0.0.1");
+    let ca_pem = root.join("ca").join("ca.pem");
+    if ca_pem.is_file() {
+        command.env("NODE_EXTRA_CA_CERTS", &ca_pem);
+    }
+    for (name, value) in extra_env {
+        command.env(name, value);
+    }
+    if remote_control {
+        for name in REMOTE_CONTROL_CONFLICTING_ENV_KEYS {
+            command.env_remove(name);
+        }
+    }
+    let has_explicit_nonessential = extra_env
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"));
+    if native_code_artifacts && (!has_explicit_nonessential || remote_control) {
+        command.env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "");
+    }
+}
+
 fn launch_original(
     source: &Path,
     root: &Path,
@@ -3931,21 +3971,16 @@ fn launch_original(
             remove_managed_egress_config_libraries(&sets)?;
         }
         apply_code_dir(&mut command, root, share_home, &home_dir().join(".claude"))?;
-        command
-            .args(local_launch_args(root, port, localization))
-            .env("ANTHROPIC_BASE_URL", format!("http://127.0.0.1:{port}"))
-            .env("ANTHROPIC_API_KEY", &upstream.token)
-            .env("ANTHROPIC_AUTH_TOKEN", &upstream.token)
-            .env("NO_PROXY", "localhost,127.0.0.1")
-            .env("no_proxy", "localhost,127.0.0.1");
-        for (name, value) in &upstream.extra_env {
-            command.env(name, value);
-        }
-        if remote_control {
-            for name in REMOTE_CONTROL_CONFLICTING_ENV_KEYS {
-                command.env_remove(name);
-            }
-        }
+        command.args(local_launch_args(root, port, localization));
+        apply_one_p_launch_env(
+            &mut command,
+            root,
+            port,
+            &upstream.token,
+            &upstream.extra_env,
+            remote_control,
+            !crate::extensions::is_enabled_in(root, "magpie-artifacts"),
+        );
     }
     spawn_detached(&mut command, source, "无法启动原版 Claude Desktop")?;
     Ok(())
@@ -6636,5 +6671,90 @@ RGvMS5OzZFvnFlekIHE6c+6QK9QtWD7P+PkIpRa1D01cb9SwsRHqGfs7o2UbaZxs\n\
             fs::read_to_string(home_claude.join("projects/p1/a.jsonl")).unwrap(),
             "hello\n"
         );
+    }
+
+    #[test]
+    fn apply_one_p_launch_env_sets_ca_and_unlocks_native_code_artifacts_when_magpie_disabled() {
+        let temp = tempfile::tempdir().unwrap();
+        let ca_dir = temp.path().join("ca");
+        fs::create_dir_all(&ca_dir).unwrap();
+        let ca_pem = ca_dir.join("ca.pem");
+        fs::write(&ca_pem, "-----BEGIN CERTIFICATE-----\ntest\n-----END CERTIFICATE-----\n").unwrap();
+
+        let env_map = |cmd: &Command| -> BTreeMap<String, Option<String>> {
+            cmd.get_envs()
+                .map(|(k, v)| {
+                    (
+                        k.to_string_lossy().into_owned(),
+                        v.map(|val| val.to_string_lossy().into_owned()),
+                    )
+                })
+                .collect()
+        };
+
+        // 1) magpie-artifacts 未启用：注入 NODE_EXTRA_CA_CERTS 且置空 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC
+        let mut native_cmd = Command::new("claude");
+        apply_one_p_launch_env(&mut native_cmd, temp.path(), 50088, "tok-1", &[], false, true);
+        let native_env = env_map(&native_cmd);
+        assert_eq!(
+            native_env.get("NODE_EXTRA_CA_CERTS").and_then(|v| v.as_deref()),
+            Some(ca_pem.to_str().unwrap())
+        );
+        assert_eq!(
+            native_env
+                .get("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")
+                .and_then(|v| v.as_deref()),
+            Some("")
+        );
+        // 不主动覆盖 HTTPS_PROXY，让 Desktop 通过 --proxy-server 推导代理与 NO_PROXY
+        assert!(!native_env.contains_key("HTTPS_PROXY"));
+
+        // 2) remote_control 同时开启时，空字符串覆写须留在 REMOTE_CONTROL_CONFLICTING_ENV_KEYS 清理之后
+        let mut rc_cmd = Command::new("claude");
+        apply_one_p_launch_env(
+            &mut rc_cmd,
+            temp.path(),
+            50088,
+            "tok-1",
+            &[("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(), "1".into())],
+            true,
+            true,
+        );
+        let rc_env = env_map(&rc_cmd);
+        assert_eq!(
+            rc_env
+                .get("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")
+                .and_then(|v| v.as_deref()),
+            Some("")
+        );
+
+        // 3) 非 remote_control 且 extra_env 显式指定时尊重用户显式覆盖
+        let mut explicit_cmd = Command::new("claude");
+        apply_one_p_launch_env(
+            &mut explicit_cmd,
+            temp.path(),
+            50088,
+            "tok-1",
+            &[("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(), "1".into())],
+            false,
+            true,
+        );
+        let explicit_env = env_map(&explicit_cmd);
+        assert_eq!(
+            explicit_env
+                .get("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")
+                .and_then(|v| v.as_deref()),
+            Some("1")
+        );
+
+        // 4) magpie-artifacts 已启用时仍补 NODE_EXTRA_CA_CERTS，但不强行置空 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC
+        let mut magpie_cmd = Command::new("claude");
+        apply_one_p_launch_env(&mut magpie_cmd, temp.path(), 50088, "tok-1", &[], false, false);
+        let magpie_env = env_map(&magpie_cmd);
+        assert_eq!(
+            magpie_env.get("NODE_EXTRA_CA_CERTS").and_then(|v| v.as_deref()),
+            Some(ca_pem.to_str().unwrap())
+        );
+        assert!(!magpie_env.contains_key("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"));
     }
 }

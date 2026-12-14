@@ -3645,6 +3645,14 @@ test("Artifacts proxy enforces MCP origin/subdomain auth, raw preview isolation,
   });
   assert.equal(fromForeignOrigin.status, 403);
 
+  // Streamable HTTP MCP 探测：GET /api/artifacts/mcp 应返回 405 + Allow: POST（避免被客户端误当 SSE 长连接挂起）
+  const getMcpApi = await request(service, "/api/artifacts/mcp", { host: "api.anthropic.com" });
+  assert.equal(getMcpApi.status, 405);
+  assert.equal(getMcpApi.headers.allow, "POST");
+  const getMcpWeb = await request(service, "/api/artifacts/mcp", { host: "claude.ai" });
+  assert.equal(getMcpWeb.status, 405);
+  assert.equal(getMcpWeb.headers.allow, "POST");
+
   // 主站同源调 MCP -> 200 创建 + 发布作品
   const created = await request(service, "/api/artifacts/mcp", {
     host: "claude.ai",

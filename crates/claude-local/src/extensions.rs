@@ -705,6 +705,11 @@ pub fn enabled_assets() -> Vec<PageAsset> {
     enabled_assets_in(&crate::backend::root_dir())
 }
 
+/// 检查给定扩展在指定状态下是否处于启用状态。
+pub fn is_enabled_in(root: &Path, id: &str) -> bool {
+    read_enabled(root).contains(id)
+}
+
 fn enabled_assets_in(root: &Path) -> Vec<PageAsset> {
     let builtin = builtin_manifests();
     let mut assets = Vec::new();
@@ -1139,5 +1144,16 @@ mod tests {
         assert!(!root.path().join("escaped.js").exists());
         let none = write_zip("none.zip", &[("readme.txt", "x")]);
         assert!(import_in(root.path(), &none).is_err());
+    }
+
+    #[test]
+    fn is_enabled_in_reflects_saved_toggles() {
+        let root = tempfile::tempdir().unwrap();
+        // 默认未写入 extensions.json 时内置扩展未自动启用（以 read_enabled 为准）
+        assert!(!is_enabled_in(root.path(), "magpie-artifacts"));
+        set_enabled_in(root.path(), "magpie-artifacts", true).unwrap();
+        assert!(is_enabled_in(root.path(), "magpie-artifacts"));
+        set_enabled_in(root.path(), "magpie-artifacts", false).unwrap();
+        assert!(!is_enabled_in(root.path(), "magpie-artifacts"));
     }
 }
