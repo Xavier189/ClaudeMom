@@ -425,12 +425,7 @@ pub(crate) fn refresh_page_plan_in(root: &Path, host: &[HostPagePackage]) -> Res
         return Ok(false);
     }
     crate::private_dir(root)?;
-    crate::fsutil::atomic_write(&path, &body)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-    }
+    crate::fsutil::atomic_write_private(&path, &body)?;
     Ok(true)
 }
 

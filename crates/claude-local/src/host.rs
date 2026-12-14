@@ -42,6 +42,19 @@ impl Upstream {
     pub fn ready(&self) -> bool {
         !self.root.trim().is_empty() && !self.default_model.trim().is_empty()
     }
+
+    pub fn fingerprint(&self) -> Value {
+        serde_json::json!({
+            "root": self.root,
+            "apiFormat": self.api_format,
+            "token": sha_hex(&self.token),
+            "model": self.default_model,
+            "small": self.small_model,
+            "models": self.models,
+            "windows": self.model_windows,
+            "window": self.default_window,
+        })
+    }
 }
 
 pub trait Host: Send + Sync {
@@ -63,19 +76,15 @@ pub trait Host: Send + Sync {
     /// 参与配置指纹的上游状态：变了就要重启本地服务。默认用预览上游（失败时为空）。
     fn upstream_fingerprint(&self, config: &ClaudeLocalSettings) -> Value {
         self.preview_upstream(config)
-            .map(|upstream| {
-                serde_json::json!({
-                    "root": upstream.root,
-                    "apiFormat": upstream.api_format,
-                    "token": sha_hex(&upstream.token),
-                    "model": upstream.default_model,
-                    "small": upstream.small_model,
-                    "models": upstream.models,
-                    "windows": upstream.model_windows,
-                    "window": upstream.default_window,
-                })
-            })
+            .map(|upstream| upstream.fingerprint())
             .unwrap_or(Value::Null)
+    }
+
+    /// 状态轮询时一次读取预览上游与指纹（避免同一轮 status() 重复读盘两次）。
+    fn status_preview_and_fingerprint(&self, config: &ClaudeLocalSettings) -> (Result<Upstream>, Value) {
+        let preview = self.preview_upstream(config);
+        let fingerprint = self.upstream_fingerprint(config);
+        (preview, fingerprint)
     }
 
     /// 设置里没写时，Code 页签是否和命令行共用 `~/.claude`（见 [`ClaudeLocalSettings::code_share_home`]）。

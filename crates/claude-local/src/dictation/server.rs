@@ -90,13 +90,8 @@ fn write_receipt(path: &Path, port: u16, token: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    crate::fsutil::atomic_write(path, &body)?;
     // 本地兼容服务只认仅本人可读写的凭据。
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    }
+    crate::fsutil::atomic_write_private(path, &body)?;
     Ok(())
 }
 

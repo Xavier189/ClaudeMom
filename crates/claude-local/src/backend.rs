@@ -372,31 +372,42 @@ fn apply_code_dir(command: &mut Command, root: &Path, share_home: bool, home_cla
 }
 
 /// 把一个配置目录 `projects/` 下的会话记录补进另一个（只补缺的文件，已有目录的权限不动）。
-fn merge_projects(from_config: &Path, to_config: &Path) {
+/// 供 storage 清理前兜底无损抢救独立目录中的未合并记录。
+pub(crate) fn merge_projects_checked(from_config: &Path, to_config: &Path) -> Result<()> {
     let from = from_config.join("projects");
     let to = to_config.join("projects");
     if from_config == to_config {
-        return;
+        return Ok(());
     }
     // 独立目录模式下 `projects/` 可能是指向 `~/.claude/projects` 的软链；切回共享模式时必须跳过软链及同一目录，
     // 避免每次启动对 `~/.claude/projects` 自己递归遍历数百个会话文件。
     if fs::symlink_metadata(&from).is_ok_and(|meta| meta.file_type().is_symlink()) {
-        return;
+        return Ok(());
     }
     if !from.is_dir() {
-        return;
+        return Ok(());
     }
     if let (Ok(cf), Ok(ct)) = (fs::canonicalize(&from), fs::canonicalize(&to))
         && cf == ct
     {
-        return;
+        return Ok(());
     }
-    if let Err(error) = copy_missing_keep_existing(&from, &to) {
+    copy_missing_keep_existing(&from, &to)
+}
+
+fn merge_projects(from_config: &Path, to_config: &Path) {
+    if let Err(error) = merge_projects_checked(from_config, to_config) {
         let _ = crate::host::diagnostic(
             "claude_local.merge_projects_failed",
             serde_json::json!({ "message": format!("{error:#}") }),
         );
     }
+}
+
+pub(crate) fn try_lock_operation() -> Result<std::sync::MutexGuard<'static, ()>> {
+    OPERATION
+        .try_lock()
+        .map_err(|_| anyhow::anyhow!("另一项 Claude 本地服务操作正在进行"))
 }
 
 fn copy_missing_keep_existing(from: &Path, to: &Path) -> Result<()> {
@@ -463,8 +474,7 @@ fn private_file(path: &Path) -> Result<File> {
 }
 
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    private_file(path)?.write_all(bytes)?;
-    Ok(())
+    crate::fsutil::atomic_write_private(path, bytes)
 }
 
 // ── 真实 profile 的 1p/3p 切换 ─────────────────────────────────
@@ -1009,6 +1019,36 @@ fn apply_real_profile(sets: &[ProfileSet], root: &Path, mode: &str) -> Result<()
     Ok(())
 }
 
+fn restore_config_library_backup(backup: &Path, target: &Path, root: &Path) -> Result<()> {
+    if !backup.exists() {
+        return Ok(());
+    }
+    if target.exists() {
+        if is_managed_egress_config_library(target) || is_managed_gateway_library(target) {
+            fs::remove_dir_all(target)
+                .with_context(|| format!("无法清理临时 {}", target.display()))?;
+        } else {
+            let archive = root.join("backups");
+            private_dir(&archive)?;
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|elapsed| elapsed.as_millis())
+                .unwrap_or_default();
+            let mut archived = archive.join(format!("configLibrary-conflict-{stamp}"));
+            for index in 1.. {
+                if !archived.exists() {
+                    break;
+                }
+                archived = archive.join(format!("configLibrary-conflict-{stamp}-{index}"));
+            }
+            fs::rename(target, &archived)
+                .with_context(|| format!("无法归档冲突的 {}", target.display()))?;
+        }
+    }
+    fs::rename(backup, target).with_context(|| format!("无法恢复 {}", target.display()))?;
+    Ok(())
+}
+
 fn restore_real_profile(sets: &[ProfileSet], root: &Path) -> Result<()> {
     remove_managed_egress_config_libraries(sets)?;
     // 本程序写的第三方模式配置先删掉，原来的 configLibrary 才能放回原处。
@@ -1025,6 +1065,9 @@ fn restore_real_profile(sets: &[ProfileSet], root: &Path) -> Result<()> {
             let config_path = PathBuf::from(path);
             if !config_path.exists() {
                 continue;
+            }
+            if fs::symlink_metadata(&config_path).is_ok_and(|m| m.file_type().is_symlink()) {
+                bail!("Claude 配置不能是符号链接: {}", config_path.display());
             }
             let mut config: Value = serde_json::from_slice(&fs::read(&config_path)?)?;
             let obj = match config.as_object_mut() {
@@ -1044,22 +1087,20 @@ fn restore_real_profile(sets: &[ProfileSet], root: &Path) -> Result<()> {
     }
     if let Some(list) = state["configLibraryBackups"].as_array() {
         for entry in list {
-            let backup = PathBuf::from(entry["backup"].as_str().unwrap_or_default());
-            let target = PathBuf::from(entry["target"].as_str().unwrap_or_default());
-            if backup.exists() && !target.exists() {
-                fs::rename(&backup, &target)
-                    .with_context(|| format!("无法恢复 {}", target.display()))?;
+            let backup_str = entry["backup"].as_str().unwrap_or_default();
+            let target_str = entry["target"].as_str().unwrap_or_default();
+            if backup_str.is_empty() || target_str.is_empty() {
+                continue;
             }
+            restore_config_library_backup(Path::new(backup_str), Path::new(target_str), root)?;
         }
     } else if state["configLibraryMoved"].as_bool() == Some(true) {
         // 旧格式（只记了主集合的一份备份）也要能读回。
-        let backup = PathBuf::from(state["configLibraryBackup"].as_str().unwrap_or(""));
+        let backup_str = state["configLibraryBackup"].as_str().unwrap_or("");
         if let Some(target) = sets.first().map(|set| set.three_p.join("configLibrary"))
-            && backup.exists()
-            && !target.exists()
+            && !backup_str.is_empty()
         {
-            fs::rename(&backup, &target)
-                .with_context(|| format!("无法恢复 {}", target.display()))?;
+            restore_config_library_backup(Path::new(backup_str), &target, root)?;
         }
     }
     fs::remove_file(&state_path).ok();
@@ -1151,7 +1192,8 @@ fn remove_unlisted(dir: &Path, keep: &std::collections::HashSet<PathBuf>) {
     }
 }
 
-// 这些探测命令只输出短状态；所有等待均有上限，避免系统工具卡住管理器。
+// 这些探测命令只输出短状态；后台线程边读边排空 stdout 管道（防输出 >64KB 写满内核缓冲区死锁），
+// 并设置等待上限，避免系统工具卡住管理器。
 fn probe(command: &mut Command, timeout: Duration) -> Result<(bool, Vec<u8>)> {
     let mut child = command
         .stdin(Stdio::null())
@@ -1159,18 +1201,26 @@ fn probe(command: &mut Command, timeout: Duration) -> Result<(bool, Vec<u8>)> {
         .stderr(Stdio::null())
         .spawn()
         .context("无法运行 Claude 本地服务检查")?;
+    let reader = child.stdout.take().map(|mut stdout| {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = stdout.by_ref().take(64 * 1024).read_to_end(&mut bytes);
+            let _ = std::io::copy(&mut stdout, &mut std::io::sink());
+            bytes
+        })
+    });
     let deadline = Instant::now() + timeout;
     loop {
         if let Some(status) = child.try_wait()? {
-            let mut bytes = Vec::new();
-            if let Some(stdout) = child.stdout.take() {
-                stdout.take(64 * 1024).read_to_end(&mut bytes)?;
-            }
+            let bytes = reader
+                .and_then(|handle| handle.join().ok())
+                .unwrap_or_default();
             return Ok((status.success(), bytes));
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
+            drop(reader);
             bail!("Claude 本地服务检查超时");
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -1194,15 +1244,30 @@ fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
     command
 }
 
-static NODE_RUNTIME_CACHE: Mutex<Option<(PathBuf, Option<std::time::SystemTime>)>> = Mutex::new(None);
+type NodeEnvKey = (
+    Option<std::ffi::OsString>,
+    Option<std::ffi::OsString>,
+    Option<std::ffi::OsString>,
+);
+static NODE_RUNTIME_CACHE: Mutex<Option<(NodeEnvKey, PathBuf, Option<std::time::SystemTime>)>> = Mutex::new(None);
+
+fn node_env_key() -> NodeEnvKey {
+    (
+        std::env::var_os("CLAUDE_LOCAL_NODE"),
+        std::env::var_os("CODEX_PLUS_NODE"),
+        std::env::var_os("PATH"),
+    )
+}
 
 /// 第一个能跑本地服务的 Node（要有全局 `fetch` 和 `WebSocket`，即 Node 22+）。
 /// 逐个检查：系统里装的 Node 太旧时，退回下一个候选，而不是直接报「找不到 Node」。
-/// 探测结果按进程级路径 + mtime 缓存，避免每次启动/恢复都冷起一次 node 子进程。
+/// 探测结果按进程级环境变量 + 路径 + mtime 缓存，避免每次启动/恢复都冷起一次 node 子进程。
 fn node_runtime() -> Option<PathBuf> {
+    let env_key = node_env_key();
     {
         let cache = NODE_RUNTIME_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((cached_path, cached_mtime)) = cache.as_ref()
+        if let Some((cached_env, cached_path, cached_mtime)) = cache.as_ref()
+            && *cached_env == env_key
             && let Ok(meta) = fs::metadata(cached_path)
             && meta.is_file()
             && meta.modified().ok() == *cached_mtime
@@ -1223,7 +1288,7 @@ fn node_runtime() -> Option<PathBuf> {
     if let Some(ref path) = found {
         let mtime = fs::metadata(path).ok().and_then(|m| m.modified().ok());
         let mut cache = NODE_RUNTIME_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-        *cache = Some((path.clone(), mtime));
+        *cache = Some((env_key, path.clone(), mtime));
     }
     found
 }
@@ -1470,12 +1535,30 @@ pub fn desktop_process_listing() -> Result<String> {
     claude_processes()
 }
 
+fn file_fingerprint(path: &Path) -> Option<(u64, u128)> {
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some((meta.len(), modified))
+}
+
 #[cfg(target_os = "macos")]
 fn version(source: &Path) -> String {
     if !source.is_dir() {
         return String::new();
     }
-    probe(
+    static CACHE: OnceLock<Mutex<(PathBuf, Option<(u64, u128)>, String)>> = OnceLock::new();
+    let plist_fp = file_fingerprint(&source.join("Contents/Info.plist"));
+    let cache = CACHE.get_or_init(|| Mutex::new((PathBuf::new(), None, String::new())));
+    let mut slot = cache.lock().unwrap_or_else(|error| error.into_inner());
+    if slot.0 == source && slot.1 == plist_fp && !slot.2.is_empty() {
+        return slot.2.clone();
+    }
+    let resolved = probe(
         Command::new("/usr/bin/defaults")
             .arg("read")
             .arg(source.join("Contents/Info"))
@@ -1485,7 +1568,11 @@ fn version(source: &Path) -> String {
     .ok()
     .filter(|(success, _)| *success)
     .map(|(_, bytes)| String::from_utf8_lossy(&bytes).trim().to_string())
-    .unwrap_or_default()
+    .unwrap_or_default();
+    if !resolved.is_empty() {
+        *slot = (source.to_path_buf(), plist_fp, resolved.clone());
+    }
+    resolved
 }
 
 /// Windows 版本号走 PowerShell 读 ProductVersion（冷启动慢），
@@ -1575,10 +1662,23 @@ fn ca_trusted_machine(root: &Path) -> bool {
     .is_ok_and(|(success, _)| success)
 }
 
-/// `cowork`：还要求 Cowork 虚拟机也能信任这枚 CA（只有 macOS 用到）。Claude 只把钥匙串里
-/// 按基本 X.509 策略受信的证书装进虚拟机，旧版只按 SSL 策略信任的条目传不进去。
-/// Windows 的虚拟机读本机根证书，另见 `ca_trusted_machine`。
-fn ca_trusted(root: &Path, cowork: bool) -> bool {
+#[cfg(target_os = "macos")]
+type CaTrustCacheKey = (PathBuf, bool, Option<(u64, u128)>, Option<(u64, u128)>);
+#[cfg(target_os = "macos")]
+static CA_TRUST_CACHE: Mutex<Option<(CaTrustCacheKey, bool, Instant)>> = Mutex::new(None);
+#[cfg(target_os = "macos")]
+const CA_TRUST_TTL_TRUSTED: Duration = Duration::from_secs(45);
+#[cfg(target_os = "macos")]
+const CA_TRUST_TTL_UNTRUSTED: Duration = Duration::from_secs(5);
+
+fn invalidate_ca_trust_cache() {
+    #[cfg(target_os = "macos")]
+    {
+        *CA_TRUST_CACHE.lock().unwrap_or_else(|error| error.into_inner()) = None;
+    }
+}
+
+fn ca_trusted_uncached(root: &Path, cowork: bool) -> bool {
     if !ca_ready(root) {
         return false;
     }
@@ -1606,6 +1706,39 @@ fn ca_trusted(root: &Path, cowork: bool) -> bool {
     false
 }
 
+/// `cowork`：还要求 Cowork 虚拟机也能信任这枚 CA（只有 macOS 用到）。Claude 只把钥匙串里
+/// 按基本 X.509 策略受信的证书装进虚拟机，旧版只按 SSL 策略信任的条目传不进去。
+/// Windows 的虚拟机读本机根证书，另见 `ca_trusted_machine`。
+fn ca_trusted(root: &Path, cowork: bool) -> bool {
+    if !ca_ready(root) {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let key: CaTrustCacheKey = (
+            root.to_path_buf(),
+            cowork,
+            file_fingerprint(&root.join("ca/ca.pem")),
+            file_fingerprint(&root.join("ca/server.crt")),
+        );
+        {
+            let cache = CA_TRUST_CACHE.lock().unwrap_or_else(|error| error.into_inner());
+            if let Some((cached_key, cached_val, cached_at)) = cache.as_ref() {
+                let ttl = if *cached_val { CA_TRUST_TTL_TRUSTED } else { CA_TRUST_TTL_UNTRUSTED };
+                if *cached_key == key && cached_at.elapsed() < ttl {
+                    return *cached_val;
+                }
+            }
+        }
+        let trusted = ca_trusted_uncached(root, cowork);
+        let mut cache = CA_TRUST_CACHE.lock().unwrap_or_else(|error| error.into_inner());
+        *cache = Some((key, trusted, Instant::now()));
+        return trusted;
+    }
+    #[cfg(not(target_os = "macos"))]
+    ca_trusted_uncached(root, cowork)
+}
+
 #[cfg(windows)]
 fn trust_ca_machine(root: &Path) -> Result<()> {
     if ca_trusted_machine(root) {
@@ -1631,6 +1764,7 @@ fn prepare_ca(root: &Path) -> Result<()> {
     if ca_ready(root) {
         return Ok(());
     }
+    invalidate_ca_trust_cache();
     let ca = root.join("ca");
     private_dir(&ca)?;
     generate_ca(&ca, host().ca_name())
@@ -1713,7 +1847,8 @@ fn trust_ca(root: &Path) -> Result<()> {
         platform_supported(),
         "本地证书信任目前仅支持 macOS 和 Windows"
     );
-    if ca_trusted(root, true) {
+    invalidate_ca_trust_cache();
+    if ca_trusted_uncached(root, true) {
         return Ok(());
     }
     // basic：Cowork 虚拟机要的，见 `ca_trusted`。
@@ -1735,7 +1870,8 @@ fn trust_ca(root: &Path) -> Result<()> {
         Duration::from_secs(120),
         "本地证书尚未信任，请在 Windows 弹出的安全警告中点击“是”后重试",
     )?;
-    ensure!(ca_trusted(root, true), "本地证书信任未生效，请重新检查系统授权");
+    invalidate_ca_trust_cache();
+    ensure!(ca_trusted_uncached(root, true), "本地证书信任未生效，请重新检查系统授权");
     Ok(())
 }
 
@@ -1773,15 +1909,28 @@ fn untrust_ca(root: &Path) -> Result<()> {
     }
     #[cfg(target_os = "macos")]
     {
+        invalidate_ca_trust_cache();
+        // trust_ca 安装在当前用户 login.keychain-db（非 -d 系统管理员信任库），先按用户域移除；
+        // 若历史旧版安装在系统管理员信任库仍残留信任，再兜底尝试 -d。
         let _ = Command::new("/usr/bin/security")
-            .args(["remove-trusted-cert", "-d"])
+            .args(["remove-trusted-cert"])
             .arg(&cert)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
+        if ca_trusted_uncached(root, false) {
+            let _ = Command::new("/usr/bin/security")
+                .args(["remove-trusted-cert", "-d"])
+                .arg(&cert)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        invalidate_ca_trust_cache();
         ensure!(
-            !ca_trusted(root, false),
-            "本地证书仍在信任列表中，请在“钥匙串访问”里删除 Codex++ Local CA"
+            !ca_trusted_uncached(root, false),
+            "本地证书仍在信任列表中，请在“钥匙串访问”里删除 {}",
+            host().ca_name()
         );
     }
     // certutil -delstore 同样会弹确认框，给足用户点确认的时间。
@@ -1972,6 +2121,9 @@ pub fn resume_attached_proxy() -> Result<Option<u16>> {
     if !platform_supported() {
         return Ok(None);
     }
+    let Ok(_guard) = OPERATION.try_lock() else {
+        return Ok(None);
+    };
     let config = host().load_config()?;
     let root = root_dir();
     let Some(port) = resume_port(
@@ -2050,7 +2202,7 @@ pub fn remote_info() -> Result<Value> {
             return Ok(json!({ "enabled": false, "running": false }));
         };
         if runtime.child.try_wait().ok().flatten().is_some() {
-            slot.take();
+            // 不在此处 slot.take()，保留已退出记录给 status() 里的 recover_exited_proxy() 完成单次原端口自恢复。
             return Ok(json!({ "enabled": false, "running": false }));
         }
         (runtime.port, runtime.gateway_token.clone())
@@ -2161,7 +2313,8 @@ pub fn status() -> Result<ClaudeLocalStatus> {
     let previous_launch = fs::read(root.join("launch.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-    let current_hash = config_hash(&config);
+    let (preview, upstream_fp) = host().status_preview_and_fingerprint(&config);
+    let current_hash = hash_with_desktop(&config, upstream_fp, desktop_fingerprint());
     let changed_since_launch = previous_launch
         .as_ref()
         .and_then(|value| value.get("configHash"))
@@ -2173,7 +2326,6 @@ pub fn status() -> Result<ClaudeLocalStatus> {
             .is_some_and(|(_, _, hash, _)| hash != &current_hash)
         || (!config.enabled && local_process)
         || (claude_running && changed_since_launch);
-    let preview = host().preview_upstream(&config);
     let (models, hidden_models, context_window, upstream_problem) = match &preview {
         Ok(upstream) => (
             upstream.models.clone(),
@@ -2300,6 +2452,9 @@ fn collect_dictation_patched_keys(cache: &Path) -> Vec<String> {
 }
 
 fn dictation_ready_stamp_matches(root: &Path, cache: &Path, desktop_fp: Option<(u64, u128)>) -> bool {
+    let Some((fp_len, fp_mtime)) = desktop_fp else {
+        return false;
+    };
     let warning = fs::read_to_string(root.join("compatibility-warning.txt")).unwrap_or_default();
     if !warning.trim().is_empty() {
         return false;
@@ -2313,37 +2468,64 @@ fn dictation_ready_stamp_matches(root: &Path, cache: &Path, desktop_fp: Option<(
     if stamp["assetsDigest"].as_str() != Some(assets_digest()) {
         return false;
     }
-    let expected_fp = desktop_fp.map(|(len, mtime)| format!("{len}:{mtime}"));
-    if stamp["desktopFingerprint"].as_str() != expected_fp.as_deref() {
+    let expected_fp = format!("{fp_len}:{fp_mtime}");
+    if stamp["desktopFingerprint"].as_str() != Some(expected_fp.as_str()) {
         return false;
     }
-    let Some(keys) = stamp["patchedKeys"].as_array() else {
+    let Some(entries) = stamp["patchedEntries"].as_array() else {
         return false;
     };
-    if keys.is_empty() {
+    if entries.is_empty() {
         return false;
     }
-    keys.iter().all(|item| {
-        let Some(key) = item.as_str() else {
+    entries.iter().all(|item| {
+        let Some(key) = item["key"].as_str() else {
             return false;
         };
-        let patched_exists = fs::metadata(cache.join(key)).is_ok_and(|m| m.is_file() && m.len() > 0);
+        let Some(expected_body) = item["bodyFp"].as_str() else {
+            return false;
+        };
+        let Some(expected_meta) = item["metaFp"].as_str() else {
+            return false;
+        };
+        let body_matches = file_fingerprint(&cache.join(key))
+            .is_some_and(|(len, mtime)| len > 0 && format!("{len}:{mtime}") == expected_body);
+        let meta_matches = file_fingerprint(&cache.join(format!("{key}.json")))
+            .is_some_and(|(len, mtime)| len > 0 && format!("{len}:{mtime}") == expected_meta);
         let backup_exists = DICTATION_BACKUP_DIRS
             .iter()
             .any(|dir| cache.join(dir).join(key).is_file());
-        patched_exists && backup_exists
+        body_matches && meta_matches && backup_exists
     })
 }
 
 fn write_dictation_ready_stamp(root: &Path, cache: &Path, desktop_fp: Option<(u64, u128)>) {
+    let Some((fp_len, fp_mtime)) = desktop_fp else {
+        return;
+    };
     let keys = collect_dictation_patched_keys(cache);
     if keys.is_empty() {
         return;
     }
+    let mut entries = Vec::with_capacity(keys.len());
+    for key in &keys {
+        let Some((body_len, body_mtime)) = file_fingerprint(&cache.join(key)) else {
+            return;
+        };
+        let Some((meta_len, meta_mtime)) = file_fingerprint(&cache.join(format!("{key}.json"))) else {
+            return;
+        };
+        entries.push(json!({
+            "key": key,
+            "bodyFp": format!("{body_len}:{body_mtime}"),
+            "metaFp": format!("{meta_len}:{meta_mtime}"),
+        }));
+    }
     let payload = json!({
         "assetsDigest": assets_digest(),
-        "desktopFingerprint": desktop_fp.map(|(len, mtime)| format!("{len}:{mtime}")),
+        "desktopFingerprint": format!("{fp_len}:{fp_mtime}"),
         "patchedKeys": keys,
+        "patchedEntries": entries,
     });
     if let Ok(bytes) = serde_json::to_vec(&payload) {
         let _ = write_private(&root.join(DICTATION_READY_STAMP_FILE), &bytes);
@@ -3530,11 +3712,18 @@ fn write_model_compact_windows(code_dir: &Path, windows: &BTreeMap<String, u64>)
         return Ok(());
     }
     let path = code_dir.join("settings.json");
-    let mut settings: Value = fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .filter(Value::is_object)
-        .unwrap_or_else(|| json!({}));
+    let mut settings: Value = match fs::read(&path) {
+        Ok(bytes) => {
+            let parsed: Value = serde_json::from_slice(&bytes)
+                .with_context(|| format!("{} 不是有效 JSON，跳过写入模型窗口以防覆盖用户配置", path.display()))?;
+            if !parsed.is_object() {
+                return Ok(());
+            }
+            parsed
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(error) => return Err(error).with_context(|| format!("无法读取 {}", path.display())),
+    };
     let Some(object) = settings.as_object_mut() else {
         return Ok(());
     };
@@ -4129,10 +4318,16 @@ pub fn try_takeover_unmanaged_desktop(ignored_pids: &[u32]) -> Result<TakeoverOu
             });
         }
     }
-    if !config.three_p_mode && !ca_trusted(&root, config.cowork) {
+    if !config.three_p_mode && !ca_trusted_uncached(&root, config.cowork) {
         return Ok(TakeoverOutcome::NotReady {
             pids,
             reason: "本地证书尚未信任".into(),
+        });
+    }
+    if config.voice_input && !host().dictation_ready(&config) {
+        return Ok(TakeoverOutcome::NotReady {
+            pids,
+            reason: "本地听写尚未就绪，跳过接管避免中断当前 Claude 会话".into(),
         });
     }
 
@@ -4243,7 +4438,7 @@ fn launch_claude_under_lock(
             prepare_ca(root)?;
             // 第三方模式下 Claude 不经代理、不解密 HTTPS，证书用不上。
             ensure!(
-                config.three_p_mode || ca_trusted(root, config.cowork),
+                config.three_p_mode || ca_trusted_uncached(root, config.cowork),
                 "请先点击“信任本地证书”，完成系统授权后再启动"
             );
             node_runtime().context("未找到支持 fetch 和 WebSocket 的 Node.js")
@@ -6354,22 +6549,75 @@ RGvMS5OzZFvnFlekIHE6c+6QK9QtWD7P+PkIpRa1D01cb9SwsRHqGfs7o2UbaZxs\n\
         assert!(proxy.is_file());
         assert!(assets_stamp_matches(temp.path()));
 
-        // 听写就绪标记校验：存在补丁与备份且无告警时命中，版本变化或补丁缺失时失效
+        // 听写就绪标记校验：存在补丁、.json 元数据与备份且无告警时命中；版本变化、补丁被改写或 .json 缺失时失效
         let cache = temp.path().join(".cache");
         fs::create_dir_all(cache.join(".dictation-drain-backup")).unwrap();
         fs::create_dir_all(cache.join(".dictation-start-backup")).unwrap();
         fs::write(cache.join(".dictation-drain-backup/key1"), b"orig1").unwrap();
         fs::write(cache.join(".dictation-start-backup/key2"), b"orig2").unwrap();
         fs::write(cache.join("key1"), b"patched1").unwrap();
+        fs::write(cache.join("key1.json"), b"{}").unwrap();
         fs::write(cache.join("key2"), b"patched2").unwrap();
+        fs::write(cache.join("key2.json"), b"{}").unwrap();
         write_private(&temp.path().join("compatibility-warning.txt"), b"").unwrap();
 
+        // desktop_fp 为 None 时绝不命中快路径
+        assert!(!dictation_ready_stamp_matches(temp.path(), &cache, None));
         let fp = Some((1000u64, 12345u128));
         write_dictation_ready_stamp(temp.path(), &cache, fp);
         assert!(dictation_ready_stamp_matches(temp.path(), &cache, fp));
         assert!(!dictation_ready_stamp_matches(temp.path(), &cache, Some((1001, 12345))));
-        fs::remove_file(cache.join("key1")).unwrap();
+        // .json 丢失或正文被改写必须失效
+        fs::write(cache.join("key2"), b"overwritten-by-upstream").unwrap();
         assert!(!dictation_ready_stamp_matches(temp.path(), &cache, fp));
+        write_dictation_ready_stamp(temp.path(), &cache, fp);
+        assert!(dictation_ready_stamp_matches(temp.path(), &cache, fp));
+        fs::remove_file(cache.join("key1.json")).unwrap();
+        assert!(!dictation_ready_stamp_matches(temp.path(), &cache, fp));
+    }
+
+    #[test]
+    fn write_model_compact_windows_refuses_to_clobber_corrupt_settings() {
+        let temp = tempfile::tempdir().unwrap();
+        let settings_path = temp.path().join("settings.json");
+        fs::write(&settings_path, "{ invalid json").unwrap();
+        let mut windows = BTreeMap::new();
+        windows.insert("claude-opus-4-6".to_string(), 500_000u64);
+        assert!(write_model_compact_windows(temp.path(), &windows).is_err());
+        assert_eq!(fs::read_to_string(&settings_path).unwrap(), "{ invalid json");
+    }
+
+    #[test]
+    fn restore_config_library_backup_archives_conflicting_target_instead_of_orphaning_backup() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("state");
+        let three_p = temp.path().join("Claude-3p");
+        let backup = three_p.join(CONFIG_LIBRARY_BACKUP);
+        let target = three_p.join("configLibrary");
+        fs::create_dir_all(&backup).unwrap();
+        fs::create_dir_all(&target).unwrap();
+        fs::write(backup.join("orig.json"), "original").unwrap();
+        fs::write(target.join("recreated.json"), "recreated").unwrap();
+
+        restore_config_library_backup(&backup, &target, &root).unwrap();
+        assert!(!backup.exists());
+        assert_eq!(fs::read_to_string(target.join("orig.json")).unwrap(), "original");
+        let conflicts: Vec<_> = fs::read_dir(root.join("backups")).unwrap().flatten().collect();
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(
+            fs::read_to_string(conflicts[0].path().join("recreated.json")).unwrap(),
+            "recreated"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_drains_large_stdout_without_deadlocking() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "dd if=/dev/zero bs=1024 count=256 2>/dev/null | tr '\\0' 'a'"]);
+        let (ok, bytes) = probe(&mut cmd, Duration::from_secs(5)).unwrap();
+        assert!(ok);
+        assert_eq!(bytes.len(), 64 * 1024);
     }
 
     #[cfg(unix)]

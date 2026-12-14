@@ -1,19 +1,35 @@
 //! 文件小工具：原子写入（与 Codex++ 的 settings::atomic_write 同一实现）。
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::Context;
 
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
-    atomic_write_with(path, |file| file.write_all(bytes))
+    atomic_write_with_mode(path, false, |file| file.write_all(bytes))
+}
+
+/// 仅本人可读（Unix 下从创建临时文件那一刻起即 0o600，绝无 0644 窗口）的原子写入。
+pub fn atomic_write_private(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    atomic_write_with_mode(path, true, |file| file.write_all(bytes))
 }
 
 /// 流式原子写入：内容由 `write_contents` 直接写进临时文件，调用方不必先把
 /// 完整字节拼在内存里。大文件（如历史会话的 rollout JSONL）走这条路径。
 pub fn atomic_write_with(
     path: &Path,
+    write_contents: impl FnOnce(&mut File) -> std::io::Result<()>,
+) -> anyhow::Result<()> {
+    atomic_write_with_mode(path, false, write_contents)
+}
+
+fn atomic_write_with_mode(
+    path: &Path,
+    private: bool,
     write_contents: impl FnOnce(&mut File) -> std::io::Result<()>,
 ) -> anyhow::Result<()> {
     // 目标是软链接时（常见于把 ~/.codex/config.toml 链到 dotfiles 仓库），
@@ -26,21 +42,38 @@ pub fn atomic_write_with(
             .with_context(|| format!("failed to create directory {}", parent.display()))?;
     }
 
-    // 保留原文件权限：临时文件默认权限不一定和它一致。
-    let existing_permissions = match fs::metadata(path) {
-        Ok(metadata) => Some(metadata.permissions()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("failed to read permissions for {}", path.display()));
+    // 保留原文件权限：临时文件默认权限不一定和它一致（private 模式强制 0o600）。
+    let existing_permissions = if private {
+        None
+    } else {
+        match fs::metadata(path) {
+            Ok(metadata) => Some(metadata.permissions()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("failed to read permissions for {}", path.display()));
+            }
         }
     };
     let temp_path = temp_path_for(path);
     let write_result = (|| -> std::io::Result<()> {
-        let mut temp_file = File::create(&temp_path)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut temp_file = options.open(&temp_path)?;
         write_contents(&mut temp_file)?;
         temp_file.flush()?;
-        if let Some(permissions) = existing_permissions {
+        if private {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                temp_file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            }
+        } else if let Some(permissions) = existing_permissions {
             temp_file.set_permissions(permissions)?;
         }
         // rename 前必须落盘：只 flush 时内容可能还在页缓存里，断电或蓝屏后会留下
@@ -87,13 +120,14 @@ fn resolve_symlink_target(path: &Path) -> Option<PathBuf> {
 }
 
 fn temp_path_for(path: &Path) -> PathBuf {
-    let mut temp_path = path.to_path_buf();
-    let extension = path.extension().and_then(|value| value.to_str());
-    temp_path.set_extension(match extension {
-        Some(extension) => format!("{extension}.tmp"),
-        None => "tmp".to_string(),
-    });
-    temp_path
+    let pid = std::process::id();
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut name = path
+        .file_name()
+        .map(|value| value.to_os_string())
+        .unwrap_or_else(|| std::ffi::OsString::from("file"));
+    name.push(format!(".tmp.{pid}.{seq}"));
+    path.with_file_name(name)
 }
 
 #[cfg(not(windows))]
@@ -141,4 +175,34 @@ fn replace_file(source: &Path, target: &Path) -> anyhow::Result<()> {
     Err(last_error
         .map(anyhow::Error::from)
         .unwrap_or_else(|| anyhow::anyhow!("替换文件失败")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn temp_path_is_unique_per_call_and_in_same_directory() {
+        let base = Path::new("/tmp/sample.json");
+        let a = temp_path_for(base);
+        let b = temp_path_for(base);
+        assert_ne!(a, b);
+        assert_eq!(a.parent(), base.parent());
+        assert_eq!(b.parent(), base.parent());
+    }
+
+    #[test]
+    fn atomic_write_private_sets_0600_mode_and_replaces_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("secret.json");
+        atomic_write_private(&target, b"{\"k\":1}").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"{\"k\":1}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        atomic_write_private(&target, b"{\"k\":2}").unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"{\"k\":2}");
+    }
 }

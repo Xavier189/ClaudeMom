@@ -227,12 +227,7 @@ pub fn load_book(path: &Path) -> Result<UpstreamBook> {
 
 /// 存盘（含 Key，Unix 上权限收紧到仅本人可读写）。
 pub fn save_book(path: &Path, book: &UpstreamBook) -> Result<()> {
-    claude_local::fsutil::atomic_write(path, &serde_json::to_vec_pretty(book)?)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
+    claude_local::fsutil::atomic_write_private(path, &serde_json::to_vec_pretty(book)?)?;
     Ok(())
 }
 

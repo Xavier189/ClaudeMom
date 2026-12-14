@@ -190,7 +190,7 @@ pub async fn claude_mom_fetch_models(base_url: String, api_key: String, api_form
 #[tauri::command]
 pub async fn claude_mom_set_voice(enabled: bool) -> CommandResult<Value> {
     let result = tauri::async_runtime::spawn_blocking(move || {
-        let mut config = claude_local::status()?.config;
+        let mut config = claude_local::Host::load_config(&crate::host::ClaudeMomHost)?;
         config.voice_input = enabled;
         claude_local::configure(config)
     })
@@ -230,12 +230,17 @@ pub async fn claude_local_action(action: String) -> CommandResult<Value> {
     if action == "stop" {
         crate::takeover::pause_after_manual_stop();
     }
-    match tauri::async_runtime::spawn_blocking(move || claude_local::perform(&action)).await {
-        Ok(Ok(result)) => ok(&result.message, serde_json::to_value(result.status).unwrap_or_default()),
-        Ok(Err(error)) => {
+    match tauri::async_runtime::spawn_blocking(move || match claude_local::perform(&action) {
+        Ok(result) => Ok(result),
+        Err(error) => {
             let status = claude_local::status().ok().and_then(|status| serde_json::to_value(status).ok());
-            failed(&format!("{error:#}"), status.unwrap_or_else(|| json!({})))
+            Err((format!("{error:#}"), status))
         }
+    })
+    .await
+    {
+        Ok(Ok(result)) => ok(&result.message, serde_json::to_value(result.status).unwrap_or_default()),
+        Ok(Err((message, status))) => failed(&message, status.unwrap_or_else(|| json!({}))),
         Err(error) => failed(&format!("操作失败：{error}"), json!({})),
     }
 }

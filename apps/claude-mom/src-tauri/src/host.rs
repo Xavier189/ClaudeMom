@@ -110,6 +110,12 @@ impl Host for ClaudeMomHost {
         self.active_upstream()
     }
 
+    fn status_preview_and_fingerprint(&self, _config: &ClaudeLocalSettings) -> (Result<Upstream>, Value) {
+        let preview = self.active_upstream();
+        let fingerprint = preview.as_ref().map(Upstream::fingerprint).unwrap_or(Value::Null);
+        (preview, fingerprint)
+    }
+
     fn prepare_upstream(&self, _config: &ClaudeLocalSettings) -> Result<Upstream> {
         self.active_upstream()
     }
