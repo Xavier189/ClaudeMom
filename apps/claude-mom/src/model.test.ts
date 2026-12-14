@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { SECRET_MASK, claudeState, compareVersions, configInputText, configValues, emptyProfile, extensionRuntimeNote, formatBytes, formatWindow, hostOf, localizedText, modelLabel, normalizeModels, parseConfigInput, profileProblem, restartMessage, setupSteps, templateLabel, type ClaudeStatus, type ExtensionConfigField, type ExtensionInfo } from "./model.ts";
+import { SECRET_MASK, claudeState, compareVersions, configInputText, configValues, emptyProfile, extensionRuntimeNote, formatBytes, formatWindow, hostOf, localizedText, modelLabel, normalizeModels, parseConfigInput, profileProblem, reconcileStorageSelection, restartMessage, selectableStorageItems, setupSteps, templateLabel, type ClaudeStatus, type ExtensionConfigField, type ExtensionInfo, type StorageItem } from "./model.ts";
 
 const status = (patch: Partial<ClaudeStatus> = {}): ClaudeStatus => ({
   supported: true, sourceApp: "", version: "1.0", claudeRunning: false, running: false, connected: false,
@@ -188,4 +188,31 @@ test("formatBytes formats byte sizes cleanly across B/KB/MB/GB", () => {
   assert.equal(formatBytes(1536), "1.5 KB");
   assert.equal(formatBytes(156 * 1024 * 1024), "156 MB");
   assert.equal(formatBytes(Math.round(9.9 * 1024 * 1024 * 1024)), "9.9 GB");
+});
+
+test("storage selection reconciles defaults once, preserves user choices on rescan, and excludes running-blocked items", () => {
+  const items: StorageItem[] = [
+    { id: "cache", title: "旧缓存", description: "", pathDisplay: "~/.cache", bytes: 100, recommended: true, requiresStopped: false },
+    { id: "legacy_3p", title: "旧 3P", description: "", pathDisplay: "~/Claude-3p", bytes: 200, recommended: true, requiresStopped: true },
+    { id: "optional", title: "可选", description: "", pathDisplay: "~/opt", bytes: 300, recommended: false, requiresStopped: false },
+  ];
+
+  // 首次扫描（Claude 运行中）：只默认勾选推荐且不要求停止的条目
+  const initialRunning = reconcileStorageSelection(items, new Set(), true, false);
+  assert.deepEqual([...initialRunning], ["cache"]);
+
+  // 首次扫描（Claude 未运行）：勾选全部推荐条目
+  const initialStopped = reconcileStorageSelection(items, new Set(), false, false);
+  assert.deepEqual([...initialStopped].sort(), ["cache", "legacy_3p"]);
+
+  // 后续重扫：保留用户手工取消的项与手工勾选的项，过滤已消失条目
+  const userChoice = new Set(["optional", "legacy_3p", "gone"]);
+  const afterRescan = reconcileStorageSelection(items, userChoice, false, true);
+  assert.deepEqual([...afterRescan].sort(), ["legacy_3p", "optional"]);
+
+  // Claude 启动后，即使 legacy_3p 仍在 selected 中，selectableStorageItems 也必须将其排除
+  const actionableWhenRunning = selectableStorageItems(items, afterRescan, true);
+  assert.deepEqual(actionableWhenRunning.map((item) => item.id), ["optional"]);
+  const actionableWhenStopped = selectableStorageItems(items, afterRescan, false);
+  assert.deepEqual(actionableWhenStopped.map((item) => item.id), ["legacy_3p", "optional"]);
 });
