@@ -1485,7 +1485,8 @@ function localCodeApi(req, res, url, p) {
     return true;
   }
   if (req.method === "GET" && p === "/api/artifacts/mcp") {
-    json(res, {});
+    res.writeHead(405, { allow: "POST", "content-length": 0, "cache-control": "no-store" });
+    res.end();
     return true;
   }
   if (/^\/api\/organizations\/[^/]+\/code\/repos$/.test(p)) {
@@ -4674,6 +4675,10 @@ function handle(req, res, hostHeader) {
           }
           if (url.pathname === "/api/directory/server-urls") {
             return json(res, { claude_ai: "https://claude.ai", api: "https://api.anthropic.com" });
+          }
+          if (req.method === "GET" && url.pathname === "/api/artifacts/mcp") {
+            res.writeHead(405, { allow: "POST", "content-length": 0, "cache-control": "no-store" });
+            return res.end();
           }
           if (/^\/api\/frame\/[^/]+$/.test(url.pathname)) {
             return json(res, { error: "not_found", message: "Frame not found" }, 404);

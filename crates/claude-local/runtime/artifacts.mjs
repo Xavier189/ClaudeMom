@@ -105,6 +105,74 @@ export function resolveId(names, value) {
   return matches.length === 1 ? matches[0] : null;
 }
 
+function typeIndexPath(typeName) {
+  switch (typeName) {
+    case "design":
+      return "project/canvas.json";
+    case "slides":
+      return "project/deck.json";
+    case "design_system":
+      return "project/design-system.json";
+    case "docs":
+      return "project/index.md";
+    default:
+      return "project/index.html";
+  }
+}
+
+function decodeDataUri(uri) {
+  const match = String(uri || "").match(/^data:([^;,]*)(;base64)?,(.*)$/s);
+  if (!match) return null;
+  const contentType = match[1] ? match[1].trim() : "";
+  const isBase64 = Boolean(match[2]);
+  const payload = match[3] || "";
+  try {
+    const buffer = isBase64
+      ? Buffer.from(payload, "base64")
+      : Buffer.from(decodeURIComponent(payload), "utf8");
+    if (buffer.length > MAX_BODY_BYTES) return null;
+    return { buffer, contentType };
+  } catch {
+    return null;
+  }
+}
+
+function normalizePublishFilesArg(filesArg) {
+  if (Array.isArray(filesArg)) return { files: filesArg, extraRemove: [] };
+  if (!filesArg || typeof filesArg !== "object") return { files: [], extraRemove: [] };
+  const files = [];
+  const extraRemove = [];
+  for (const [key, val] of Object.entries(filesArg)) {
+    if (val === null) {
+      extraRemove.push(key);
+    } else if (typeof val === "string") {
+      files.push(path.isAbsolute(val) ? { as: key, path: val } : { as: key, content: val });
+    } else if (val && typeof val === "object") {
+      files.push({ as: key, ...val });
+    }
+  }
+  return { files, extraRemove };
+}
+
+function readLocalPublishFile(diskPath) {
+  if (typeof diskPath !== "string" || !path.isAbsolute(diskPath)) {
+    throw new Error(`invalid local file path: ${diskPath}`);
+  }
+  let stat;
+  try {
+    stat = fs.statSync(diskPath);
+  } catch (err) {
+    throw new Error(`local file not readable: ${diskPath} (${err?.code || err?.message || "ENOENT"})`);
+  }
+  if (!stat.isFile()) {
+    throw new Error(`local path is not a regular file: ${diskPath}`);
+  }
+  if (stat.size > MAX_BODY_BYTES) {
+    throw new Error(`local file exceeds ${MAX_BODY_BYTES} bytes limit: ${diskPath}`);
+  }
+  return fs.readFileSync(diskPath);
+}
+
 /** 校验并规范相对路径：拒绝 ..、.、盘符、绝对路径、反斜杠、空段与控制字符。 */
 function sanitizeRelPath(input) {
   const raw = String(input || "").replace(/^\/+/, "");
@@ -436,8 +504,8 @@ export function createArtifactService({
     return { id, url: `${origin}/code/artifact/${id}` };
   }
 
-  /** 追加一个版本；files: [{path, content, content_type, encoding}] 或从其他作品复制 [{path/as, from_slug/artifact, from_path}] */
-  function publishVersion(id, files = [], { title, remove = [] } = {}) {
+  /** 追加一个版本；支持内联 {path/as, content}、本机文件 {as, path: "/abs/..."}、data URI {as, uri} 或跨作品复制 {as/path, from_slug, from_path} */
+  function publishVersion(id, files = [], { title, remove = [], mode = "patch" } = {}) {
     const dir = dirOf(id);
     if (!fs.existsSync(dir)) throw new Error(`artifact not found: ${id}`);
     const meta = metaOf(id);
@@ -448,14 +516,20 @@ export function createArtifactService({
     fs.mkdirSync(path.join(dir, "blobs"), { recursive: true });
     const existingNames = names();
     const entries = [];
+    const inlineRemoved = [];
     for (const file of files) {
       if (!file || typeof file !== "object") continue;
+      if (file.content === null || file.remove === true) {
+        const dropPath = sanitizeRelPath(file.as || file.path || file.name || "");
+        if (dropPath) inlineRemoved.push(dropPath);
+        continue;
+      }
       const fromRef = file.from_slug || file.artifact || "";
       const fromPathRaw = file.from_path || "";
       if (fromRef && fromPathRaw) {
         const srcId = resolveId(existingNames, normalizeIdCandidate(fromRef));
         const cleanFrom = sanitizeRelPath(fromPathRaw);
-        const destPath = sanitizeRelPath(file.path || file.as || file.name || cleanFrom || "");
+        const destPath = sanitizeRelPath(file.as || file.path || file.name || cleanFrom || "");
         if (!srcId || !cleanFrom || !destPath) continue;
         const copied = readFileOf(srcId, cleanFrom);
         if (!copied) continue;
@@ -464,17 +538,46 @@ export function createArtifactService({
         entries.push([destPath, hash, file.content_type || file.contentType || mimeOf(destPath)]);
         continue;
       }
-      const filePath = sanitizeRelPath(file.path || file.name || "");
+      const hasInline = file.content !== undefined || file.text !== undefined;
+      if (typeof file.as === "string" && file.as.trim() && !hasInline) {
+        const servedPath = sanitizeRelPath(file.as);
+        if (!servedPath) continue;
+        let buffer = null;
+        let inferredType = "";
+        if (typeof file.uri === "string" && file.uri.startsWith("data:")) {
+          const decoded = decodeDataUri(file.uri);
+          if (!decoded) throw new Error(`invalid data uri for ${servedPath}`);
+          buffer = decoded.buffer;
+          inferredType = decoded.contentType;
+        } else if (typeof file.path === "string" && file.path.trim()) {
+          buffer = readLocalPublishFile(file.path);
+        } else {
+          continue;
+        }
+        const hash = sha256(buffer);
+        fs.writeFileSync(blobPath(id, hash), buffer);
+        entries.push([servedPath, hash, file.content_type || file.contentType || inferredType || mimeOf(servedPath)]);
+        continue;
+      }
+      const filePath = sanitizeRelPath(file.as || file.path || file.name || "");
       if (!filePath) continue;
-      const raw = String(file.content ?? file.text ?? "");
-      const buffer = file.encoding === "base64" ? Buffer.from(raw, "base64") : Buffer.from(raw, "utf8");
+      let buffer;
+      if (Buffer.isBuffer(file.content)) {
+        buffer = file.content;
+      } else {
+        const raw = String(file.content ?? file.text ?? "");
+        buffer = file.encoding === "base64" ? Buffer.from(raw, "base64") : Buffer.from(raw, "utf8");
+      }
       const hash = sha256(buffer);
       fs.writeFileSync(blobPath(id, hash), buffer);
       entries.push([filePath, hash, file.content_type || file.contentType || mimeOf(filePath)]);
     }
     const { doc, versions } = versionsOf(id);
-    const removed = new Set(remove.map(String));
-    const previousFiles = (versions[versions.length - 1]?.files || []).filter((entry) => !removed.has(String(entry[0])));
+    const removed = new Set([...(Array.isArray(remove) ? remove : []), ...inlineRemoved].map(String));
+    const previousFiles =
+      mode === "replace"
+        ? []
+        : (versions[versions.length - 1]?.files || []).filter((entry) => !removed.has(String(entry[0])));
     const merged = new Map(previousFiles.map((entry) => [entry[0], entry]));
     for (const entry of entries) merged.set(entry[0], entry);
     const ver = `v${versions.length + 1}`;
@@ -1616,15 +1719,96 @@ a{display:inline-block;padding:9px 16px;border-radius:10px;background:#b4472e;co
     return false;
   }
 
+  const MAX_DESCRIBE_FILE_CHARS = 40_000;
+
+  function listTypeDocFiles(typeName) {
+    const all = frameAssets?.listTypeFiles?.(typeName) || [];
+    return all
+      .map((entry) => (typeof entry === "string" ? entry : entry?.path))
+      .filter((rel) => typeof rel === "string" && (rel === "SKILL.md" || (rel.startsWith("artifact-type/reference/") && /\.(?:md|txt|json|css)$/i.test(rel))));
+  }
+
+  function readTypeInstructions(typeName) {
+    const skill = frameAssets?.readTypeFile?.(typeName, "SKILL.md");
+    if (skill?.body?.length) {
+      return skill.body.toString("utf8").slice(0, MAX_DESCRIBE_FILE_CHARS);
+    }
+    const fallbackByType = {
+      design:
+        "Design artifacts are typed frames kept in files under project/. Write project/canvas.json (v: 3, boards, order) and project/<board>.dc.html artboard files, then publish with publish_files (mode: \"patch\", base_version from the previous result).",
+      slides:
+        "Slides artifacts are typed frames kept in files under project/. Write project/deck.json and project/slide-*.html files, then publish with publish_files (mode: \"patch\", base_version from the previous result).",
+      design_system:
+        "Design System artifacts store project/design-system.json, project/tokens.json, project/tokens.css and component files under project/. Publish with publish_files (mode: \"patch\").",
+      docs:
+        "Docs artifacts keep content files under project/ (starting with project/index.md). Publish with publish_files (mode: \"patch\").",
+    };
+    return fallbackByType[typeName] || fallbackByType.design;
+  }
+
   // ── /api/artifacts/mcp：claude-artifacts MCP ────────────────
   const TOOLS = [
     {
       name: "create_from_type",
-      description: "Create a new artifact from a type. Pass the type slug (Design, Slides, Docs, or Design System) and a title.",
+      description:
+        "Create a new artifact from a type (Design, Slides, Docs, or Design System). Pass the type's slug (UUID or name) and title. Returns the new artifact's slug, url, version (pass as base_version), and the type's authoring instructions.",
       inputSchema: {
         type: "object",
-        properties: { type_slug: { type: "string" }, title: { type: "string" } },
-        required: ["type_slug"],
+        properties: {
+          slug: { type: "string", description: "The type's slug (UUID, e.g. bcd2878f-a88d-4094-a616-8e39d8a5fd8a for Design)." },
+          type_slug: { type: "string", description: "Alias for slug." },
+          title: { type: "string", description: "The new artifact's title, in the user's words." },
+        },
+      },
+    },
+    {
+      name: "describe_type",
+      description:
+        "Read an artifact type's authoring instructions (SKILL.md) and list its reference files, or pass file to read one of those reference files (up to 40000 characters).",
+      inputSchema: {
+        type: "object",
+        properties: {
+          slug: { type: "string", description: "The type's slug (UUID or name), as list_types returned it." },
+          file: { type: "string", description: "Optional reference file path from the type's files list (e.g. artifact-type/reference/format.md)." },
+        },
+        required: ["slug"],
+      },
+    },
+    {
+      name: "publish_files",
+      description:
+        "Publish files to an artifact (creating one if slug is omitted). Pass slug, base_version (from create_from_type or your last publish), mode ('patch' default or 'replace'), and files: each entry has {as, path} (local absolute file path on disk), {as, content, encoding?} (inline content), or {as, from_slug, from_path} (copy from another artifact such as a design system). Write typed artifact content under project/.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          slug: { type: "string", description: "The artifact's slug. Omit to create a new artifact." },
+          base_version: { type: "string", description: "The version this publish builds on (from create_from_type or last publish)." },
+          title: { type: "string", description: "Browser-tab title." },
+          mode: { type: "string", enum: ["patch", "replace"], description: "patch (default) merges named files; replace drops all other files." },
+          contract: { type: "string" },
+          icon: { type: "string" },
+          label: { type: "string" },
+          shared_live: { type: "string" },
+          overwrite_unread: { type: "array", items: { type: "string" } },
+          files: {
+            type: "array",
+            items: {
+              type: "object",
+              properties: {
+                as: { type: "string", description: "Served path inside the artifact, e.g. project/canvas.json." },
+                path: { type: "string", description: "Local absolute file path on disk (when paired with as) or served path (when paired with content)." },
+                content: { type: "string", description: "Inline text or base64 file content." },
+                content_type: { type: "string" },
+                encoding: { type: "string" },
+                uri: { type: "string" },
+                from_slug: { type: "string" },
+                from_path: { type: "string" },
+              },
+            },
+          },
+          remove: { type: "array", items: { type: "string" } },
+        },
+        required: ["files"],
       },
     },
     {
@@ -1638,25 +1822,28 @@ a{display:inline-block;padding:9px 16px;border-radius:10px;background:#b4472e;co
     },
     {
       name: "publish_version",
-      description: "Publish a new version of an artifact with files. Each file is {path, content, content_type?, encoding?} (text by default, base64 when encoding is 'base64'), or {path, from_slug, from_path} to copy a file from another artifact such as a design system. Use paths like project/index.html, project/canvas.json, project/tokens.json, or project/tokens.css.",
+      description: "Publish a new version of an artifact with files. Each file is {path, content, content_type?, encoding?} (text by default, base64 when encoding is 'base64'), {as, path} for a local disk file, or {path/as, from_slug, from_path} to copy a file from another artifact such as a design system. Use paths like project/index.html, project/canvas.json, project/tokens.json, or project/tokens.css.",
       inputSchema: {
         type: "object",
         properties: {
           slug: { type: "string" },
+          base_version: { type: "string" },
+          mode: { type: "string", enum: ["patch", "replace"] },
           title: { type: "string" },
           files: {
             type: "array",
             items: {
               type: "object",
               properties: {
+                as: { type: "string" },
                 path: { type: "string" },
                 content: { type: "string" },
                 content_type: { type: "string" },
                 encoding: { type: "string" },
+                uri: { type: "string" },
                 from_slug: { type: "string" },
                 from_path: { type: "string" },
               },
-              required: ["path"],
             },
           },
           remove: { type: "array", items: { type: "string" } },
@@ -1669,7 +1856,11 @@ a{display:inline-block;padding:9px 16px;border-radius:10px;background:#b4472e;co
       description: "List the user's local artifacts. Optionally pass type (e.g. 'Design', 'Slides', 'Docs', 'Design System', or a type slug) to filter.",
       inputSchema: {
         type: "object",
-        properties: { type: { type: "string" } },
+        properties: {
+          type: { type: "string" },
+          limit: { type: "number" },
+          shared_only: { type: "boolean" },
+        },
       },
     },
     {
@@ -1696,7 +1887,12 @@ a{display:inline-block;padding:9px 16px;border-radius:10px;background:#b4472e;co
     {
       name: "list_types",
       description: "List the artifact types available on this machine.",
-      inputSchema: { type: "object", properties: {} },
+      inputSchema: {
+        type: "object",
+        properties: {
+          query: { type: "string", description: "Optional search filter on type title/description." },
+        },
+      },
     },
     {
       name: "list_files",
@@ -1705,11 +1901,18 @@ a{display:inline-block;padding:9px 16px;border-radius:10px;background:#b4472e;co
     },
     {
       name: "read_file",
-      description: "Read one file of an artifact by its path.",
+      description: "Read one or more files of an artifact by path (pass path with optional 1-based offset/limit, or paths array).",
       inputSchema: {
         type: "object",
-        properties: { slug: { type: "string" }, path: { type: "string" } },
-        required: ["slug", "path"],
+        properties: {
+          slug: { type: "string" },
+          path: { type: "string" },
+          paths: { type: "array", items: { type: "string" } },
+          offset: { type: "integer", minimum: 1 },
+          limit: { type: "integer", minimum: 1 },
+          max_bytes: { type: "integer", minimum: 1 },
+        },
+        required: ["slug"],
       },
     },
     {
@@ -1757,18 +1960,79 @@ a{display:inline-block;padding:9px 16px;border-radius:10px;background:#b4472e;co
     switch (name) {
       case "create_from_type":
       case "create_artifact": {
-        const typeSlug = args.type_slug || args.slug || args.type || "";
+        const typeSlug = args.slug || args.type_slug || args.type || "";
         const { id } = createArtifact(typeSlug, args.title || "");
-        return toolResult({ slug: id, url: `${origin}/code/artifact/${id}`, type: typeBySlug(typeSlug) });
+        const meta = metaOf(id);
+        const typeName = normalizedTypeName(meta);
+        const type = typeOf(typeName);
+        const instructions = readTypeInstructions(typeName);
+        return toolResult({
+          slug: id,
+          url: `${origin}/code/artifact/${id}`,
+          version: "v1",
+          ver: "v1",
+          title: meta.title || type.title,
+          owned: true,
+          type: typeName,
+          type_slug: type.slug,
+          content: { kept_in: "files", index: typeIndexPath(typeName) },
+          files: listTypeDocFiles(typeName),
+          ...(instructions ? { instructions } : {}),
+        });
+      }
+      case "describe_type": {
+        const typeName = typeBySlug(args.slug || args.type_slug || args.type || "", null);
+        if (!typeName) return toolResult("type not found", true);
+        const type = typeOf(typeName);
+        const docFiles = listTypeDocFiles(typeName);
+        if (typeof args.file === "string" && args.file.trim()) {
+          const cleanFile = sanitizeRelPath(args.file);
+          if (!cleanFile) return toolResult("invalid file path", true);
+          const item = frameAssets?.readTypeFile?.(typeName, cleanFile);
+          if (!item) return toolResult(`type file not found: ${cleanFile}`, true);
+          const text = item.body.toString("utf8");
+          return toolResult({
+            slug: type.slug,
+            type: typeName,
+            file: cleanFile,
+            content: text.slice(0, MAX_DESCRIBE_FILE_CHARS),
+            truncated: text.length > MAX_DESCRIBE_FILE_CHARS,
+          });
+        }
+        return toolResult({
+          slug: type.slug,
+          name: typeName,
+          title: type.title,
+          description: type.description,
+          url: `${origin}/code/artifact/${type.slug}`,
+          creatable: true,
+          content: { kept_in: "files", index: typeIndexPath(typeName) },
+          files: docFiles,
+          instructions: readTypeInstructions(typeName),
+        });
       }
       case "publish_version":
       case "edit_version":
       case "publish_files": {
-        const id = requireId();
-        const result = publishVersion(id, Array.isArray(args.files) ? args.files : [], { title: args.title, remove: args.remove });
-        return toolResult(result);
+        const hasSlug = Boolean(args.slug || args.id || args.artifact_slug);
+        const id = hasSlug ? requireId() : createArtifact(DEFAULT_TYPE, args.title || "").id;
+        const { files: normalizedFiles, extraRemove } = normalizePublishFilesArg(args.files);
+        const result = publishVersion(id, normalizedFiles, {
+          title: args.title,
+          remove: [...(Array.isArray(args.remove) ? args.remove : []), ...extraRemove],
+          mode: args.mode === "replace" ? "replace" : "patch",
+        });
+        const meta = metaOf(id);
+        return toolResult({
+          ...result,
+          slug: id,
+          version: result.ver,
+          title: meta.title || typeOf(meta.type).title,
+          owned: true,
+        });
       }
       case "list_artifacts": {
+        if (args.shared_only === true) return toolResult([]);
         if (args.type) {
           const resolvedType = typeBySlug(args.type, null);
           if (resolvedType === "design_system") return toolResult(listDesignSystemsPayload());
@@ -1776,7 +2040,9 @@ a{display:inline-block;padding:9px 16px;border-radius:10px;background:#b4472e;co
           const targetSlug = typeOf(resolvedType).slug.toLowerCase();
           return toolResult(listArtifacts().filter((row) => row.type_slug.toLowerCase() === targetSlug));
         }
-        return toolResult(listArtifacts());
+        const limit = Number(args.limit);
+        const rows = listArtifacts();
+        return toolResult(Number.isFinite(limit) && limit >= 1 ? rows.slice(0, Math.min(Math.floor(limit), 500)) : rows);
       }
       case "list_design_systems":
         return toolResult(listDesignSystemsPayload());
@@ -1791,12 +2057,36 @@ a{display:inline-block;padding:9px 16px;border-radius:10px;background:#b4472e;co
             : setUserDefault("design_system", slug);
         return toolResult(result, !result.ok);
       }
-      case "list_types":
-        return toolResult(Object.entries(TYPES).map(([name, type]) => ({ name, ...type })));
+      case "list_types": {
+        const needle = String(args.query || "").trim().toLowerCase();
+        const rows = Object.entries(TYPES)
+          .map(([typeName, type]) => ({
+            name: typeName,
+            ...type,
+            url: `${origin}/code/artifact/${type.slug}`,
+            creatable: true,
+            content: { kept_in: "files", index: typeIndexPath(typeName) },
+          }))
+          .filter(
+            (row) =>
+              !needle ||
+              [row.name, row.title, row.description, row.slug].some((field) => String(field).toLowerCase().includes(needle)),
+          );
+        return toolResult(rows);
+      }
       case "get_artifact": {
         const id = requireId();
-        const { doc } = versionsOf(id);
-        return toolResult({ slug: id, ...doc });
+        const { doc, latest } = latestOf(id);
+        const meta = metaOf(id);
+        return toolResult({
+          slug: id,
+          url: `${origin}/code/artifact/${id}`,
+          title: meta.title || typeOf(meta.type).title,
+          owned: true,
+          read: "owner",
+          version: latest?.ver || "v1",
+          ...doc,
+        });
       }
       case "list_files": {
         const id = requireId();
@@ -1805,8 +2095,27 @@ a{display:inline-block;padding:9px 16px;border-radius:10px;background:#b4472e;co
       }
       case "read_file": {
         const id = requireId();
+        if (Array.isArray(args.paths) && args.paths.length > 0) {
+          const out = {};
+          for (const rawPath of args.paths.slice(0, 32)) {
+            const p = String(rawPath || "");
+            const buf = readFileOf(id, p);
+            out[p] = buf ? buf.toString("utf8") : null;
+          }
+          return toolResult({ slug: id, files: out });
+        }
         const buffer = readFileOf(id, String(args.path || ""));
-        return buffer ? toolResult(buffer.toString("utf8")) : toolResult("file not found", true);
+        if (!buffer) return toolResult("file not found", true);
+        let text = buffer.toString("utf8");
+        const offset = Number.isInteger(args.offset) && args.offset >= 1 ? args.offset : null;
+        const limit = Number.isInteger(args.limit) && args.limit >= 1 ? args.limit : null;
+        if (offset !== null || limit !== null) {
+          const lines = text.split("\n");
+          const start = (offset ?? 1) - 1;
+          const end = limit !== null ? start + limit : lines.length;
+          text = lines.slice(start, end).join("\n");
+        }
+        return toolResult(text);
       }
       case "delete_artifact": {
         const id = requireId();

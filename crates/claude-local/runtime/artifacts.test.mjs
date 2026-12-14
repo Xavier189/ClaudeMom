@@ -437,3 +437,240 @@ test("Design System lifecycle: create, instances, org/user defaults, pins, viewe
   const afterDelete = await callApi("GET", "/api/frame/types/defaults?org=local");
   assert.deepEqual(afterDelete.json.defaults, []);
 });
+
+test("MCP aligns with Claude Code 2.1.345 native protocol: describe_type, create_from_type(slug), publish_files disk/data-uri/dict/mode, batch read_file", async () => {
+  const root = makeTempDir();
+  const mockFrameAssets = {
+    listTypeFiles(typeName) {
+      if (typeName === "design") {
+        return [
+          { path: "SKILL.md" },
+          { path: "artifact-type/reference/format.md" },
+          { path: "artifact-type/reference/tokens.md" },
+        ];
+      }
+      return [];
+    },
+    readTypeFile(typeName, relPath) {
+      if (typeName === "design" && relPath === "SKILL.md") {
+        return { body: Buffer.from("# Design Skill\nWrite project/canvas.json and artboards.", "utf8") };
+      }
+      if (typeName === "design" && relPath === "artifact-type/reference/format.md") {
+        return { body: Buffer.from("# Canvas Format\nBoard coordinates & schema.", "utf8") };
+      }
+      return null;
+    },
+  };
+  const svc = createArtifactService({
+    artifactRoot: path.join(root, "artifacts"),
+    frameAssets: mockFrameAssets,
+  });
+
+  const rpc = async (payload) => {
+    const { res, done } = mockRes();
+    await svc.handleMcp(mockReq("POST", "/api/artifacts/mcp", { body: payload }), res);
+    return done;
+  };
+
+  // tools/list 暴露 describe_type 与 publish_files
+  const toolsRes = await rpc({ jsonrpc: "2.0", id: 1, method: "tools/list" });
+  const toolNames = toolsRes.json.result.tools.map((t) => t.name);
+  assert.ok(toolNames.includes("describe_type"));
+  assert.ok(toolNames.includes("publish_files"));
+
+  // list_types 支持 query 过滤
+  const filteredTypes = await rpc({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "tools/call",
+    params: { name: "list_types", arguments: { query: "Design System" } },
+  });
+  const typesList = JSON.parse(filteredTypes.json.result.content[0].text);
+  assert.equal(typesList.length, 1);
+  assert.equal(typesList[0].name, "design_system");
+
+  // create_from_type 接受官方 UUID slug，返回 url/version/owned/content.index/instructions/files
+  const DESIGN_SLUG = "bcd2878f-a88d-4094-a616-8e39d8a5fd8a";
+  const created = await rpc({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "tools/call",
+    params: { name: "create_from_type", arguments: { slug: DESIGN_SLUG, title: "Mock Workbench" } },
+  });
+  assert.equal(created.json.result.isError, undefined);
+  const createdBody = JSON.parse(created.json.result.content[0].text);
+  assert.equal(createdBody.type, "design");
+  assert.equal(createdBody.type_slug, DESIGN_SLUG);
+  assert.equal(createdBody.version, "v1");
+  assert.equal(createdBody.owned, true);
+  assert.equal(createdBody.url, `https://claude.ai/code/artifact/${createdBody.slug}`);
+  assert.equal(createdBody.content.index, "project/canvas.json");
+  assert.match(createdBody.instructions, /Design Skill/);
+  assert.ok(createdBody.files.includes("artifact-type/reference/format.md"));
+
+  // describe_type 无 file 返回 SKILL.md，带 file 返回对应参考文档，拒绝越权路径
+  const descDefault = await rpc({
+    jsonrpc: "2.0",
+    id: 4,
+    method: "tools/call",
+    params: { name: "describe_type", arguments: { slug: DESIGN_SLUG } },
+  });
+  const descDefaultBody = JSON.parse(descDefault.json.result.content[0].text);
+  assert.match(descDefaultBody.instructions, /Design Skill/);
+
+  const descRef = await rpc({
+    jsonrpc: "2.0",
+    id: 5,
+    method: "tools/call",
+    params: { name: "describe_type", arguments: { slug: DESIGN_SLUG, file: "artifact-type/reference/format.md" } },
+  });
+  const descRefBody = JSON.parse(descRef.json.result.content[0].text);
+  assert.match(descRefBody.content, /Canvas Format/);
+  assert.equal(descRefBody.truncated, false);
+
+  const descTraversal = await rpc({
+    jsonrpc: "2.0",
+    id: 6,
+    method: "tools/call",
+    params: { name: "describe_type", arguments: { slug: DESIGN_SLUG, file: "../../etc/passwd" } },
+  });
+  assert.equal(descTraversal.json.result.isError, true);
+
+  // publish_files 支持本机磁盘路径 { as, path }、data URI，以及拒绝越权 as 路径
+  const workDir = path.join(root, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const canvasFile = path.join(workDir, "canvas.json");
+  const boardFile = path.join(workDir, "Artboard-1.dc.html");
+  fs.writeFileSync(canvasFile, JSON.stringify({ order: ["Artboard-1"], boards: { "Artboard-1": { file: "project/Artboard-1.dc.html" } } }));
+  fs.writeFileSync(boardFile, "line1\nline2\nline3\nline4\n");
+
+  const pub1 = await rpc({
+    jsonrpc: "2.0",
+    id: 7,
+    method: "tools/call",
+    params: {
+      name: "publish_files",
+      arguments: {
+        slug: createdBody.slug,
+        mode: "patch",
+        files: [
+          { as: "project/canvas.json", path: canvasFile },
+          { as: "project/Artboard-1.dc.html", path: boardFile },
+          { as: "project/icon.txt", uri: "data:text/plain;base64,SGVsbG8=" },
+          { as: "../escape.txt", path: canvasFile },
+        ],
+      },
+    },
+  });
+  assert.equal(pub1.json.result.isError, undefined);
+  const pub1Body = JSON.parse(pub1.json.result.content[0].text);
+  assert.equal(pub1Body.version, "v2");
+  assert.equal(pub1Body.files, 3);
+  assert.equal(pub1Body.owned, true);
+
+  // 缺失磁盘路径应报错而不是静默忽略
+  const pubMissing = await rpc({
+    jsonrpc: "2.0",
+    id: 8,
+    method: "tools/call",
+    params: {
+      name: "publish_files",
+      arguments: {
+        slug: createdBody.slug,
+        files: [{ as: "project/missing.html", path: path.join(workDir, "does-not-exist.html") }],
+      },
+    },
+  });
+  assert.equal(pubMissing.json.result.isError, true);
+  assert.match(pubMissing.json.result.content[0].text, /not readable/);
+
+  // read_file 支持批量 paths 与单文件 1-based offset/limit
+  const batchRead = await rpc({
+    jsonrpc: "2.0",
+    id: 9,
+    method: "tools/call",
+    params: {
+      name: "read_file",
+      arguments: { slug: createdBody.slug, paths: ["project/Artboard-1.dc.html", "project/icon.txt"] },
+    },
+  });
+  const batchData = JSON.parse(batchRead.json.result.content[0].text);
+  assert.equal(batchData.files["project/Artboard-1.dc.html"], "line1\nline2\nline3\nline4\n");
+  assert.equal(batchData.files["project/icon.txt"], "Hello");
+
+  const slicedBoard = await rpc({
+    jsonrpc: "2.0",
+    id: 10,
+    method: "tools/call",
+    params: { name: "read_file", arguments: { slug: createdBody.slug, path: "project/Artboard-1.dc.html", offset: 2, limit: 2 } },
+  });
+  assert.equal(slicedBoard.json.result.content[0].text, "line2\nline3");
+
+  // publish_files 支持字典形式及 null 删除 + mode: "replace"
+  const pubDict = await rpc({
+    jsonrpc: "2.0",
+    id: 11,
+    method: "tools/call",
+    params: {
+      name: "publish_files",
+      arguments: {
+        slug: createdBody.slug,
+        files: { "project/icon.txt": null, "project/note.txt": "updated" },
+      },
+    },
+  });
+  assert.equal(pubDict.json.result.isError, undefined);
+  const afterDict = await rpc({
+    jsonrpc: "2.0",
+    id: 12,
+    method: "tools/call",
+    params: { name: "get_artifact", arguments: { slug: createdBody.slug } },
+  });
+  const afterDictBody = JSON.parse(afterDict.json.result.content[0].text);
+  assert.equal(afterDictBody.owned, true);
+  assert.equal(afterDictBody.read, "owner");
+  const afterDictFiles = afterDictBody.versions[afterDictBody.versions.length - 1].files.map((e) => e[0]);
+  assert.ok(afterDictFiles.includes("project/canvas.json"));
+  assert.ok(afterDictFiles.includes("project/note.txt"));
+  assert.ok(!afterDictFiles.includes("project/icon.txt"));
+
+  const pubReplace = await rpc({
+    jsonrpc: "2.0",
+    id: 13,
+    method: "tools/call",
+    params: {
+      name: "publish_files",
+      arguments: {
+        slug: createdBody.slug,
+        mode: "replace",
+        files: [{ as: "project/canvas.json", path: canvasFile }],
+      },
+    },
+  });
+  assert.equal(pubReplace.json.result.isError, undefined);
+  const afterReplace = await rpc({
+    jsonrpc: "2.0",
+    id: 14,
+    method: "tools/call",
+    params: { name: "list_files", arguments: { slug: createdBody.slug } },
+  });
+  assert.deepEqual(
+    JSON.parse(afterReplace.json.result.content[0].text).map((f) => f.path),
+    ["project/canvas.json"],
+  );
+
+  // 省略 slug 时 publish_files 自动新建作品
+  const autoCreated = await rpc({
+    jsonrpc: "2.0",
+    id: 15,
+    method: "tools/call",
+    params: {
+      name: "publish_files",
+      arguments: { title: "Auto Created", files: [{ as: "project/index.html", content: "<h1>Hi</h1>" }] },
+    },
+  });
+  assert.equal(autoCreated.json.result.isError, undefined);
+  const autoBody = JSON.parse(autoCreated.json.result.content[0].text);
+  assert.ok(autoBody.slug);
+  assert.equal(autoBody.title, "Auto Created");
+});
