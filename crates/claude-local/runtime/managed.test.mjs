@@ -4223,3 +4223,128 @@ test("managed proxy hotfixes legacy Cowork local-files @ mention provider to rea
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("managed proxy persists Experiences coachmark/spotlight dismissals across proxy restarts", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "claude-experiences-persist-"));
+  const stateFile = path.join(tmpDir, "state.json");
+  const templateDir = path.join(tmpDir, "poc");
+  const mockApiDir = path.join(templateDir, "mock", "api");
+  fs.mkdirSync(path.join(templateDir, ".cache"), { recursive: true });
+  fs.mkdirSync(mockApiDir, { recursive: true });
+  fs.copyFileSync(
+    path.join(here, "mock-templates", "a4ced7f85b", "bootstrap.json"),
+    path.join(templateDir, "mock", "bootstrap.json"),
+  );
+  fs.copyFileSync(
+    path.join(here, "mock-templates", "a4ced7f85b", "api", "experiences.json"),
+    path.join(mockApiDir, "experiences.json"),
+  );
+
+  const env = {
+    CLAUDE_LOCAL_RECORDED_DIR: templateDir,
+    CLAUDE_LOCAL_STATE_FILE: stateFile,
+    CLAUDE_LOCAL_COWORK: "1",
+  };
+  try {
+    const first = await start(env);
+    let browserId;
+    let artifactsId;
+    let editableDocId;
+    let rcOnboardingId;
+    try {
+      const initial = await request(first, "/api/organizations/local/experiences/claude_web", { host: "claude.ai" });
+      assert.equal(initial.status, 200);
+      const browserExp = initial.json.experiences.find((e) => e.key === "coachmark-epitaxy-preview-browser");
+      const artifactsExp = initial.json.experiences.find((e) => e.key === "wiggle-egress");
+      const editableDocExp = initial.json.experiences.find((e) => e.key === "coachmark-editable-doc");
+      const rcOnboardingExp = initial.json.experiences.find((e) => e.key === "coachmark-rc-onboarding");
+      assert.ok(browserExp?.id, "recorded browser coachmark should exist initially");
+      assert.ok(artifactsExp?.id, "recorded artifacts spotlight should exist initially");
+      assert.ok(editableDocExp?.id && editableDocExp.content?.legacyNuxId, "recorded editable-doc coachmark with legacyNuxId should exist initially");
+      assert.ok(rcOnboardingExp?.id && rcOnboardingExp.content?.legacyNuxId, "recorded rc-onboarding coachmark with legacyNuxId should exist initially");
+      browserId = browserExp.id;
+      artifactsId = artifactsExp.id;
+      editableDocId = editableDocExp.id;
+      rcOnboardingId = rcOnboardingExp.id;
+
+      // 仅 shown 不应永久隐藏
+      const shownRes = await request(first, "/api/organizations/local/experiences/track", {
+        host: "claude.ai",
+        method: "POST",
+        body: { experience_uuid: browserId, action: "shown" },
+      });
+      assert.equal(shownRes.status, 200);
+      assert.deepEqual(shownRes.json, { success: true });
+      const afterShown = await request(first, "/api/organizations/local/experiences/claude_web", { host: "claude.ai" });
+      assert.ok(afterShown.json.experiences.some((e) => e.id === browserId), "shown alone keeps experience visible");
+
+      // dismissed 与 actioned 持久化并立即从列表与 deeplink 过滤
+      const dismissRes = await request(first, "/api/organizations/local/experiences/track", {
+        host: "claude.ai",
+        method: "POST",
+        body: { experience_uuid: browserId, action: "dismissed" },
+      });
+      assert.equal(dismissRes.status, 200);
+      assert.deepEqual(dismissRes.json, { success: true });
+
+      const actionRes = await request(first, "/api/organizations/local/experiences/action", {
+        host: "claude.ai",
+        method: "POST",
+        body: { experience_uuid: artifactsId, action: "actioned" },
+      });
+      assert.equal(actionRes.status, 200);
+      assert.deepEqual(actionRes.json, { success: true });
+
+      // legacyNuxId 通过 dismissed_claudeai_banners_delta 或 /api/banners/:id/dismiss 关闭后也联动过滤
+      const legacyDeltaRes = await request(first, "/api/account/settings", {
+        host: "claude.ai",
+        method: "PATCH",
+        body: {
+          dismissed_claudeai_banners_delta: {
+            add: [{ banner_id: editableDocExp.content.legacyNuxId, dismissed_at: new Date().toISOString() }],
+          },
+        },
+      });
+      assert.equal(legacyDeltaRes.status, 200);
+
+      const legacyBannerRes = await request(
+        first,
+        `/api/banners/${encodeURIComponent(rcOnboardingExp.content.legacyNuxId)}/dismiss`,
+        { host: "claude.ai", method: "POST" },
+      );
+      assert.equal(legacyBannerRes.status, 200);
+
+      const afterDismiss = await request(first, "/api/organizations/local/experiences/claude_web", { host: "claude.ai" });
+      assert.equal(afterDismiss.json.experiences.some((e) => e.id === browserId), false);
+      assert.equal(afterDismiss.json.experiences.some((e) => e.id === artifactsId), false);
+      assert.equal(afterDismiss.json.experiences.some((e) => e.id === editableDocId), false);
+      assert.equal(afterDismiss.json.experiences.some((e) => e.id === rcOnboardingId), false);
+
+      const deeplinkGone = await request(first, "/api/organizations/local/experiences/claude_web/deeplink/wiggle-egress", { host: "claude.ai" });
+      assert.equal(deeplinkGone.status, 200);
+      assert.deepEqual(deeplinkGone.json, {});
+
+      const deeplinkActive = await request(first, "/api/organizations/local/experiences/claude_web/deeplink/coachmark-cowork-browser", { host: "claude.ai" });
+      assert.equal(deeplinkActive.status, 200);
+      assert.equal(deeplinkActive.json.key, "coachmark-cowork-browser");
+    } finally {
+      await stop(first);
+    }
+
+    // 重启代理后，已关闭与已操作的引导提示不再重弹
+    const restarted = await start(env);
+    try {
+      const afterRestart = await request(restarted, "/api/organizations/local/experiences/claude_web", { host: "claude.ai" });
+      assert.equal(afterRestart.status, 200);
+      assert.equal(afterRestart.json.experiences.some((e) => e.id === browserId), false, "dismissed browser coachmark stays hidden after restart");
+      assert.equal(afterRestart.json.experiences.some((e) => e.id === artifactsId), false, "actioned artifacts spotlight stays hidden after restart");
+      assert.equal(afterRestart.json.experiences.some((e) => e.id === editableDocId), false, "legacyNuxId account banner stays hidden after restart");
+      assert.equal(afterRestart.json.experiences.some((e) => e.id === rcOnboardingId), false, "legacyNuxId /api/banners dismiss stays hidden after restart");
+      assert.ok(afterRestart.json.experiences.length > 0, "unrelated experiences remain intact");
+    } finally {
+      await stop(restarted);
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
