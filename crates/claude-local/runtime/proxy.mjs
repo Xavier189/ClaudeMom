@@ -1368,19 +1368,21 @@ function allowProjectImages(result, template) {
 // - 1235690166 (cai_epitaxy_worktree)：Code 文件夹 worktree UI
 // - 3507975928：定时任务复用已批准权限（approvedPermissions）
 // - 3774822426 (epitaxy_pr_panel) / 2240312754 (epitaxy_project_pr_tile)：Code 右侧原生 PR 详情面板与项目 PR 卡片（直连本机 gh CLI，无云端依赖）
+// - 2563246907 (artifact_chart_theme)：Artifacts / 内联可视化亮暗自适应图表配色变量（--claude-chart-series-*）
 // - 4112513247 (frontend_preview_external_domains)：内置浏览器外站浏览与 URL 地址栏（缺失会降级为 legacyPreview、无地址栏）
 // - 1658632017 / 1868684740 / 3625719812 (yukon_silver_thinking / settings / folders)：Cowork 思考模式、设置页与多目录选择
 // - 3460532425 (yukon_silver_fishing)：Cowork `@` 引用（本地工作文件夹文件 listFilesInFolder / 项目 / 桌面窗口）
-// - 3353525254 (yukon_silver_clocks)：Cowork 本地定时任务 UI（与桌面端 2537760906/3300773012/1648655587 配套）
+// - 3353525254 (yukon_silver_clocks) / 2227402241 (scheduled_recents_row)：Cowork 本地定时任务 UI 与侧栏「最近」定时任务记录行
 // - 2811031977 (cowork_warn_midsession_model_main)：Cowork 会话中途切换模型提示
 // - 2431502897 (cowork_subagent_model)：子代理模型默认 inherit（对齐官方 3P 与代理模型映射）
 // - 3007887412 / 1044983804 (cowork_referrals / cowork_upsell_banner)：关闭云端推荐码入口与免费版升级推销横幅
 const LOCAL_WEB_CODE_FEATURE_IDS = [
   "520984675", "1709592054", "151700879", "1106965831",
   "1235690166", "3507975928", "3774822426", "2240312754",
+  "2563246907",
 ];
 const LOCAL_WEB_BROWSER_FEATURE_IDS = ["4112513247"];
-const LOCAL_WEB_COWORK_FEATURE_IDS = ["1658632017", "1868684740", "3625719812", "3460532425", "3353525254", "2811031977"];
+const LOCAL_WEB_COWORK_FEATURE_IDS = ["1658632017", "1868684740", "3625719812", "3460532425", "3353525254", "2227402241", "2811031977"];
 function enableLocalWebFeatures(result, template) {
   if (!runtime.managed || !template?.org_growthbook?.features || !result.org_growthbook?.features) return;
   const browserEnabled = runtime.cowork && runtime.builtinBrowser;
@@ -2259,13 +2261,13 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
       // - 17519066 / 3990395613 / 519660009：内置浏览器主开关、Cowork 浏览器与普通 Cowork 会话准入
       // - 1037176078 / 1856403889 / 82412199 / 2885273120 / 3613815716：隐藏停靠助手、敏态保护、后台标签页截图/自动化与外部预览交互
       // - 3424452980：Cowork 容器内 localhost 预览（isContainerLocalhostEnabled）
-      // - 2464731750 / 3868149774 / 4137635339 / 2404871234：站点权限请求、UA 兼容回退、标签页聚焦与预览拖拽测量（previewDragMeasure）
+      // - 2464731750 / 3868149774 / 4137635339 / 2404871234 / 2506458905：站点权限请求、UA 兼容回退、标签页聚焦、预览拖拽测量与隐藏标签页热截图保活
       // （已移除 18.57950.2 下线的 1310399734；继续省略仅用于云端会话操控本机浏览器的 1951152674）
       const browserEnabled = runtime.cowork && runtime.builtinBrowser;
       for (const id of [
         "17519066", "82412199", "519660009", "1037176078", "1856403889",
         "2885273120", "3613815716", "3990395613", "3424452980",
-        "2464731750", "3868149774", "4137635339", "2404871234",
+        "2464731750", "3868149774", "4137635339", "2404871234", "2506458905",
       ]) {
         features[id] = forcedDesktopFeature(browserEnabled);
       }
@@ -2297,6 +2299,8 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
       //   * 3946462706 / 4113347374：SSH 远程会话优先系统 OpenSSH 传输
       //   * 275616732 / 2572195078 / 45599298：scratch 文件预览、MCP 服务端提问应用内应答、会话 goal 目标跟踪
       //   * 846970509：本地 PR CI Monitor / Auto-fix 增强提示词与防注入边界（走本机 gh CLI，官方 3P 强制开启）
+      //   * 3094990371 / 2844393040：主视图就绪仅判断 isLoadingMainFrame（防子 frame 拖慢启动）与关闭 last-run-marks 磁盘遥测写入
+      //   * 959099749 / 2238464035 / 3050791174：Code VCS SDK 实时事件流、Git Worktree hostHooks 与 CLI 二进制能力检测
       //   （默认保留官方本地能力，仍不强开依赖云端的 2115990222 与 16GB 机器易颠簸的 2543758118 Spare 预热池；
       //     继续省略 7 个自动更新门控防止静默升级破坏按版本适配）
       for (const id of [
@@ -2311,6 +2315,7 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
         "2537760906", "2094727775",
         "3946462706", "4113347374",
         "275616732", "2572195078", "45599298", "846970509",
+        "3094990371", "2844393040", "959099749", "2238464035", "3050791174",
       ]) {
         features[id] = forcedDesktopFeature(true);
       }
@@ -2330,7 +2335,8 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
       // - 1696890383：Cowork 本地记忆指引注入（CLAUDE_COWORK_MEMORY_GUIDELINES）
       // - 2940196192：官方 coworkArtifacts 本地产物列表与产物内推理
       // - 3444158716：Cowork 内联交互可视化（inline_visualizations / imagineSection，官方 19.9903.1 forced=true）
-      for (const id of ["123929380", "245679952", "286376943", "1696890383", "2940196192", "3444158716"]) {
+      // - 3377630395：允许 Cowork 挂载网络驱动器 / SMB 共享目录（官方 19.9903.1 forced=true）
+      for (const id of ["123929380", "245679952", "286376943", "1696890383", "2940196192", "3444158716", "3377630395"]) {
         features[id] = forcedDesktopFeature(runtime.cowork);
       }
       // 并行子会话（sideSessions + 857846362 btwChildSessions/jollyOrigami，默认开，可按需关闭）。
@@ -3214,6 +3220,60 @@ function isDictationPatchedAsset(url) {
   );
 }
 
+// 录制模板 a4ced7f85b 自带的旧版 shared-9-*.js 中，Cowork `@` 本地文件引用（local-files）
+// 只读首页草稿 store（Gr.getState().selectedFolders），打开已有会话或重启后为空数组导致列表恒空
+// （Anthropic 已在 Claude 19.9903.1 ion-dist 新前端修复为优先读会话的 userSelectedFolders）。
+// 此处按精确签名对旧版 shared-*.js 做幂等内存热修：非新建会话时走官方 O(1) metadataOnly IPC
+// `LocalAgentModeSessions.getSession(sid, { metadataOnly: true })` 获取该会话真实挂载目录，
+// 与 app.asar `listFilesInFolderImpl` 校验口径完全一致；未来模板升级到已修复前端时自动跳过。
+const COWORK_LOCAL_FILES_MARKER = Buffer.from('id:"local-files",fetchOptions:async ');
+const COWORK_LOCAL_FILES_BUG_RE =
+  /(id:"local-files",fetchOptions:async ([A-Za-z_$][\w$]*)=>\{let ([A-Za-z_$][\w$]*)=([A-Za-z_$][\w$]*)\(\);if\(!\3\)return\[\];let ([A-Za-z_$][\w$]*)=([A-Za-z_$][\w$]*)\(\);)(if\(\5\.length===0\)return\[\];)/g;
+
+function isCoworkLocalFilesCandidate(url, headers) {
+  return (
+    MODE === "mock" &&
+    runtime.cowork &&
+    url.hostname.toLowerCase() === "assets-proxy.anthropic.com" &&
+    /\/claude-ai\/v2\/assets\/v1\/shared-[^/]+\.js$/i.test(url.pathname) &&
+    !headers?.["content-encoding"]
+  );
+}
+
+function patchCoworkLocalFilesAsset(url, body, headers) {
+  if (!Buffer.isBuffer(body) || !isCoworkLocalFilesCandidate(url, headers)) {
+    return { body, patched: false };
+  }
+  if (!body.includes(COWORK_LOCAL_FILES_MARKER)) {
+    return { body, patched: false };
+  }
+  const text = body.toString("utf8");
+  if (text.includes("LocalAgentModeSessions?.getSession")) {
+    return { body, patched: false };
+  }
+  const matches = [...text.matchAll(COWORK_LOCAL_FILES_BUG_RE)];
+  if (matches.length !== 1) {
+    return { body, patched: false };
+  }
+  const rewritten = text.replace(
+    COWORK_LOCAL_FILES_BUG_RE,
+    (_, prefix, _queryVar, sidVar, _getSid, dirsVar, _getDirs, emptyCheck) =>
+      `${prefix}if(${sidVar}!=="local_session_new"){try{const __cm_s=await globalThis["claude.web"]?.LocalAgentModeSessions?.getSession?.(${sidVar},{metadataOnly:!0});if(Array.isArray(__cm_s?.userSelectedFolders))${dirsVar}=__cm_s.userSelectedFolders}catch{}}${emptyCheck}`,
+  );
+  return { body: Buffer.from(rewritten, "utf8"), patched: true };
+}
+
+function applyPatchedStaticAssetHeaders(headers, url, coworkPatched) {
+  if (coworkPatched) {
+    delete headers.etag;
+    delete headers["last-modified"];
+    delete headers["use-as-dictionary"];
+    headers["cache-control"] = "no-store";
+  } else {
+    headers["cache-control"] = staticAssetCacheControl(url);
+  }
+}
+
 const STATIC_ASSET_LRU_MAX_BYTES = 64 * 1024 * 1024;
 const STATIC_ASSET_LRU_MAX_ENTRIES = 300;
 const STATIC_ASSET_LRU = new Map();
@@ -3267,10 +3327,11 @@ function serveCachedStaticAsset(req, res, url) {
     if (meta.status !== 200 || meta.url !== cacheKey ||
         typeof meta.headers?.["content-type"] !== "string" ||
         /\b(?:private|no-store)\b/i.test(String(meta.headers["cache-control"] || ""))) return false;
-    const body = fs.readFileSync(cp);
+    const rawBody = fs.readFileSync(cp);
+    const { body, patched: coworkPatched } = patchCoworkLocalFilesAsset(url, rawBody, meta.headers);
     const headers = bufferedResponseHeaders(meta.headers, body.length);
     delete headers["set-cookie"];
-    headers["cache-control"] = staticAssetCacheControl(url);
+    applyPatchedStaticAssetHeaders(headers, url, coworkPatched);
     if (!dictationTarget) {
       writeStaticAssetLru(cacheKey, { headers, body });
     }
@@ -3778,11 +3839,17 @@ function proxyUpstream(req, res, url) {
             writeCacheEntryAtomic(cp, body, { status: up.statusCode, headers: bufferedResponseHeaders(up.headers, body.length), url: cacheKey });
           } catch {}
         }
-        // 缓存里存原文，注入只改这次返回的页面。
-        const page = document && isHtmlResponse(up.statusCode, up.headers) ? addExtensions(body) : body;
+        // 缓存里存原文，注入与 Cowork 本地文件引用热修只改这次返回的副本。
+        let page = document && isHtmlResponse(up.statusCode, up.headers) ? addExtensions(body) : body;
+        let coworkPatched = false;
+        if (staticAsset && up.statusCode === 200) {
+          const transformed = patchCoworkLocalFilesAsset(url, page, up.headers);
+          page = transformed.body;
+          coworkPatched = transformed.patched;
+        }
         const outHeaders = bufferedResponseHeaders(up.headers, page.length);
         if (staticAsset && up.statusCode === 200) {
-          outHeaders["cache-control"] = staticAssetCacheControl(url);
+          applyPatchedStaticAssetHeaders(outHeaders, url, coworkPatched);
           if (!isDictationPatchedAsset(url) && !up.headers["set-cookie"] &&
               !/\b(?:private|no-store)\b/i.test(String(up.headers["cache-control"] || ""))) {
             writeStaticAssetLru(cacheKey, { headers: outHeaders, body: page });

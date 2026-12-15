@@ -2810,6 +2810,97 @@ fn flag(enabled: bool) -> &'static str {
     if enabled { "1" } else { "0" }
 }
 
+const SIMPLE_CACHE_INITIAL_MAGIC: [u8; 8] = [0x30, 0x5c, 0x72, 0xa7, 0x1b, 0x6d, 0xfb, 0xfc];
+const SIMPLE_CACHE_HEADER_LEN: usize = 24;
+const COWORK_LOCAL_FILES_CACHE_EVICT_STAMP: &str = ".cowork-local-files-cache-evict-v1";
+const COWORK_LOCAL_FILES_CACHE_KEY_NEEDLE: &[u8] =
+    b"assets-proxy.anthropic.com/claude-ai/v2/assets/v1/shared-9-";
+
+/// 一次性清理 Electron 磁盘缓存中旧版 `immutable` 的 `shared-9-*.js` 条目，
+/// 使本地代理的 Cowork `@` 文件夹热修在首次重启后即刻生效，且保留其余全部 HTTP / V8 缓存。
+fn evict_stale_cowork_local_files_cache_once(sets: &[ProfileSet], root: &Path) {
+    let stamp = root.join(COWORK_LOCAL_FILES_CACHE_EVICT_STAMP);
+    if stamp.exists() {
+        return;
+    }
+    let mut all_ok = true;
+    for set in sets {
+        for rel in ["Cache/Cache_Data", "Code Cache/js"] {
+            let dir = set.data.join(rel);
+            if !dir.is_dir() {
+                continue;
+            }
+            if evict_simple_cache_entries_matching(&dir, COWORK_LOCAL_FILES_CACHE_KEY_NEEDLE)
+                .is_err()
+            {
+                all_ok = false;
+            }
+        }
+    }
+    if all_ok {
+        let _ = write_private(&stamp, b"1\n");
+    }
+}
+
+fn read_header_prefix(file: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut total = 0usize;
+    while total < buf.len() {
+        let n = file.read(&mut buf[total..])?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+    }
+    Ok(total)
+}
+
+fn evict_simple_cache_entries_matching(
+    cache_dir: &Path,
+    key_needle: &[u8],
+) -> std::io::Result<usize> {
+    let mut removed = 0usize;
+    let mut header = [0u8; 512];
+    for entry in fs::read_dir(cache_dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.ends_with("_0") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(mut file) = File::open(&path) else {
+            continue;
+        };
+        let Ok(read) = read_header_prefix(&mut file, &mut header) else {
+            continue;
+        };
+        if read < SIMPLE_CACHE_HEADER_LEN || header[..8] != SIMPLE_CACHE_INITIAL_MAGIC {
+            continue;
+        }
+        let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
+        if version != 5 {
+            continue;
+        }
+        let key_len = u32::from_le_bytes(header[12..16].try_into().unwrap()) as usize;
+        let key_end = SIMPLE_CACHE_HEADER_LEN.saturating_add(key_len).min(read);
+        let key = &header[SIMPLE_CACHE_HEADER_LEN..key_end];
+        if key.windows(key_needle.len()).any(|w| w == key_needle)
+            && fs::remove_file(&path).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        let real_index = cache_dir.join("index-dir").join("the-real-index");
+        if real_index.exists() {
+            let _ = fs::remove_file(real_index);
+        }
+    }
+    Ok(removed)
+}
+
 fn local_launch_args(_root: &Path, port: u16, localization: bool) -> Vec<String> {
     // 不传 --disable-http-cache，保留 Chromium HTTP Cache 与 V8 字节码 Code Cache，
     // 由本地代理按资源类型下发 Cache-Control（哈希静态资源 immutable、动态接口与听写补丁脚本 no-store）。
@@ -3991,6 +4082,7 @@ fn launch_original(
         sync_quick_write_preference(&sets, quick_write)?;
         if cowork {
             apply_egress_proxy_config(&sets, port)?;
+            evict_stale_cowork_local_files_cache_once(&sets, root);
         } else {
             // 上次带 Cowork 启动留下的配置指着旧端口。
             remove_managed_egress_config_libraries(&sets)?;
@@ -6018,6 +6110,77 @@ server.listen(0,'127.0.0.1',()=>{
         assert!(args.contains(&"--proxy-server=http://127.0.0.1:53514".to_string()));
         assert!(args.contains(&"--lang=zh-CN".to_string()));
         assert!(!args.iter().any(|a| a == "--disable-http-cache"));
+    }
+
+    #[test]
+    fn evict_stale_cowork_local_files_cache_once_removes_only_matching_simple_cache_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("runtime");
+        let data = dir.path().join("claude-data");
+        let http_cache = data.join("Cache").join("Cache_Data");
+        let code_cache = data.join("Code Cache").join("js");
+        fs::create_dir_all(http_cache.join("index-dir")).unwrap();
+        fs::create_dir_all(code_cache.join("index-dir")).unwrap();
+        fs::create_dir_all(&root).unwrap();
+
+        let make_entry = |key: &[u8]| {
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(&SIMPLE_CACHE_INITIAL_MAGIC);
+            bytes.extend_from_slice(&5u32.to_le_bytes());
+            bytes.extend_from_slice(&(key.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes.extend_from_slice(&0u32.to_le_bytes());
+            bytes.extend_from_slice(key);
+            bytes.extend_from_slice(b"body");
+            bytes
+        };
+
+        let target_http = http_cache.join("46e25d2864b29850_0");
+        let keep_http = http_cache.join("1111111111111111_0");
+        let target_code = code_cache.join("a4e38957db7447be_0");
+        let http_index = http_cache.join("index-dir").join("the-real-index");
+        let code_index = code_cache.join("index-dir").join("the-real-index");
+
+        fs::write(
+            &target_http,
+            make_entry(b"1/0/https://assets-proxy.anthropic.com/claude-ai/v2/assets/v1/shared-9-C4oxrxvV.js"),
+        )
+        .unwrap();
+        fs::write(
+            &keep_http,
+            make_entry(b"1/0/https://assets-proxy.anthropic.com/claude-ai/v2/assets/v1/vendor-frame-v-GL3RYa.js"),
+        )
+        .unwrap();
+        fs::write(
+            &target_code,
+            make_entry(b"_keyhttps://assets-proxy.anthropic.com/claude-ai/v2/assets/v1/shared-9-C4oxrxvV.js \nhttps://claude.ai/"),
+        )
+        .unwrap();
+        fs::write(&http_index, b"idx").unwrap();
+        fs::write(&code_index, b"idx").unwrap();
+
+        let sets = vec![ProfileSet {
+            data: data.clone(),
+            mode: dir.path().join("deployment_mode.json"),
+            three_p: dir.path().join("3p.json"),
+        }];
+        evict_stale_cowork_local_files_cache_once(&sets, &root);
+
+        assert!(!target_http.exists());
+        assert!(!target_code.exists());
+        assert!(!http_index.exists());
+        assert!(!code_index.exists());
+        assert!(keep_http.exists());
+        assert!(root.join(COWORK_LOCAL_FILES_CACHE_EVICT_STAMP).exists());
+
+        // 已有印记后第二次调用为 O(1) 空操作，不重复扫描删除。
+        fs::write(
+            &target_http,
+            make_entry(b"1/0/https://assets-proxy.anthropic.com/claude-ai/v2/assets/v1/shared-9-C4oxrxvV.js"),
+        )
+        .unwrap();
+        evict_stale_cowork_local_files_cache_once(&sets, &root);
+        assert!(target_http.exists());
     }
 
     /// 代理端口按整词匹配：5351 不能误伤 53514、535140，行尾无空格也算。

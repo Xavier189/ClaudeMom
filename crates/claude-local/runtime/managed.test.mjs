@@ -2651,8 +2651,8 @@ test("free-tier recorded templates unlock local user access features and v6 desk
     }
     for (const id of [
       "520984675", "1709592054", "151700879", "1106965831", "1235690166", "3507975928",
-      "3774822426", "2240312754",
-      "4112513247", "1658632017", "1868684740", "3625719812", "3460532425", "3353525254", "2811031977",
+      "3774822426", "2240312754", "2563246907",
+      "4112513247", "1658632017", "1868684740", "3625719812", "3460532425", "3353525254", "2227402241", "2811031977",
     ]) {
       assert.deepEqual(bootstrap.org_growthbook.features[id], { defaultValue: true }, `web growthbook ${id}`);
     }
@@ -2661,7 +2661,7 @@ test("free-tier recorded templates unlock local user access features and v6 desk
     assert.deepEqual(bootstrap.org_growthbook.features["1044983804"], { defaultValue: false }, "cowork_upsell_banner=false");
     const desktop = (await request(defaultInstance, "/api/desktop/features", { host: "claude.ai" })).json.features;
     for (const id of [
-      "17519066", "1037176078", "2885273120", "3613815716", "3990395613", "2464731750", "1856403889", "3868149774", "4137635339", "2404871234",
+      "17519066", "1037176078", "2885273120", "3613815716", "3990395613", "2464731750", "1856403889", "3868149774", "4137635339", "2404871234", "2506458905",
       "2486083521", "36693946", "2461748452",
       "4219913589", "2812812313", "1463346175",
       "3035426859", "3596818853", "34744562",
@@ -2674,8 +2674,9 @@ test("free-tier recorded templates unlock local user access features and v6 desk
       "1992087837", "3419386423", "4209944320", "2036470228",
       "2537760906", "2094727775",
       "3946462706", "4113347374",
-      "275616732", "2572195078", "45599298",
-      "123929380", "245679952", "286376943", "1696890383", "2940196192", "3444158716",
+      "275616732", "2572195078", "45599298", "846970509",
+      "3094990371", "2844393040", "959099749", "2238464035", "3050791174",
+      "123929380", "245679952", "286376943", "1696890383", "2940196192", "3444158716", "3377630395",
     ]) {
       assert.equal(desktop[id].on, true, id);
       assert.equal(desktop[id].value, true, id);
@@ -2711,22 +2712,22 @@ test("free-tier recorded templates unlock local user access features and v6 desk
     assert.equal(statusOf(features, "computer_use"), "blocked_by_org_tier");
     assert.equal(statusOf(features, "work_across_apps"), "available");
     assert.equal(bootstrap.account.capabilities.includes("cowork"), false);
-    for (const id of ["520984675", "1709592054", "3774822426", "2240312754"]) {
+    for (const id of ["520984675", "1709592054", "3774822426", "2240312754", "2563246907"]) {
       assert.deepEqual(bootstrap.org_growthbook.features[id], { defaultValue: true }, `web code ${id} stays on`);
     }
-    for (const id of ["4112513247", "1658632017", "1868684740", "3625719812", "3460532425", "3353525254", "2811031977"]) {
+    for (const id of ["4112513247", "1658632017", "1868684740", "3625719812", "3460532425", "3353525254", "2227402241", "2811031977"]) {
       assert.deepEqual(bootstrap.org_growthbook.features[id], { defaultValue: false }, `web cowork ${id} follows cowork=0`);
     }
     const desktop = (await request(disabledInstance, "/api/desktop/features", { host: "claude.ai" })).json.features;
     for (const id of [
-      "17519066", "1037176078", "2885273120", "3613815716", "3990395613", "2464731750", "1856403889", "3868149774", "4137635339", "2404871234",
+      "17519066", "1037176078", "2885273120", "3613815716", "3990395613", "2464731750", "1856403889", "3868149774", "4137635339", "2404871234", "2506458905",
       "4293378213", "2486083521", "36693946", "2461748452",
-      "123929380", "245679952", "286376943", "1696890383", "2940196192", "3444158716",
+      "123929380", "245679952", "286376943", "1696890383", "2940196192", "3444158716", "3377630395",
     ]) {
       assert.equal(desktop[id].on, false, id);
       assert.equal(desktop[id].value, false, id);
     }
-    for (const id of ["4219913589", "2812812313", "1463346175", "3035426859", "3596818853", "34744562", "2371478310"]) {
+    for (const id of ["4219913589", "2812812313", "1463346175", "3035426859", "3596818853", "34744562", "2371478310", "3094990371", "2844393040", "959099749", "2238464035", "3050791174"]) {
       assert.equal(desktop[id].on, true, `${id} stays on when cowork/computerUse=0`);
       assert.equal(desktop[id].value, true, `${id} stays true when cowork/computerUse=0`);
     }
@@ -4044,7 +4045,7 @@ test("managed desktop features unlock Quick Write, Watch Record, Simulator, Arti
       assert.equal(f[id].value, true, `artifactApps flag ${id} should be on`);
     }
     // Built-in browser defaults on with 18.57950.2 official + fork local flags, excluding cloud-only 1951152674 and retired gates
-    for (const id of ["17519066", "82412199", "519660009", "1037176078", "1856403889", "2885273120", "3613815716", "3990395613", "3424452980", "2464731750", "3868149774", "4137635339", "2404871234"]) {
+    for (const id of ["17519066", "82412199", "519660009", "1037176078", "1856403889", "2885273120", "3613815716", "3990395613", "3424452980", "2464731750", "3868149774", "4137635339", "2404871234", "2506458905"]) {
       assert.equal(f[id].value, true, `builtinBrowser flag ${id} should default on`);
     }
     assert.equal(f["1978029737"].value.coworkNativeFilePreview, true, "native file preview stays on");
@@ -4067,7 +4068,7 @@ test("managed desktop features unlock Quick Write, Watch Record, Simulator, Arti
   });
   try {
     const f = (await request(optOut, "/api/desktop/features", { host: "claude.ai" })).json.features;
-    for (const id of ["17519066", "82412199", "519660009", "1037176078", "1856403889", "2885273120", "3613815716", "3990395613", "3424452980", "2464731750", "3868149774", "4137635339", "2404871234", "2371478310", "134538538", "857846362"]) {
+    for (const id of ["17519066", "82412199", "519660009", "1037176078", "1856403889", "2885273120", "3613815716", "3990395613", "3424452980", "2464731750", "3868149774", "4137635339", "2404871234", "2506458905", "2371478310", "134538538", "857846362"]) {
       assert.equal(f[id].value, false, `flag ${id} should disable independently`);
       assert.equal(f[id].on, false, `flag ${id} on should be false`);
     }
@@ -4091,5 +4092,134 @@ test("managed desktop features unlock Quick Write, Watch Record, Simulator, Arti
     }
   } finally {
     await stop(optOut);
+  }
+});
+
+test("managed proxy hotfixes legacy Cowork local-files @ mention provider to read session userSelectedFolders", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "claude-cowork-mention-patch-"));
+  const cacheDir = path.join(tmpDir, ".cache");
+  fs.mkdirSync(cacheDir, { recursive: true });
+
+  const sharedPath = "/claude-ai/v2/assets/v1/shared-9-TestHash01.js";
+  const vendorPath = "/claude-ai/v2/assets/v1/vendor-frame-TestHash01.js";
+  const legacyChunk = `const wI=p=>p.split("/").pop();const MR=(function(e){let{getSelectedFolders:t,getSessionId:n,fileSystemBridge:r,onDelete:i,renderIcon:a,renderIconToHtml:o}=e;if(!r||!r.listFilesInFolder)return null;let s=new Map;return{id:"local-files",fetchOptions:async e=>{let i=n();if(!i)return[];let c=t();if(c.length===0)return[];let l=e.toLowerCase(),u=[],d=await Promise.allSettled(c.map(async e=>{try{return{folderPath:e,files:await r.listFilesInFolder(i,e)}}catch{return{folderPath:e,files:[]}}}));for(let e of d){if(e.status==="rejected")continue;let{folderPath:t,files:n}=e.value,r=wI(t);for(let e of n)if(!(l&&!e.name.toLowerCase().includes(l))){if(u.length>=10)break;u.push({id:e.path,label:e.name,category:r,providerId:"local-files"})}if(u.length>=10)break}return u},onDelete:i}});`;
+  const writeCached = (pathname, body) => {
+    const key = `assets-proxy.anthropic.com${pathname}`;
+    const cp = path.join(cacheDir, crypto.createHash("sha1").update(key).digest("hex"));
+    fs.writeFileSync(cp, body);
+    fs.writeFileSync(`${cp}.json`, JSON.stringify({
+      status: 200,
+      url: key,
+      headers: {
+        "content-type": "text/javascript; charset=utf-8",
+        "content-length": Buffer.byteLength(body),
+        "cache-control": "public, max-age=1209600, immutable",
+        etag: '"orig-etag"',
+        "last-modified": "Mon, 16 Nov 2026 18:30:29 GMT",
+        "use-as-dictionary": 'match="/claude-ai/v2/assets/v1/shared-9-*.js"',
+        "access-control-allow-origin": "*",
+      },
+    }));
+  };
+  writeCached(sharedPath, legacyChunk);
+  writeCached(vendorPath, "export const ok = 1;");
+
+  try {
+    const inst = await start({ CLAUDE_LOCAL_CACHE_DIR: cacheDir, CLAUDE_LOCAL_COWORK: "1" });
+    try {
+    const res = await request(inst, sharedPath, { host: "assets-proxy.anthropic.com" });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers["cache-control"], "no-store");
+    assert.equal(res.headers.etag, undefined);
+    assert.equal(res.headers["last-modified"], undefined);
+    assert.equal(res.headers["use-as-dictionary"], undefined);
+    const resText = res.bytes.toString("utf8");
+    assert.match(resText, /LocalAgentModeSessions\?\.getSession\?/);
+
+    // 二次请求走内存 LRU 仍返回热修版与 no-store
+    const second = await request(inst, sharedPath, { host: "assets-proxy.anthropic.com" });
+    assert.equal(second.status, 200);
+    assert.equal(second.headers["cache-control"], "no-store");
+    assert.equal(second.bytes.toString("utf8"), resText);
+
+    // 实际执行热修后的 MR.fetchOptions：即使 draft store 为空或指向其他目录，也能读出当前会话挂载目录里的文件
+    const createMR = new Function(`${resText}\nreturn MR;`);
+    const MR = createMR();
+    const prevBridge = globalThis["claude.web"];
+    const getSessionCalls = [];
+    const listCalls = [];
+    globalThis["claude.web"] = {
+      LocalAgentModeSessions: {
+        async getSession(sid, opts) {
+          getSessionCalls.push({ sid, opts });
+          return { sessionId: sid, userSelectedFolders: ["/workspace/JDS"] };
+        },
+      },
+    };
+    try {
+      const provider = MR({
+        getSelectedFolders: () => ["/workspace/OtherDefault"],
+        getSessionId: () => "local_session_abc",
+        fileSystemBridge: {
+          async listFilesInFolder(sid, folder) {
+            listCalls.push({ sid, folder });
+            return [{ name: "report.pdf", path: `${folder}/report.pdf`, isDirectory: false }];
+          },
+        },
+        onDelete: () => {},
+        renderIcon: () => null,
+        renderIconToHtml: () => "",
+      });
+      const options = await provider.fetchOptions("rep");
+      assert.deepEqual(getSessionCalls, [{ sid: "local_session_abc", opts: { metadataOnly: true } }]);
+      assert.deepEqual(listCalls, [{ sid: "local_session_abc", folder: "/workspace/JDS" }]);
+      assert.deepEqual(options, [{ id: "/workspace/JDS/report.pdf", label: "report.pdf", category: "JDS", providerId: "local-files" }]);
+
+      // 新建会话（local_session_new）保持读 draft store，不调 getSession
+      getSessionCalls.length = 0;
+      listCalls.length = 0;
+      const draftProvider = MR({
+        getSelectedFolders: () => ["/workspace/DraftDir"],
+        getSessionId: () => "local_session_new",
+        fileSystemBridge: {
+          async listFilesInFolder(sid, folder) {
+            listCalls.push({ sid, folder });
+            return [{ name: "notes.md", path: `${folder}/notes.md`, isDirectory: false }];
+          },
+        },
+        onDelete: () => {},
+        renderIcon: () => null,
+        renderIconToHtml: () => "",
+      });
+      const draftOptions = await draftProvider.fetchOptions("");
+      assert.deepEqual(getSessionCalls, []);
+      assert.deepEqual(listCalls, [{ sid: "local_session_new", folder: "/workspace/DraftDir" }]);
+      assert.equal(draftOptions[0].label, "notes.md");
+    } finally {
+      if (prevBridge === undefined) delete globalThis["claude.web"];
+      else globalThis["claude.web"] = prevBridge;
+    }
+
+      // 非匹配静态资源不受影响，仍走 immutable 缓存
+      const vendor = await request(inst, vendorPath, { host: "assets-proxy.anthropic.com" });
+      assert.equal(vendor.status, 200);
+      assert.equal(vendor.headers["cache-control"], "public, max-age=31536000, immutable");
+      assert.equal(vendor.bytes.toString("utf8"), "export const ok = 1;");
+    } finally {
+      await stop(inst);
+    }
+
+    // cowork=0 时不改写 shared-9 资源，保持原样 immutable
+    const offInst = await start({ CLAUDE_LOCAL_CACHE_DIR: cacheDir, CLAUDE_LOCAL_COWORK: "0" });
+    try {
+      const res = await request(offInst, sharedPath, { host: "assets-proxy.anthropic.com" });
+      assert.equal(res.status, 200);
+      assert.equal(res.headers["cache-control"], "public, max-age=31536000, immutable");
+      assert.equal(res.bytes.toString("utf8"), legacyChunk);
+    } finally {
+      await stop(offInst);
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
