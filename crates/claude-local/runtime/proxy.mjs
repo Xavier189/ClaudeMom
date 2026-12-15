@@ -627,6 +627,7 @@ const LOCAL_SETTINGS = {
   privacyConsents: {},
   banners: {},
   dismissedFlags: {},
+  dismissedExperiences: {},
 };
 const OAUTH_CODE_SCOPES = new Map(); // 本地 OAuth authorize 签发的 code → scope
 let DEVICE_ROW = null; // Code 模式注册的设备行 {id, k, ...}
@@ -1614,6 +1615,82 @@ function loadRecordedSkills() {
   return Array.isArray(data?.skills) ? data.skills : [];
 }
 
+const EMPTY_EXPERIENCES_PAYLOAD = Object.freeze({
+  experiences: [],
+  rules: { global: { rate_limit: null, cooldown: null }, placements: {}, tiers: {} },
+});
+
+function isDismissedExperience(exp, dismissedKeys = null) {
+  if (!exp || typeof exp !== "object") return false;
+  const dismissed = LOCAL_SETTINGS.dismissedExperiences;
+  if (dismissed && typeof dismissed === "object") {
+    if (typeof exp.id === "string" && exp.id && Object.hasOwn(dismissed, exp.id)) return true;
+    if (typeof exp.key === "string" && exp.key) {
+      if (Object.hasOwn(dismissed, exp.key)) return true;
+      if (dismissedKeys ? dismissedKeys.has(exp.key) : Object.values(dismissed).some((v) => v?.key === exp.key)) {
+        return true;
+      }
+    }
+  }
+  const legacyNuxId = typeof exp.content?.legacyNuxId === "string" ? exp.content.legacyNuxId : "";
+  if (legacyNuxId) {
+    const banners = LOCAL_SETTINGS.banners;
+    if (banners && typeof banners === "object" && Object.hasOwn(banners, legacyNuxId) && banners[legacyNuxId]?.dismissed_at) {
+      return true;
+    }
+    const accountBanners = effectiveAccountSettings().dismissed_claudeai_banners;
+    if (Array.isArray(accountBanners) && accountBanners.some((item) => (typeof item === "string" ? item : item?.banner_id) === legacyNuxId)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function loadExperiencesTemplate() {
+  if (dataManaged) return EMPTY_EXPERIENCES_PAYLOAD;
+  const data = readCachedJsonFile(path.join(POC_MOCK, "api", "experiences.json"));
+  return data && typeof data === "object" && Array.isArray(data.experiences) ? data : EMPTY_EXPERIENCES_PAYLOAD;
+}
+
+function filterActiveExperiences(payload) {
+  if (!payload || typeof payload !== "object" || !Array.isArray(payload.experiences)) return payload;
+  const dismissed = LOCAL_SETTINGS.dismissedExperiences;
+  const dismissedKeys = new Set();
+  if (dismissed && typeof dismissed === "object") {
+    for (const v of Object.values(dismissed)) {
+      if (typeof v?.key === "string" && v.key) dismissedKeys.add(v.key);
+    }
+  }
+  return {
+    ...payload,
+    experiences: payload.experiences.filter((exp) => !isDismissedExperience(exp, dismissedKeys)),
+  };
+}
+
+function recordExperienceDismissal(expId, action, metadata) {
+  if (typeof expId !== "string") return false;
+  const cleanId = expId.trim();
+  if (!cleanId || cleanId.length > 200 || ["__proto__", "constructor", "prototype"].includes(cleanId)) return false;
+  const next = LOCAL_SETTINGS.dismissedExperiences && typeof LOCAL_SETTINGS.dismissedExperiences === "object"
+    ? { ...LOCAL_SETTINGS.dismissedExperiences }
+    : {};
+  const entry = { action: String(action || "dismissed").slice(0, 64), dismissed_at: now() };
+  const templateMatch = (loadExperiencesTemplate().experiences || []).find((exp) => exp?.id === cleanId || exp?.key === cleanId);
+  const rawKey = typeof metadata?.experience_key === "string" ? metadata.experience_key.trim()
+    : (typeof templateMatch?.key === "string" ? templateMatch.key.trim() : "");
+  if (rawKey && rawKey.length <= 200 && !["__proto__", "constructor", "prototype"].includes(rawKey)) {
+    entry.key = rawKey;
+  }
+  next[cleanId] = entry;
+  const keys = Object.keys(next);
+  if (keys.length > 512) {
+    for (const stale of keys.slice(0, keys.length - 512)) delete next[stale];
+  }
+  LOCAL_SETTINGS.dismissedExperiences = next;
+  stateStore.flush();
+  return true;
+}
+
 // 记忆（#43 + 本地 Melange 扩展）：设置页按前端 Zod 契约读写并随 state.json 持久化；
 // Melange 记忆文件落盘在 <dataDir>/memory/，对话时自动注入并在每轮结束后后台提炼。
 function memorySettings() {
@@ -2187,10 +2264,36 @@ function mockApi(req, res, url) {
     return;
   }
 
+  // Experiences 引导气泡/聚光灯弹窗：过滤掉已关闭/已操作项，避免重启后重复重放录制模板中的全部提示。
+  if (method === "GET" && /^\/api\/organizations\/[^/]+\/experiences\/claude_web$/.test(p)) {
+    return json(res, filterActiveExperiences(loadExperiencesTemplate()));
+  }
+  const expDeeplink = method === "GET" && p.match(/^\/api\/organizations\/[^/]+\/experiences\/claude_web\/deeplink\/([^/]+)$/);
+  if (expDeeplink) {
+    let key = "";
+    try { key = decodeURIComponent(expDeeplink[1]); } catch {}
+    const payload = loadExperiencesTemplate();
+    const match = key
+      ? (payload.experiences || []).find((exp) => (exp?.key === key || exp?.id === key) && !isDismissedExperience(exp))
+      : null;
+    return json(res, match || {});
+  }
+  if (method === "POST" && /^\/api\/organizations\/[^/]+\/experiences\/(track|action)$/.test(p)) {
+    const isActionEndpoint = p.endsWith("/action");
+    return readBody(req, (raw) => {
+      const body = sanitizeJsonValue(decodeJsonBody(req, raw)) || {};
+      const expId = [body.experience_uuid, body.experience_id, body.id, body.key, body.experience_key].find((v) => typeof v === "string" && v.trim());
+      const action = typeof body.action === "string" ? body.action.trim().toLowerCase() : "";
+      if (expId && (isActionEndpoint || ["dismissed", "actioned", "completed", "closed", "clicked"].includes(action))) {
+        recordExperienceDismissal(expId, action || (isActionEndpoint ? "actioned" : "dismissed"), body.metadata);
+      }
+      return json(res, { success: true });
+    });
+  }
+
   // 录制下来的真实接口形状（mock/api/*.json）
   const apiMap = [
     [/\/trial_status$/, "trial_status"],
-    [/\/experiences\/claude_web$/, "experiences"],
   ];
   for (const [re, slug] of apiMap) {
     if (re.test(p)) {
@@ -2206,7 +2309,6 @@ function mockApi(req, res, url) {
       if (dataManaged) {
         const synthetic = {
           trial_status: { eligible: false, in_trial: false, trial_status: null },
-          experiences: { experiences: [], rules: { global: { rate_limit: null, cooldown: null }, placements: {}, tiers: {} } },
         };
         return json(res, synthetic[slug]);
       }
