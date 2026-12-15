@@ -211,6 +211,8 @@ pub struct ClaudeLocalResult {
     pub message: String,
 }
 
+const PROXY_RECOVERY_COOLDOWN: Duration = Duration::from_secs(60);
+
 struct BackendRuntime {
     child: Child,
     stdin: Option<ChildStdin>,
@@ -218,6 +220,7 @@ struct BackendRuntime {
     instance_id: String,
     config_hash: String,
     auto_recovered: bool,
+    restart_not_before: Instant,
     gateway_token: String,
 }
 
@@ -285,6 +288,10 @@ fn executable(source: &Path) -> PathBuf {
 
 /// 官方应用自带的页面资源目录：mac 在 bundle 里，Windows 在 exe 旁边的 `resources/`。
 fn desktop_resources(source: &Path) -> PathBuf {
+    #[cfg(test)]
+    if let Some(dir) = std::env::var_os("CLAUDE_LOCAL_TEST_DESKTOP_RESOURCES") {
+        return PathBuf::from(dir);
+    }
     if cfg!(windows) {
         source
             .parent()
@@ -2251,6 +2258,15 @@ fn runtime_status() -> Option<(u16, String, String, Value)> {
 }
 
 fn recover_exited_proxy(root: &Path, processes: &str) -> Result<()> {
+    recover_exited_proxy_with(root, || Ok(processes.to_string()))
+}
+
+/// 检查本宿主拉起的代理是否意外退出；若已退出且满足冷却窗、配置未变且 Claude 仍绑定原端口，
+/// 则在原端口自动拉起。正常存活时仅做一次无阻塞 `try_wait()` 即返回，绝不额外枚举进程。
+fn recover_exited_proxy_with(
+    root: &Path,
+    list_processes: impl FnOnce() -> Result<String>,
+) -> Result<()> {
     let Ok(_guard) = OPERATION.try_lock() else {
         return Ok(());
     };
@@ -2264,22 +2280,30 @@ fn recover_exited_proxy(root: &Path, processes: &str) -> Result<()> {
     };
     let port = runtime.port;
     let previous_hash = runtime.config_hash.clone();
-    let auto_recovered = runtime.auto_recovered;
+    let restart_not_before = runtime.restart_not_before;
     slot.take();
     drop(slot);
     host().diagnostic("claude_local.proxy_exited", json!({ "port": port, "exitCode": exit.code() }));
+    // 自恢复后 60 秒内再次崩溃即停止重试，避免循环拉起；稳定运行超过冷却窗后再偶发退出可继续自愈。
+    if Instant::now() < restart_not_before {
+        return Ok(());
+    }
     let config = host().load_config()?;
-    if auto_recovered
-        || resume_port(false, Some(port), processes, config.enabled).is_none()
-        || previous_hash != config_hash(&config)
-    {
+    if !config.enabled || config.three_p_mode || previous_hash != config_hash(&config) {
+        return Ok(());
+    }
+    let processes = list_processes()?;
+    if resume_port(false, Some(port), &processes, config.enabled).is_none() {
         return Ok(());
     }
     let node = node_runtime().context("未找到支持 fetch 和 WebSocket 的 Node.js")?;
+    install_assets(root)?;
     let upstream = host().prepare_upstream(&config)?;
+    sync_model_compact_windows(root, &config, &upstream);
     start_backend(root, &node, &config, &upstream, Some(port))?;
     if let Some(runtime) = runtime_slot().lock().unwrap_or_else(|error| error.into_inner()).as_mut() {
         runtime.auto_recovered = true;
+        runtime.restart_not_before = Instant::now() + PROXY_RECOVERY_COOLDOWN;
     }
     host().diagnostic("claude_local.proxy_recovered", json!({ "port": port }));
     Ok(())
@@ -2747,6 +2771,7 @@ fn start_backend(
                 instance_id: instance,
                 config_hash: config_hash(config),
                 auto_recovered: false,
+                restart_not_before: Instant::now(),
                 gateway_token: upstream.token.clone(),
             });
             Ok(port)
@@ -4294,6 +4319,11 @@ pub fn try_takeover_unmanaged_desktop(ignored_pids: &[u32]) -> Result<TakeoverOu
     if !platform_supported() {
         return Ok(TakeoverOutcome::Idle);
     }
+    // 后台常驻托盘时也保持已接管 Desktop 的本地代理连通，与是否开启自动接管无关；
+    // 代理存活时仅做无阻塞 try_wait 即返回，不产生进程枚举开销。
+    if let Err(error) = recover_exited_proxy_with(&root_dir(), claude_processes) {
+        host().diagnostic("claude_local.proxy_recovery_failed", json!({ "message": format!("{error:#}") }));
+    }
     let config = host().load_config()?;
     if !config.auto_takeover || !config.enabled {
         return Ok(TakeoverOutcome::Idle);
@@ -4518,8 +4548,31 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "macos")]
-    #[ignore = "requires an installed Claude Desktop and Node.js"]
     fn exited_proxy_recovers_on_the_attached_port_only_with_unchanged_config() {
+        // Host 为进程级单例，单独拉起子测试进程并使用隔离的最小网页资源，避免受并行测试或本机 Claude 安装状态影响。
+        const CHILD: &str = "CLAUDE_LOCAL_RECOVERY_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let resources = tempfile::tempdir().unwrap();
+            let web = resources.path().join("ion-dist");
+            fs::create_dir(&web).unwrap();
+            fs::write(
+                web.join("index.html"),
+                r#"<html data-build-id="recovery-test"><head></head><body></body></html>"#,
+            )
+            .unwrap();
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "backend::tests::exited_proxy_recovers_on_the_attached_port_only_with_unchanged_config",
+                ])
+                .env("CLAUDE_LOCAL_TEST_DESKTOP_RESOURCES", resources.path())
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let Some(node) = node_runtime() else { return };
         struct TestHost {
             state: PathBuf,
             config: Mutex<ClaudeLocalSettings>,
@@ -4555,11 +4608,11 @@ mod tests {
         let root = root_dir();
         install_assets(&root).unwrap();
         prepare_ca(&root).unwrap();
-        let node = node_runtime().unwrap();
         let port = start_backend(&root, &node, &config, &upstream, None).unwrap();
         let attached = format!("1 /Applications/Claude.app/Contents/MacOS/Claude {}", proxy_flag(port));
         let old_pid = runtime_slot().lock().unwrap().as_ref().unwrap().child.id();
-        recover_exited_proxy(&root, &attached).unwrap();
+        // 存活期间不应触发进程枚举回调
+        recover_exited_proxy_with(&root, || panic!("live proxy must not enumerate processes")).unwrap();
         assert_eq!(runtime_slot().lock().unwrap().as_ref().unwrap().child.id(), old_pid);
         {
             let mut slot = runtime_slot().lock().unwrap();
@@ -4590,6 +4643,7 @@ mod tests {
         assert_eq!(recovered.0, port);
         assert_ne!(runtime_slot().lock().unwrap().as_ref().unwrap().child.id(), old_pid);
         assert!(root.join("proxy.previous.log").is_file());
+        // 冷却窗内（< 60s）再次退出不得循环重启
         {
             let mut slot = runtime_slot().lock().unwrap();
             let child = &mut slot.as_mut().unwrap().child;
@@ -4598,6 +4652,18 @@ mod tests {
         }
         recover_exited_proxy(&root, &attached).unwrap();
         assert!(runtime_slot().lock().unwrap().is_none());
+        // 稳定运行超过冷却窗后（模拟 restart_not_before 已过期）再次偶发退出可继续恢复
+        start_backend(&root, &node, &config, &upstream, Some(port)).unwrap();
+        {
+            let mut slot = runtime_slot().lock().unwrap();
+            let runtime = slot.as_mut().unwrap();
+            runtime.auto_recovered = true;
+            runtime.restart_not_before = Instant::now() - Duration::from_secs(1);
+            runtime.child.kill().unwrap();
+            runtime.child.wait().unwrap();
+        }
+        recover_exited_proxy(&root, &attached).unwrap();
+        assert_eq!(runtime_status().unwrap().0, port);
     }
 
     #[test]

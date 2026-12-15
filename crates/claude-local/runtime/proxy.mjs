@@ -1367,12 +1367,16 @@ function allowProjectImages(result, template) {
 // - 1106965831 (ccr_thinking_token_count)：思考 token 计数展示
 // - 1235690166 (cai_epitaxy_worktree)：Code 文件夹 worktree UI
 // - 3507975928：定时任务复用已批准权限（approvedPermissions）
+// - 3774822426 (epitaxy_pr_panel) / 2240312754 (epitaxy_project_pr_tile)：Code 右侧原生 PR 详情面板与项目 PR 卡片（直连本机 gh CLI，无云端依赖）
 // - 4112513247 (frontend_preview_external_domains)：内置浏览器外站浏览与 URL 地址栏（缺失会降级为 legacyPreview、无地址栏）
 // - 1658632017 / 1868684740 / 3625719812 (yukon_silver_thinking / settings / folders)：Cowork 思考模式、设置页与多目录选择
 // - 2811031977 (cowork_warn_midsession_model_main)：Cowork 会话中途切换模型提示
 // - 2431502897 (cowork_subagent_model)：子代理模型默认 inherit（对齐官方 3P 与代理模型映射）
 // - 3007887412 (cowork_referrals)：关闭云端推荐码入口
-const LOCAL_WEB_CODE_FEATURE_IDS = ["520984675", "1709592054", "151700879", "1106965831", "1235690166", "3507975928"];
+const LOCAL_WEB_CODE_FEATURE_IDS = [
+  "520984675", "1709592054", "151700879", "1106965831",
+  "1235690166", "3507975928", "3774822426", "2240312754",
+];
 const LOCAL_WEB_BROWSER_FEATURE_IDS = ["4112513247"];
 const LOCAL_WEB_COWORK_FEATURE_IDS = ["1658632017", "1868684740", "3625719812", "2811031977"];
 function enableLocalWebFeatures(result, template) {
@@ -2289,6 +2293,7 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
       //   * 2094727775：低流量网络暂停 warm 下载（574954405/2341459129 为反转 killswitch，true 会关闭 Bash 内存压力监控与 NetworkService 崩溃恢复，必须保持关闭）
       //   * 3946462706 / 4113347374：SSH 远程会话优先系统 OpenSSH 传输
       //   * 275616732 / 2572195078 / 45599298：scratch 文件预览、MCP 服务端提问应用内应答、会话 goal 目标跟踪
+      //   * 846970509：本地 PR CI Monitor / Auto-fix 增强提示词与防注入边界（走本机 gh CLI，官方 3P 强制开启）
       //   （默认保留官方本地能力，仍不强开依赖云端的 2115990222 与 16GB 机器易颠簸的 2543758118 Spare 预热池；
       //     继续省略 7 个自动更新门控防止静默升级破坏按版本适配）
       for (const id of [
@@ -2302,7 +2307,7 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
         "1992087837", "3419386423", "4209944320", "2036470228",
         "2537760906", "2094727775",
         "3946462706", "4113347374",
-        "275616732", "2572195078", "45599298",
+        "275616732", "2572195078", "45599298", "846970509",
       ]) {
         features[id] = forcedDesktopFeature(true);
       }
@@ -2610,17 +2615,6 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
     return json(res, { plugins: [], has_more: false });
   }
   if (/\/library(\/|$)/.test(p)) return json(res, pageShape);
-  // Code 模式 OAuth：刷新 token（被通用 /v1/ 兜底吃掉会导致 stale_relogin 常驻）
-  if (p === "/v1/oauth/token" && req.method === "POST") {
-    return json(res, {
-      access_token: "claude-local-access-" + crypto.randomBytes(16).toString("hex"),
-      refresh_token: "claude-local-refresh-" + crypto.randomBytes(16).toString("hex"),
-      token_type: "bearer",
-      expires_in: 86400,
-      scope: "user:profile user:inference user:sessions:claude_code",
-      created_at: Math.floor(Date.now() / 1000),
-    });
-  }
   // Code 会话列表（/v1/code/sessions）：支持按 chat_project_id 过滤。
   if (/^\/v1\/code\/sessions$/.test(p) && method === "GET" && url.searchParams.get("chat_project_id")) {
     const projectId = url.searchParams.get("chat_project_id");
@@ -4280,6 +4274,65 @@ function safeParseUrl(rawUrl, base) {
   }
 }
 
+// Desktop 19 的 oauth-v2 从主窗口域（claude.ai / claude.com）发起授权，换票仍可能走 api.anthropic.com。
+// 两端共享授权码与 scope，避免主站通用 /v1/* 兜底返回 {} 引发 session_stale_relogin。
+function handleDesktopOauth(req, res, url, isMainClaudeHost) {
+  const pathname = url.pathname.replace(/\/+$/, "");
+  if (req.method === "GET" && /^\/v1\/oauth\/[^/]+\/authorize$/.test(pathname)) {
+    json(res, { session_stale_for_elevated_grant: false });
+    return true;
+  }
+  if (req.method !== "POST") return false;
+  if (/^\/(v1\/)?oauth\/([^/]+\/)?authorize$/.test(pathname)) {
+    readBody(req, (raw) => {
+      const body = decodeJsonBody(req, raw) ?? {};
+      const code = "local-auth-code-" + crypto.randomUUID().slice(0, 8);
+      if (typeof body.scope === "string" && body.scope.trim()) {
+        if (OAUTH_CODE_SCOPES.size >= 64) {
+          OAUTH_CODE_SCOPES.delete(OAUTH_CODE_SCOPES.keys().next().value);
+        }
+        OAUTH_CODE_SCOPES.set(code, body.scope.trim());
+      }
+      const redirect = typeof body.redirect_uri === "string" && URL.canParse(body.redirect_uri)
+        ? new URL(body.redirect_uri)
+        : new URL("claude://oauth/callback");
+      redirect.searchParams.set("code", code);
+      if (typeof body.state === "string") redirect.searchParams.set("state", body.state);
+      json(res, { redirect_uri: redirect.href, code, state: body.state });
+    });
+    return true;
+  }
+  if (pathname === "/v1/oauth/token/revoke") {
+    readBody(req, () => json(res, {}));
+    return true;
+  }
+  if (pathname !== "/v1/oauth/token") return false;
+  readBody(req, (raw) => {
+    const body = decodeJsonBody(req, raw) ?? {};
+    const requested = typeof body.scope === "string" ? body.scope.trim() : "";
+    const scope = requested || (typeof body.code === "string" ? OAUTH_CODE_SCOPES.get(body.code) : undefined);
+    if (typeof body.code === "string") OAUTH_CODE_SCOPES.delete(body.code);
+    if (isMainClaudeHost) {
+      return json(res, {
+        access_token: "claude-local-access-" + crypto.randomBytes(16).toString("hex"),
+        refresh_token: "claude-local-refresh-" + crypto.randomBytes(16).toString("hex"),
+        token_type: "bearer",
+        expires_in: 86400,
+        scope: scope || "user:profile user:inference user:sessions:claude_code",
+        created_at: Math.floor(Date.now() / 1000),
+      });
+    }
+    json(res, {
+      access_token: "local-access-" + crypto.randomUUID(),
+      refresh_token: "local-refresh-" + crypto.randomUUID(),
+      token_type: "Bearer",
+      expires_in: 28800,
+      ...(scope ? { scope } : {}),
+    });
+  });
+  return true;
+}
+
 function handle(req, res, hostHeader) {
   const host = hostHeader || "claude.ai";
   const url = safeParseUrl(req.url, `https://${host}`);
@@ -4304,6 +4357,11 @@ function handle(req, res, hostHeader) {
 
   const hostName = url.hostname.toLowerCase();
   const isMainClaudeHost = /^(claude\.ai|www\.claude\.ai|claude\.com|www\.claude\.com)$/.test(hostName);
+
+  if (MODE !== "passthrough" && (isMainClaudeHost || /(^|\.)anthropic\.com$/.test(hostName)) &&
+      /^\/(v1\/)?oauth\//.test(url.pathname) && handleDesktopOauth(req, res, url, isMainClaudeHost)) {
+    return;
+  }
 
   // Artifacts：MCP 端点（主站与 api.anthropic.com 均可用），经鉴权闸。
   if (req.method === "POST" && url.pathname === "/api/artifacts/mcp") {
@@ -4573,57 +4631,7 @@ function handle(req, res, hostHeader) {
     if (MODE !== "passthrough" && /(^|\.)(anthropic\.com|claude\.ai|claude\.com)$/i.test(host)) {
       if (handleBrowserExtensionPolicyCheck(req, res, url)) return;
     }
-    // api.anthropic.com 的 OAuth 换票链本地化：authorize 回 redirect_uri(带 code)，token 回凭据。
-    // 真服务器会拒掉我们种的假 sessionKey，导致 oauth-v2 fresh exchange 失败、
-    // 客户端判 session_stale_relogin → "Couldn't verify your sign-in"。
     if (MODE !== "passthrough" && /(^|\.)anthropic\.com$/i.test(host)) {
-      // GET 探测：会话是否对 elevate grant 过期 → false 即新鲜
-      if (req.method === "GET" && /^\/v1\/oauth\/[^/]+\/authorize$/.test(url.pathname)) {
-        return json(res, { session_stale_for_elevated_grant: false });
-      }
-      if (req.method === "POST" && /^\/(v1\/)?oauth\/([^/]+\/)?authorize$/.test(url.pathname)) {
-        return readBody(req, (raw) => {
-          const authCode = "local-auth-code-" + crypto.randomUUID().slice(0, 8);
-          try {
-            const j = JSON.parse(raw.toString("utf8"));
-            if (typeof j.scope === "string" && j.scope.trim()) {
-              if (OAUTH_CODE_SCOPES.size >= 64) {
-                OAUTH_CODE_SCOPES.delete(OAUTH_CODE_SCOPES.keys().next().value);
-              }
-              OAUTH_CODE_SCOPES.set(authCode, j.scope.trim());
-            }
-            const rt = String(j.redirect_uri || "claude://oauth/callback");
-            const sep = rt.includes("?") ? "&" : "?";
-            const loc = `${rt}${sep}code=${authCode}${j.state ? `&state=${encodeURIComponent(j.state)}` : ""}`;
-            return json(res, { redirect_uri: loc, code: authCode, state: j.state });
-          } catch {
-            return json(res, { redirect_uri: `claude://oauth/callback?code=${authCode}`, code: authCode });
-          }
-        });
-      }
-      if (req.method === "POST" && url.pathname === "/v1/oauth/token/revoke") {
-        return readBody(req, () => json(res, {}));
-      }
-      if (req.method === "POST" && url.pathname === "/v1/oauth/token") {
-        return readBody(req, (raw) => {
-          let scope;
-          try {
-            const body = JSON.parse(raw.toString("utf8"));
-            scope = typeof body.scope === "string" && body.scope.trim() ? body.scope.trim() : undefined;
-            if (!scope && typeof body.code === "string" && OAUTH_CODE_SCOPES.has(body.code)) {
-              scope = OAUTH_CODE_SCOPES.get(body.code);
-              OAUTH_CODE_SCOPES.delete(body.code);
-            }
-          } catch {}
-          return json(res, {
-            access_token: "local-access-" + crypto.randomUUID(),
-            refresh_token: "local-refresh-" + crypto.randomUUID(),
-            token_type: "Bearer",
-            expires_in: 28800,
-            ...(scope ? { scope } : {}),
-          });
-        });
-      }
       // oauth profile / account：authorize 后的身份与订阅档位确认
       if (req.method === "GET" && url.pathname === "/api/oauth/profile") {
         const { fullName } = savedAccountFields();
@@ -5285,7 +5293,7 @@ function passThrough(clientSocket, host, port, head) {
   };
 
   if (UPSTREAM_PROXY && !isLoopbackHost(host)) {
-    const authority = host.includes(":") && !host.startsWith("[") ? `[${host}]:${port}` : `${host}:${port}`;
+    const authority = net.isIPv6(host) ? `[${host}]:${port}` : `${host}:${port}`;
     pending = http.request({
       host: UPSTREAM_PROXY.hostname,
       port: Number(UPSTREAM_PROXY.port || 80),
@@ -5316,6 +5324,7 @@ function parseConnectAuthority(raw) {
     const closeIdx = text.indexOf("]");
     if (closeIdx <= 1) return null;
     host = text.slice(1, closeIdx);
+    if (!net.isIPv6(host)) return null;
     const rest = text.slice(closeIdx + 1);
     if (rest) {
       if (!rest.startsWith(":")) return null;
@@ -5329,8 +5338,9 @@ function parseConnectAuthority(raw) {
     } else {
       host = text;
     }
+    if (!host || /[\s:\[\]@/?#]/.test(host)) return null;
   }
-  if (!host || /\s/.test(host) || !/^\d{1,5}$/.test(portStr)) return null;
+  if (!/^\d{1,5}$/.test(portStr)) return null;
   const port = Number(portStr);
   if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
   return { host, port };

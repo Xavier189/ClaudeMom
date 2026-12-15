@@ -1039,7 +1039,9 @@ test("pass-through tunnels use the configured upstream proxy and abort when Clau
     socket.write("hello");
     assert.equal((await once(socket, "data"))[0].toString(), "hello");
     socket.destroy();
-    assert.deepEqual(connects, ["example.test:443"]);
+    const ipv6 = await tunnel(instance, "[2001:db8::1]:8443");
+    ipv6.destroy();
+    assert.deepEqual(connects, ["example.test:443", "[2001:db8::1]:8443"]);
 
     // Claude 等不及先关掉：本代理要同时取消发往出站代理的那条，不在后台继续等。
     const pending = net.connect(instance.port, "127.0.0.1");
@@ -1057,6 +1059,70 @@ test("pass-through tunnels use the configured upstream proxy and abort when Clau
       await closeServer(upstreamProxy);
     }
   }
+});
+
+test("invalid CONNECT targets and Host headers fail only that request and leave the managed proxy reachable", async () => {
+  const instance = await start();
+  try {
+    for (const target of ["localhost:65536", "localhost:bad", "localhost:0", "[not-an-ip]:443"]) {
+      const connect = http.request({ host: "127.0.0.1", port: instance.port, method: "CONNECT", path: target });
+      connect.end();
+      const [response, socket] = await once(connect, "connect");
+      socket.destroy();
+      assert.equal(response.statusCode, 400, `CONNECT ${target} should return 400`);
+    }
+    const invalid = await request(instance, "/", { host: "claude.ai", extraHeaders: { host: "claude.ai:bad" } });
+    assert.equal(invalid.status, 400);
+    assert.equal((await request(instance, "/__codex_claude_local/health")).status, 200);
+  } finally {
+    await stop(instance);
+  }
+});
+
+test("Desktop OAuth on the main site preserves redirect state and scope across hosts (#64)", async () => {
+  // Desktop 19 从主窗口域发起授权，可能在另一域换票，两端必须共享授权码与 scope。
+  for (const [host, tokenHost] of [["claude.ai", "api.anthropic.com"], ["claude.com", "claude.com"]]) {
+    const endpoint = "/v1/oauth/org-1/authorize";
+    const probe = await request(service, endpoint, { host });
+    assert.equal(probe.status, 200);
+    assert.equal(probe.json.session_stale_for_elevated_grant, false);
+
+    const state = `state-${host}`;
+    const scope = "user:profile user:inference user:sessions:claude_code";
+    const auth = await request(service, endpoint, {
+      host,
+      body: { redirect_uri: "claude://oauth/callback?client=desktop", state, scope },
+    });
+    assert.equal(auth.status, 200);
+    const redirect = new URL(auth.json.redirect_uri);
+    assert.equal(redirect.searchParams.get("client"), "desktop");
+    assert.ok(auth.json.code);
+    assert.equal(redirect.searchParams.get("code"), auth.json.code);
+    assert.equal(redirect.searchParams.get("state"), state);
+    assert.equal(auth.json.state, state);
+
+    const token = await request(service, "/v1/oauth/token", {
+      host: tokenHost,
+      body: { grant_type: "authorization_code", code: auth.json.code },
+    });
+    assert.equal(token.status, 200);
+    assert.equal(token.json.scope, scope);
+    assert.ok(token.json.access_token && token.json.refresh_token);
+
+    const revoke = await request(service, "/v1/oauth/token/revoke", {
+      host,
+      body: { token: token.json.access_token },
+    });
+    assert.equal(revoke.status, 200);
+    assert.deepEqual(revoke.json, {});
+  }
+  const refresh = await request(service, "/v1/oauth/token", {
+    host: "claude.ai",
+    body: { grant_type: "refresh_token" },
+  });
+  assert.equal(refresh.status, 200);
+  assert.ok(refresh.json.scope.includes("user:sessions:claude_code"));
+  assert.ok(refresh.json.created_at > 0);
 });
 
 test("clean managed runtime uses synthetic bootstrap and configured catalogs without private recordings", async () => {
@@ -2585,6 +2651,7 @@ test("free-tier recorded templates unlock local user access features and v6 desk
     }
     for (const id of [
       "520984675", "1709592054", "151700879", "1106965831", "1235690166", "3507975928",
+      "3774822426", "2240312754",
       "4112513247", "1658632017", "1868684740", "3625719812", "2811031977",
     ]) {
       assert.deepEqual(bootstrap.org_growthbook.features[id], { defaultValue: true }, `web growthbook ${id}`);
@@ -2643,7 +2710,7 @@ test("free-tier recorded templates unlock local user access features and v6 desk
     assert.equal(statusOf(features, "computer_use"), "blocked_by_org_tier");
     assert.equal(statusOf(features, "work_across_apps"), "available");
     assert.equal(bootstrap.account.capabilities.includes("cowork"), false);
-    for (const id of ["520984675", "1709592054"]) {
+    for (const id of ["520984675", "1709592054", "3774822426", "2240312754"]) {
       assert.deepEqual(bootstrap.org_growthbook.features[id], { defaultValue: true }, `web code ${id} stays on`);
     }
     for (const id of ["4112513247", "1658632017", "1868684740", "3625719812", "2811031977"]) {
@@ -3946,6 +4013,7 @@ test("managed desktop features unlock Quick Write, Watch Record, Simulator, Arti
     assert.equal(f["596112014"].value, "packages", "iOS simulator build cache should default to packages");
     assert.equal(f["1129419822"], undefined, "retired gate 1129419822 stays omitted");
     assert.equal(f["510851244"].value, true, "async gitStatus.listNewFiles gate 510851244 stays on");
+    assert.equal(f["846970509"].value, true, "local PR CI auto-fix prompt gate 846970509 stays on");
     // ArtifactApps tiers 1-3
     for (const id of ["2701212339", "3983690295", "3574866070"]) {
       assert.equal(f[id].value, true, `artifactApps flag ${id} should be on`);
