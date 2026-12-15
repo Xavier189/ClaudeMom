@@ -2652,12 +2652,13 @@ test("free-tier recorded templates unlock local user access features and v6 desk
     for (const id of [
       "520984675", "1709592054", "151700879", "1106965831", "1235690166", "3507975928",
       "3774822426", "2240312754",
-      "4112513247", "1658632017", "1868684740", "3625719812", "2811031977",
+      "4112513247", "1658632017", "1868684740", "3625719812", "3460532425", "3353525254", "2811031977",
     ]) {
       assert.deepEqual(bootstrap.org_growthbook.features[id], { defaultValue: true }, `web growthbook ${id}`);
     }
     assert.deepEqual(bootstrap.org_growthbook.features["2431502897"], { defaultValue: "inherit" }, "cowork_subagent_model=inherit");
     assert.deepEqual(bootstrap.org_growthbook.features["3007887412"], { defaultValue: false }, "cowork_referrals=false");
+    assert.deepEqual(bootstrap.org_growthbook.features["1044983804"], { defaultValue: false }, "cowork_upsell_banner=false");
     const desktop = (await request(defaultInstance, "/api/desktop/features", { host: "claude.ai" })).json.features;
     for (const id of [
       "17519066", "1037176078", "2885273120", "3613815716", "3990395613", "2464731750", "1856403889", "3868149774", "4137635339", "2404871234",
@@ -2674,7 +2675,7 @@ test("free-tier recorded templates unlock local user access features and v6 desk
       "2537760906", "2094727775",
       "3946462706", "4113347374",
       "275616732", "2572195078", "45599298",
-      "123929380", "245679952", "286376943", "1696890383", "2940196192",
+      "123929380", "245679952", "286376943", "1696890383", "2940196192", "3444158716",
     ]) {
       assert.equal(desktop[id].on, true, id);
       assert.equal(desktop[id].value, true, id);
@@ -2713,14 +2714,14 @@ test("free-tier recorded templates unlock local user access features and v6 desk
     for (const id of ["520984675", "1709592054", "3774822426", "2240312754"]) {
       assert.deepEqual(bootstrap.org_growthbook.features[id], { defaultValue: true }, `web code ${id} stays on`);
     }
-    for (const id of ["4112513247", "1658632017", "1868684740", "3625719812", "2811031977"]) {
+    for (const id of ["4112513247", "1658632017", "1868684740", "3625719812", "3460532425", "3353525254", "2811031977"]) {
       assert.deepEqual(bootstrap.org_growthbook.features[id], { defaultValue: false }, `web cowork ${id} follows cowork=0`);
     }
     const desktop = (await request(disabledInstance, "/api/desktop/features", { host: "claude.ai" })).json.features;
     for (const id of [
       "17519066", "1037176078", "2885273120", "3613815716", "3990395613", "2464731750", "1856403889", "3868149774", "4137635339", "2404871234",
       "4293378213", "2486083521", "36693946", "2461748452",
-      "123929380", "245679952", "286376943", "1696890383", "2940196192",
+      "123929380", "245679952", "286376943", "1696890383", "2940196192", "3444158716",
     ]) {
       assert.equal(desktop[id].on, false, id);
       assert.equal(desktop[id].value, false, id);
@@ -3747,10 +3748,34 @@ test("Artifacts proxy enforces MCP origin/subdomain auth, raw preview isolation,
     },
   });
 
-  // user_artifacts & count 反映本地作品
+  // 本地 Typed Frame Artifacts 统一通过 /api/frame/artifacts 暴露；旧版 /user_artifacts 必须保持空表，
+  // 否则上传文件选择器会把不含 preview 的 Typed Frame 行当成 legacy chat snippet 导致 r.preview.replace 崩溃。
+  const frameList = await request(service, "/api/frame/artifacts?rel=all&limit=100", { host: "claude.ai" });
+  assert.equal(frameList.status, 200);
+  assert.ok(frameList.json.artifacts.some((row) => row.id === slug && row.kind === "page"));
+  const legacyList = await request(service, "/api/organizations/local/user_artifacts", { host: "claude.ai" });
+  assert.equal(legacyList.status, 200);
+  assert.deepEqual(legacyList.json, { artifacts: [] });
   const count = await request(service, "/api/organizations/local/user_artifacts/count", { host: "claude.ai" });
   assert.equal(count.status, 200);
-  assert.ok(count.json.count >= 1);
+  assert.deepEqual(count.json, { count: 0 });
+
+  // Cowork BFF 契约与缺失缩略图 404 回归
+  const filethumb = await request(service, `/api/frame/filethumb/${slug}?org=local`, { host: "claude.ai" });
+  assert.equal(filethumb.status, 404);
+  const safetyFlags = await request(service, "/api/organizations/local/cowork/safety_flags/batch", {
+    host: "claude.ai",
+    body: { message_ids: ["m1"] },
+  });
+  assert.equal(safetyFlags.status, 200);
+  assert.deepEqual(safetyFlags.json, { flags_by_message_id: {} });
+  const coworkSessions = await request(service, "/api/organizations/local/cowork/sessions", { host: "claude.ai" });
+  assert.equal(coworkSessions.status, 200);
+  assert.deepEqual(coworkSessions.json.sessions, []);
+  const scheduledTasks = await request(service, "/api/organizations/local/cowork/scheduled_tasks", { host: "claude.ai" });
+  assert.equal(scheduledTasks.status, 200);
+  assert.deepEqual(scheduledTasks.json.triggers, []);
+  assert.deepEqual(scheduledTasks.json.tasks, []);
 
   // raw 预览在主站必须 404，在内容子域返回 200 + sandbox CSP
   const rawMain = await request(service, `/__claude_local/artifacts/${slug}/raw`, { host: "claude.ai" });

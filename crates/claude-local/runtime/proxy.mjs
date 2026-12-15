@@ -1370,15 +1370,17 @@ function allowProjectImages(result, template) {
 // - 3774822426 (epitaxy_pr_panel) / 2240312754 (epitaxy_project_pr_tile)：Code 右侧原生 PR 详情面板与项目 PR 卡片（直连本机 gh CLI，无云端依赖）
 // - 4112513247 (frontend_preview_external_domains)：内置浏览器外站浏览与 URL 地址栏（缺失会降级为 legacyPreview、无地址栏）
 // - 1658632017 / 1868684740 / 3625719812 (yukon_silver_thinking / settings / folders)：Cowork 思考模式、设置页与多目录选择
+// - 3460532425 (yukon_silver_fishing)：Cowork `@` 引用（本地工作文件夹文件 listFilesInFolder / 项目 / 桌面窗口）
+// - 3353525254 (yukon_silver_clocks)：Cowork 本地定时任务 UI（与桌面端 2537760906/3300773012/1648655587 配套）
 // - 2811031977 (cowork_warn_midsession_model_main)：Cowork 会话中途切换模型提示
 // - 2431502897 (cowork_subagent_model)：子代理模型默认 inherit（对齐官方 3P 与代理模型映射）
-// - 3007887412 (cowork_referrals)：关闭云端推荐码入口
+// - 3007887412 / 1044983804 (cowork_referrals / cowork_upsell_banner)：关闭云端推荐码入口与免费版升级推销横幅
 const LOCAL_WEB_CODE_FEATURE_IDS = [
   "520984675", "1709592054", "151700879", "1106965831",
   "1235690166", "3507975928", "3774822426", "2240312754",
 ];
 const LOCAL_WEB_BROWSER_FEATURE_IDS = ["4112513247"];
-const LOCAL_WEB_COWORK_FEATURE_IDS = ["1658632017", "1868684740", "3625719812", "2811031977"];
+const LOCAL_WEB_COWORK_FEATURE_IDS = ["1658632017", "1868684740", "3625719812", "3460532425", "3353525254", "2811031977"];
 function enableLocalWebFeatures(result, template) {
   if (!runtime.managed || !template?.org_growthbook?.features || !result.org_growthbook?.features) return;
   const browserEnabled = runtime.cowork && runtime.builtinBrowser;
@@ -1388,6 +1390,7 @@ function enableLocalWebFeatures(result, template) {
     ...LOCAL_WEB_COWORK_FEATURE_IDS.map((id) => [id, { defaultValue: runtime.cowork }]),
     ["2431502897", { defaultValue: "inherit" }],
     ["3007887412", { defaultValue: false }],
+    ["1044983804", { defaultValue: false }],
   ]);
   result.org_growthbook = {
     ...result.org_growthbook,
@@ -2326,7 +2329,8 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
       // - 245679952 / 286376943：技能建议与参数提示
       // - 1696890383：Cowork 本地记忆指引注入（CLAUDE_COWORK_MEMORY_GUIDELINES）
       // - 2940196192：官方 coworkArtifacts 本地产物列表与产物内推理
-      for (const id of ["123929380", "245679952", "286376943", "1696890383", "2940196192"]) {
+      // - 3444158716：Cowork 内联交互可视化（inline_visualizations / imagineSection，官方 19.9903.1 forced=true）
+      for (const id of ["123929380", "245679952", "286376943", "1696890383", "2940196192", "3444158716"]) {
         features[id] = forcedDesktopFeature(runtime.cowork);
       }
       // 并行子会话（sideSessions + 857846362 btwChildSessions/jollyOrigami，默认开，可按需关闭）。
@@ -2500,11 +2504,15 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
   if (method === "GET" && /^\/api\/stripe\/[^/]+\/invoices$/.test(p)) {
     return json(res, { invoices: [], next_page: null });
   }
+  // /user_artifacts 是旧版 Chat Snippet Artifacts 端点（要求每行含 string 类型的 preview、artifact_identifier、
+  // chat_conversation_uuid）；本地 Typed Frame Artifacts 已由 /api/frame/artifacts 提供（via: "mention"）。
+  // 若把 Typed Frame 行塞进 /user_artifacts，上传文件选择器（c3a79b8bc / c451aa4bc）会按 via: "file" 渲染预览并调用
+  // r.preview.replace(...)，因 preview 为 undefined 直接触发白屏崩溃（TypeError -> Fatal Error Boundary）。
   if (method === "GET" && /^\/api\/organizations\/[^/]+\/user_artifacts$/.test(p)) {
-    return json(res, { artifacts: artifactService.artifacts.listArtifacts() });
+    return json(res, { artifacts: [] });
   }
   if (method === "GET" && /^\/api\/organizations\/[^/]+\/user_artifacts\/count$/.test(p)) {
-    return json(res, { count: artifactService.artifacts.listArtifacts().length });
+    return json(res, { count: 0 });
   }
   if (method === "GET" && /^\/api\/organizations\/[^/]+\/published_artifacts$/.test(p)) {
     return json(res, []);
@@ -2700,12 +2708,27 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
     return json(res, { ...pageShape, marketplaces: [] });
   }
   // /api/frame/* 已由 artifactService.handleFrameApi 处理；这里只兜未被其覆盖的子路径。
+  // 缺失的文件缩略图必须返回 404（不能落到 200 JSON pageShape，否则 <img> 解码报错）。
+  if (method === "GET" && p.startsWith("/api/frame/filethumb/")) {
+    return json(res, { error: { type: "not_found_error" } }, 404);
+  }
   if (method === "GET" && p === "/api/frame/types/defaults") return json(res, { ...pageShape, defaults: [] });
   if (method === "GET" && p === "/api/frame/gallery") return json(res, { ...pageShape, artifacts: [], frames: [] });
   if (p.startsWith("/api/frame/")) return json(res, pageShape);
   if (method === "GET" && /^\/api\/organizations\/[^/]+\/plugins\/registry$/.test(p)) return json(res, { data: [] });
   // 客户端按 plugin id 读取元数据字典，每个值都必须是对象。
   if (p.endsWith("/cowork_plugin_metadata")) return json(res, {});
+  // Cowork 安全标记批查：必须在末尾 `/feature|flags|eligib/` 兜底前拦截，避免返回 BOOTSTRAP.feature_flags。
+  if (method === "POST" && /^\/api\/organizations\/[^/]+\/cowork\/safety_flags\/batch$/.test(p)) {
+    return json(res, { flags_by_message_id: {} });
+  }
+  // Cowork 远端会话/定时任务列表兜底：返回合法空数组结构，避免落到裸 {}。
+  if (method === "GET" && /^\/api\/organizations\/[^/]+\/cowork\/sessions$/.test(p)) {
+    return json(res, { sessions: [], data: [], items: [], has_more: false, next_cursor: null });
+  }
+  if (method === "GET" && /^\/api\/organizations\/[^/]+\/cowork\/scheduled_tasks$/.test(p)) {
+    return json(res, { triggers: [], tasks: [], data: [], items: [], has_more: false, next_cursor: null });
+  }
 
   // Code 模式设备注册：POST 提交 enclave 公钥注册设备行，GET 要看到 {id, k} 行；
   // 空 {} 会触发 device_register_miss(no_row_pk) → "Couldn't verify your sign-in"

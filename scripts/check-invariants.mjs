@@ -121,9 +121,9 @@ export const PERSONAL_INVARIANTS = [
   },
   {
     id: "INV-CUSTOM-07",
-    title: "1P 模板本地能力权限解锁与 v6 桌面/Web 门控（浏览器地址栏、策略放行、原地热回退、性能优化等）",
+    title: "1P 模板本地能力权限解锁与 v6 桌面/Web 门控（浏览器地址栏、策略放行、Cowork @引用/定时任务、原地热回退、性能优化等）",
     file: "crates/claude-local/runtime/proxy.mjs",
-    mustContain: ["normalizeCurrentUserAccess(", "enableLocalWebFeatures(result, template)", "handleBrowserExtensionPolicyCheck", "/api/web/domain_info/browser_extension", "/api/web/url_hash_check/browser_extension", '"4112513247"', '"17519066"', '"4293378213"', '"4219913589"', '"2812812313"'],
+    mustContain: ["normalizeCurrentUserAccess(", "enableLocalWebFeatures(result, template)", "handleBrowserExtensionPolicyCheck", "/api/web/domain_info/browser_extension", "/api/web/url_hash_check/browser_extension", '"4112513247"', '"3460532425"', '"3353525254"', '"3444158716"', '"17519066"', '"4293378213"', '"4219913589"', '"2812812313"'],
     fix: "检查 crates/claude-local/runtime/proxy.mjs 与 runtime.mjs 的 normalizeCurrentUserAccess、enableLocalWebFeatures、handleBrowserExtensionPolicyCheck 及 /api/desktop/features。",
   },
   {
