@@ -216,3 +216,22 @@ test("storage selection reconciles defaults once, preserves user choices on resc
   const actionableWhenStopped = selectableStorageItems(items, afterRescan, false);
   assert.deepEqual(actionableWhenStopped.map((item) => item.id), ["legacy_3p", "optional"]);
 });
+
+test("个人 Fork 禁用上游自动更新且所有版本声明保持一致", () => {
+  const tauriConf = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"));
+  const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
+  const cargoToml = readFileSync(new URL("../../../Cargo.toml", import.meta.url), "utf8");
+  const capabilities = JSON.parse(readFileSync(new URL("../src-tauri/capabilities/default.json", import.meta.url), "utf8"));
+  const libRs = readFileSync(new URL("../src-tauri/src/lib.rs", import.meta.url), "utf8");
+
+  const workspaceVersion = cargoToml.match(/\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"/m)?.[1];
+  assert.ok(workspaceVersion, "Cargo.toml 缺少 workspace.package.version");
+  assert.equal(tauriConf.version, workspaceVersion);
+  assert.equal(pkg.version, workspaceVersion);
+
+  assert.equal(tauriConf.bundle?.createUpdaterArtifacts, false);
+  assert.equal(tauriConf.plugins?.updater, undefined);
+  assert.doesNotMatch(JSON.stringify(tauriConf), /BigPizzaV3\/ClaudeMom\/releases/);
+  assert.ok(!capabilities.permissions.includes("updater:default"));
+  assert.doesNotMatch(libRs, /tauri_plugin_updater/);
+});

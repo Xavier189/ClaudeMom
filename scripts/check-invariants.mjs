@@ -182,6 +182,13 @@ export const PERSONAL_INVARIANTS = [
     mustContain: ["ALLOW_FORK_RELEASE", "BigPizzaV3/ClaudeMom"],
     fix: "确保 scripts/release.mjs 保留非原作者仓库拦截逻辑，避免误推 v* 标签。",
   },
+  {
+    id: "INV-FORK-02",
+    title: "个人 Fork 禁用上游 Tauri 自动更新以防覆盖本地定制",
+    file: "apps/claude-mom/src-tauri/tauri.conf.json",
+    mustContain: ['"createUpdaterArtifacts": false'],
+    fix: "检查 apps/claude-mom/src-tauri/tauri.conf.json、capabilities/default.json 与 src-tauri/src/lib.rs，确保禁用上游 updater 配置与插件注册。",
+  },
 ];
 
 const GOVERNANCE_FILES = [
