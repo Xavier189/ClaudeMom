@@ -41,8 +41,8 @@ pub fn run() {
         Err(error) => log::append("claude_local.resume_failed", serde_json::json!({ "message": format!("{error:#}") })),
     });
 
+    // 个人定制 Fork 禁用上游 Tauri 自动更新插件，防止误拉原作者包覆盖本地定制。
     let app = tauri::Builder::default()
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {

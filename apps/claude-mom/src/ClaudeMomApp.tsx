@@ -76,7 +76,7 @@ import {
   type UpstreamProfile,
 } from "./model";
 import { qrSvgData } from "./qr";
-import { checkForUpdate, currentVersion, installUpdate, type UpdateState } from "./updates";
+import { currentVersion } from "./updates";
 
 type Tab = "upstream" | "capabilities" | "extensions" | "settings";
 type Notice = { text: string; tone: "ok" | "error" } | null;
@@ -129,36 +129,10 @@ export function ClaudeMomApp() {
   }, [notice]);
 
   const [version, setVersion] = useState("");
-  const [update, setUpdate] = useState<UpdateState>({ phase: "idle" });
 
   useEffect(() => {
     void currentVersion().then(setVersion);
-    const timer = setTimeout(() => {
-      void checkForUpdate().then((result) => {
-        if (result.phase === "available") setUpdate(result);
-      });
-    }, 5000);
-    return () => clearTimeout(timer);
   }, []);
-
-  const runUpdateCheck = async () => {
-    setUpdate({ phase: "checking" });
-    const result = await checkForUpdate();
-    setUpdate(result);
-    if (result.phase === "failed") say(`检查更新失败：${result.message}`, "error");
-  };
-
-  const runInstall = async () => {
-    if (update.phase !== "available") return;
-    const { update: pendingUpdate, version: target } = update;
-    setUpdate({ phase: "downloading", version: target, percent: null });
-    try {
-      await installUpdate(pendingUpdate, (percent) => setUpdate({ phase: "downloading", version: target, percent }));
-    } catch (cause) {
-      setUpdate({ phase: "failed", message: errorText(cause) });
-      say(`更新失败：${errorText(cause)}`, "error");
-    }
-  };
 
   const acceptBook = useCallback((result: CommandResult<UpstreamBook>, keepSelection?: string | null) => {
     const next = {
@@ -504,15 +478,6 @@ export function ClaudeMomApp() {
               <span>{status.version}</span>
             </div>
           ) : null}
-          {update.phase === "available" ? (
-            <button className="cm-update-chip" onClick={() => void runInstall()} type="button">更新到 {update.version}</button>
-          ) : update.phase === "downloading" ? (
-            <span className="cm-update-chip">正在更新{update.percent != null ? ` · ${update.percent}%` : "…"}</span>
-          ) : (
-            <button className="cm-link" disabled={update.phase === "checking"} onClick={() => void runUpdateCheck()} type="button">
-              {update.phase === "checking" ? "检查更新中…" : update.phase === "latest" ? "已是最新版本" : "检查更新"}
-            </button>
-          )}
         </div>
       </aside>
 
