@@ -713,7 +713,38 @@ fn collect_provider_labels(value: &Value, labels: &mut BTreeMap<String, String>)
 
 /// 从本机 Magpie 配置只读提取 `provider_id -> 显示名`（仅读名称字段，不读密钥或地址）。
 /// 自定义调用密钥请求 `/v1/models` 时 Magpie 不返回 `magpie_label`，用此表补齐 `模型名 · 供应商`。
+/// 按目录及两份配置文件的 `(len, mtime)` 缓存，避免每 3 秒一次的状态轮询重复读盘解析 JSON。
 fn load_magpie_provider_labels(dir: &Path) -> BTreeMap<String, String> {
+    type FileStamp = Option<(u64, u128)>;
+    type CacheKey = (PathBuf, [FileStamp; 2]);
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<Option<(CacheKey, BTreeMap<String, String>)>>> =
+        std::sync::OnceLock::new();
+
+    let file_stamp = |path: PathBuf| -> FileStamp {
+        let meta = std::fs::metadata(path).ok()?;
+        let modified = meta
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_nanos();
+        Some((meta.len(), modified))
+    };
+    let key: CacheKey = (
+        dir.to_path_buf(),
+        [
+            file_stamp(dir.join("plugin-providers.json")),
+            file_stamp(dir.join("providers.json")),
+        ],
+    );
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = cache.lock()
+        && let Some((cached_key, cached_labels)) = guard.as_ref()
+        && cached_key == &key
+    {
+        return cached_labels.clone();
+    }
+
     let mut labels = BTreeMap::new();
     for file in ["plugin-providers.json", "providers.json"] {
         let Ok(bytes) = std::fs::read(dir.join(file)) else { continue };
@@ -722,6 +753,9 @@ fn load_magpie_provider_labels(dir: &Path) -> BTreeMap<String, String> {
     }
     if !labels.is_empty() {
         labels.entry("group".into()).or_insert_with(|| "路由组".into());
+    }
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((key, labels.clone()));
     }
     labels
 }

@@ -525,9 +525,27 @@
     dlg.showModal();
   }
 
-  // ── 缩略图实时 iframe 懒加载 ────────────────────────────────
+  // ── 缩略图实时 iframe 懒加载（按视口回收，限制并发存活 iframe 上限避免画廊拖慢渲染进程）──
+  const MAX_LIVE_THUMB_IFRAMES = 8;
+  const liveThumbFrames = new Map(); // wrap -> { iframe, ro }
+
+  function unmountThumbFrame(wrap) {
+    const entry = liveThumbFrames.get(wrap);
+    if (!entry) return;
+    liveThumbFrames.delete(wrap);
+    try { entry.ro.disconnect(); } catch {}
+    thumbResizeObservers.delete(entry.ro);
+    try { entry.iframe.src = "about:blank"; } catch {}
+    try { entry.iframe.remove(); } catch {}
+    if (!wrap.querySelector(".cm-ma-thumb-placeholder")) {
+      wrap.prepend(el("div", { className: "cm-ma-thumb-placeholder", text: "滚动预览…" }));
+    }
+  }
 
   function clearThumbObservers() {
+    for (const wrap of [...liveThumbFrames.keys()]) {
+      unmountThumbFrame(wrap);
+    }
     for (const ro of thumbResizeObservers) {
       try { ro.disconnect(); } catch {}
     }
@@ -542,11 +560,27 @@
     if (thumbObserver) return thumbObserver;
     thumbObserver = new IntersectionObserver((entries) => {
       for (const entry of entries) {
-        if (!entry.isIntersecting) continue;
         const wrap = entry.target;
-        thumbObserver?.unobserve(wrap);
+        if (!entry.isIntersecting) {
+          if (liveThumbFrames.size > MAX_LIVE_THUMB_IFRAMES && liveThumbFrames.has(wrap)) {
+            unmountThumbFrame(wrap);
+          }
+          continue;
+        }
         const src = wrap.dataset.thumbSrc;
-        if (!src || wrap.querySelector("iframe")) continue;
+        if (!src) continue;
+        if (liveThumbFrames.has(wrap)) {
+          // 刷新 LRU 顺序
+          const existing = liveThumbFrames.get(wrap);
+          liveThumbFrames.delete(wrap);
+          liveThumbFrames.set(wrap, existing);
+          continue;
+        }
+        while (liveThumbFrames.size >= MAX_LIVE_THUMB_IFRAMES) {
+          const oldestWrap = liveThumbFrames.keys().next().value;
+          if (!oldestWrap) break;
+          unmountThumbFrame(oldestWrap);
+        }
         const iframe = el("iframe", {
           className: "cm-ma-thumb-frame",
           src,
@@ -563,6 +597,7 @@
         const ro = new ResizeObserver(scaleFrame);
         ro.observe(wrap);
         thumbResizeObservers.add(ro);
+        liveThumbFrames.set(wrap, { iframe, ro });
         iframe.addEventListener("load", () => {
           wrap.querySelector(".cm-ma-thumb-placeholder")?.remove();
         }, { once: true });
@@ -1730,7 +1765,7 @@
           const tag = node.tagName;
           if (tag === "A" || tag === "CODE" || node.childElementCount > 0) {
             if (pendingScanRoots.size < 40) pendingScanRoots.add(node);
-            else scanFallbackFull = true;
+            else if (String(node.textContent || "").includes("/a/")) scanFallbackFull = true;
           }
           if (!needsSidebar && (node.matches(".dframe-sidebar, [data-nav-list]") || node.querySelector?.("[data-nav-item]"))) {
             needsSidebar = true;
@@ -1753,10 +1788,13 @@
       if (pendingScanRoots.size === 0 && !scanFallbackFull) return;
     }
     if (chatScanTimer) return;
-    const schedule = typeof window.requestIdleCallback === "function"
-      ? (cb) => window.requestIdleCallback(cb, { timeout: 350 })
-      : (cb) => setTimeout(cb, 250);
-    chatScanTimer = schedule(flushDomSync);
+    chatScanTimer = setTimeout(() => {
+      if (typeof window.requestIdleCallback === "function") {
+        window.requestIdleCallback(flushDomSync, { timeout: 500 });
+      } else {
+        flushDomSync();
+      }
+    }, 350);
   }
 
   // 点击侧边栏其他导航项/会话行或顶部模式切换标签时，记录会话切换时间窗，并在 Artifacts 覆盖层打开时自动退出

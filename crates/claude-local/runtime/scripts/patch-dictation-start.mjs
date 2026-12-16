@@ -213,12 +213,36 @@ export function extractElectronStartupAsset(bytes, asset) {
   return bytes.subarray(start, footer);
 }
 
+function matchesSimpleCacheKey(filePath, expectedKey, headerBuf) {
+  let fd;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const need = simpleCacheHeaderBytes + expectedKey.length;
+    const read = fs.readSync(fd, headerBuf, 0, need, 0);
+    if (read < need) return false;
+    if (!headerBuf.subarray(0, 8).equals(simpleCacheMagic)) return false;
+    if (headerBuf.readUInt32LE(12) !== expectedKey.length) return false;
+    return headerBuf.subarray(simpleCacheHeaderBytes, need).equals(expectedKey);
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+}
+
 function readElectronAsset(cacheDir, asset) {
   if (!fs.existsSync(cacheDir)) return null;
   const matches = [];
+  const expectedKey = Buffer.from(`1/0/${asset.url}`);
+  // 先读 Simple Cache v5 文件头和键名比对，仅命中目标 URL 时才整文件读入，避免全目录数百 MB 读盘。
+  const headerBuf = Buffer.allocUnsafe(simpleCacheHeaderBytes + expectedKey.length);
   for (const entry of fs.readdirSync(cacheDir, { withFileTypes: true })) {
     if (!entry.isFile() || !entry.name.endsWith("_0")) continue;
-    const bytes = fs.readFileSync(path.join(cacheDir, entry.name));
+    const filePath = path.join(cacheDir, entry.name);
+    if (!matchesSimpleCacheKey(filePath, expectedKey, headerBuf)) continue;
+    const bytes = fs.readFileSync(filePath);
     const body = extractElectronStartupAsset(bytes, asset);
     if (!body) continue;
     asset.patch(body);

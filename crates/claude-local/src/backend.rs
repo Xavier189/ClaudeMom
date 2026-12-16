@@ -546,7 +546,7 @@ fn inferred_behaves_as(model: &str) -> Option<&'static str> {
 
 /// Claude 第三方模式的推理配置：推理走本地服务（它按上游 Key 校验，带上两种认证头、
 /// 换算模型名、去掉 diagnostics 再转给上游），模型列表照上游的来，带显示名、1M 窗口与行为映射。
-fn gateway_config_entry(port: u16, upstream: &Upstream, cowork: bool) -> Value {
+fn gateway_config_entry(port: u16, upstream: &Upstream, cowork: bool, builtin_browser: bool) -> Value {
     let mut names: Vec<&str> = Vec::new();
     for model in std::iter::once(&upstream.default_model).chain(upstream.models.iter()) {
         let model = model.trim();
@@ -582,7 +582,7 @@ fn gateway_config_entry(port: u16, upstream: &Upstream, cowork: bool) -> Value {
             Value::Object(obj)
         })
         .collect();
-    json!({
+    let mut entry = json!({
         "inferenceProvider": "gateway",
         "inferenceGatewayBaseUrl": format!("http://127.0.0.1:{port}"),
         "inferenceGatewayApiKey": upstream.token,
@@ -592,7 +592,11 @@ fn gateway_config_entry(port: u16, upstream: &Upstream, cowork: bool) -> Value {
         "disableDeploymentModeChooser": true,
         "builtinBrowserEnabled": true,
         "desktopHome": if cowork { "standard" } else { "simple" },
-    })
+    });
+    if !builtin_browser {
+        entry["builtinBrowserEnabled"] = json!(false);
+    }
+    entry
 }
 
 fn is_managed_gateway_library(library: &Path) -> bool {
@@ -1969,17 +1973,34 @@ fn untrust_ca(root: &Path) -> Result<()> {
 }
 
 fn config_hash(config: &ClaudeLocalSettings) -> String {
-    hash_with_desktop(config, host().upstream_fingerprint(config), desktop_fingerprint())
+    let native_code_artifacts = !crate::extensions::is_enabled_in(&root_dir(), "magpie-artifacts");
+    hash_with_desktop_and_artifacts(
+        config,
+        host().upstream_fingerprint(config),
+        desktop_fingerprint(),
+        native_code_artifacts,
+    )
 }
 
+#[cfg(test)]
 fn hash_with_desktop(config: &ClaudeLocalSettings, upstream: Value, desktop: Option<(u64, u128)>) -> String {
+    hash_with_desktop_and_artifacts(config, upstream, desktop, false)
+}
+
+fn hash_with_desktop_and_artifacts(
+    config: &ClaudeLocalSettings,
+    upstream: Value,
+    desktop: Option<(u64, u128)>,
+    native_code_artifacts: bool,
+) -> String {
     // auto_takeover 只控制宿主后台守护线程，不影响运行中的代理与 Claude Desktop，切换后无需提示重启。
     let mut normalized = config.clone();
     normalized.auto_takeover = false;
     format!(
         "{:x}",
         Sha256::digest(
-            serde_json::to_vec(&(&normalized, upstream, assets_digest(), desktop)).unwrap_or_default()
+            serde_json::to_vec(&(&normalized, upstream, assets_digest(), desktop, native_code_artifacts))
+                .unwrap_or_default()
         )
     )
 }
@@ -2289,7 +2310,7 @@ fn recover_exited_proxy_with(
         return Ok(());
     }
     let config = host().load_config()?;
-    if !config.enabled || config.three_p_mode || previous_hash != config_hash(&config) {
+    if !config.enabled || previous_hash != config_hash(&config) {
         return Ok(());
     }
     let processes = list_processes()?;
@@ -2338,7 +2359,13 @@ pub fn status() -> Result<ClaudeLocalStatus> {
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
     let (preview, upstream_fp) = host().status_preview_and_fingerprint(&config);
-    let current_hash = hash_with_desktop(&config, upstream_fp, desktop_fingerprint());
+    let native_code_artifacts = !crate::extensions::is_enabled_in(&root, "magpie-artifacts");
+    let current_hash = hash_with_desktop_and_artifacts(
+        &config,
+        upstream_fp,
+        desktop_fingerprint(),
+        native_code_artifacts,
+    );
     let changed_since_launch = previous_launch
         .as_ref()
         .and_then(|value| value.get("configHash"))
@@ -2655,8 +2682,8 @@ fn start_backend(
     }
     stop_backend();
     ensure!(upstream.ready(), "还没有可用的上游：先配置上游并选一个默认模型");
-    // 本地听写的转写走宿主的听写服务（它写 dictation-helper.json 凭据），开着原生听写时先确保它在线。
-    if config.voice_input {
+    // 本地听写的转写走宿主的听写服务（它写 dictation-helper.json 凭据），仅 1P 模式开着原生听写时确保它在线。
+    if config.voice_input && !config.three_p_mode {
         host().prepare_dictation_service()?;
     }
     // 注入计划在本地服务起来之前备好：页面一加载就要用。
@@ -3498,6 +3525,64 @@ fn merge_session_dir_into_cli(
     Ok(())
 }
 
+/// Claude Code 对 `.claude.json` 执行原子写+重命名时会替换软链为普通文件；
+/// 重建软链前将本地新写出的非空顶层键和 `projects`/`mcpServers` 缺失条目无损并回 `~/.claude.json`，避免状态丢失。
+#[cfg(unix)]
+fn merge_broken_claude_json_into_host(broken_local: &Path, host_claude_json: &Path) {
+    let Ok(local_bytes) = fs::read(broken_local) else { return };
+    let Ok(Value::Object(local_obj)) = serde_json::from_slice::<Value>(&local_bytes) else { return };
+    if local_obj.is_empty() {
+        return;
+    }
+    let Ok(host_bytes) = fs::read(host_claude_json) else { return };
+    let Ok(Value::Object(mut host_obj)) = serde_json::from_slice::<Value>(&host_bytes) else { return };
+    let mut changed = false;
+    for (key, val) in local_obj {
+        match host_obj.get_mut(&key) {
+            None => {
+                host_obj.insert(key, val);
+                changed = true;
+            }
+            Some(Value::Object(host_sub)) if matches!(key.as_str(), "projects" | "mcpServers") => {
+                if let Value::Object(local_sub) = val {
+                    for (sub_k, sub_v) in local_sub {
+                        if !host_sub.contains_key(&sub_k) {
+                            host_sub.insert(sub_k, sub_v);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if changed && let Ok(bytes) = serde_json::to_vec_pretty(&Value::Object(host_obj)) {
+        let _ = crate::fsutil::atomic_write(host_claude_json, &bytes);
+    }
+}
+
+/// 保留最近 `keep` 个 `pre-symlink-*` 备份目录，自动清理更早的历史快照，避免无限堆积。
+#[cfg(unix)]
+fn prune_old_backup_dirs(backups_root: &Path, keep: usize) {
+    let Ok(entries) = fs::read_dir(backups_root) else { return };
+    let mut dirs: Vec<(String, PathBuf)> = entries
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.starts_with("pre-symlink-").then(|| (name, e.path()))
+        })
+        .collect();
+    if dirs.len() <= keep {
+        return;
+    }
+    dirs.sort_by(|a, b| a.0.cmp(&b.0));
+    let remove_count = dirs.len() - keep;
+    for (_, path) in dirs.into_iter().take(remove_count) {
+        let _ = fs::remove_dir_all(path);
+    }
+}
+
 /// 独立目录模式下（`codeShareHome = false`），自动将本机 CLI 的 `skills` / `plugins` / `agents` /
 /// `commands` / `hooks` / `rules` / `CLAUDE.md`、`~/.claude.json` 以及会话状态目录
 /// （`projects` / `file-history` / `sessions` / `session-env` / `tasks` / `todos`）软链共享到内置目录。
@@ -3525,6 +3610,7 @@ fn sync_cli_shared_assets(home: &Path, code_dir: &Path) -> Result<()> {
             .unwrap_or(0);
         let candidate = code_dir.join("backups").join(format!("pre-symlink-{epoch}"));
         fs::create_dir_all(&candidate)?;
+        prune_old_backup_dirs(&code_dir.join("backups"), 5);
         backup_dir = Some(candidate.clone());
         Ok(candidate)
     };
@@ -3550,6 +3636,9 @@ fn sync_cli_shared_assets(home: &Path, code_dir: &Path) -> Result<()> {
                 })?;
             }
             Ok(_) => {
+                if name == ".claude.json" {
+                    merge_broken_claude_json_into_host(&link_path, &source_path);
+                }
                 let dir = ensure_backup_dir()?;
                 let mut target_bak = dir.join(name);
                 if target_bak.exists() {
@@ -3669,12 +3758,31 @@ fn merge_code_settings(
     )
 }
 
+#[cfg(test)]
 fn merge_code_settings_with_options(
     cli_settings_path: Option<&Path>,
     host_settings_path: &Path,
     target_settings_path: &Path,
     baseline_path: &Path,
     strip_remote_control_flags: bool,
+) -> Result<()> {
+    merge_code_settings_with_flags(
+        cli_settings_path,
+        host_settings_path,
+        target_settings_path,
+        baseline_path,
+        strip_remote_control_flags,
+        strip_remote_control_flags,
+    )
+}
+
+fn merge_code_settings_with_flags(
+    cli_settings_path: Option<&Path>,
+    host_settings_path: &Path,
+    target_settings_path: &Path,
+    baseline_path: &Path,
+    strip_remote_control_flags: bool,
+    strip_nonessential_traffic_flag: bool,
 ) -> Result<()> {
     let cli_map = match cli_settings_path {
         Some(path) => read_json_object_or_empty(path, "CLI 配置文件")?,
@@ -3712,6 +3820,10 @@ fn merge_code_settings_with_options(
     if strip_remote_control_flags {
         strip_env_keys(&mut incoming, REMOTE_CONTROL_CONFLICTING_ENV_KEYS);
         strip_env_keys(&mut target_map, REMOTE_CONTROL_CONFLICTING_ENV_KEYS);
+    } else if strip_nonessential_traffic_flag {
+        // 未启用 magpie-artifacts 时剥离 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC，避免 settings.json 中的 "1" 覆盖进程空串导致原生 claude-artifacts MCP 无法挂载。
+        strip_env_keys(&mut incoming, &["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"]);
+        strip_env_keys(&mut target_map, &["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"]);
     }
     let mut next_base = Map::new();
 
@@ -3808,12 +3920,14 @@ fn sync_host_code_settings(root: &Path, config: &ClaudeLocalSettings) -> Result<
     let host_settings = host().state_dir().join("settings.json");
     let target_settings = code_dir.join("settings.json");
     let baseline = root.join(SYNCED_CODE_SETTINGS_FILE);
-    merge_code_settings_with_options(
+    let native_code_artifacts = !crate::extensions::is_enabled_in(root, "magpie-artifacts");
+    merge_code_settings_with_flags(
         Some(&cli_settings),
         &host_settings,
         &target_settings,
         &baseline,
         config.remote_control,
+        config.remote_control || native_code_artifacts,
     )
 }
 
@@ -3994,10 +4108,11 @@ fn strip_inherited_proxy(command: &mut Command) {
 }
 
 /// 1P 完整功能模式启动 Claude Desktop 时的环境变量配置。
-/// 保持继承代理已被剥离（由 Desktop 从 `--proxy-server` 自动推导 `HTTPS_PROXY` 并维护 `NO_PROXY`），
-/// 显式补充本地 CA 证书让内置 Claude Code（ccd）通过 `https://api.anthropic.com` TLS 校验；
-/// 当未启用 `magpie-artifacts` 扩展时置空 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` 以覆盖
-/// 用户 `~/.claude/settings.json` 中的 `"1"`，使原生 `claude-artifacts` MCP 自动挂载且保留遥测关闭项。
+/// - 保持继承代理已被剥离（由 Desktop 从 `--proxy-server` 自动推导 `HTTPS_PROXY` 并维护 `NO_PROXY`）；
+/// - 仅注入 `ANTHROPIC_AUTH_TOKEN` 并移除继承的 `ANTHROPIC_API_KEY`，避免内置 Claude Code CLI 报 Auth conflict 警告；
+/// - 注入 `DESKTOP_CODE_DEFAULT_PERF_ENV` 性能默认项（`codeShareHome = true` 共用模式同样生效，仍可由 `extra_env` 或 `~/.claude/settings.json` 覆盖）；
+/// - 显式补充本地 CA 证书让内置 Claude Code（ccd）通过 `https://api.anthropic.com` TLS 校验；
+/// - 当未启用 `magpie-artifacts` 扩展时置空 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` 使原生 `claude-artifacts` MCP 自动挂载。
 fn apply_one_p_launch_env(
     command: &mut Command,
     root: &Path,
@@ -4007,9 +4122,12 @@ fn apply_one_p_launch_env(
     remote_control: bool,
     native_code_artifacts: bool,
 ) {
+    for (key, value) in DESKTOP_CODE_DEFAULT_PERF_ENV {
+        command.env(key, value);
+    }
     command
+        .env_remove("ANTHROPIC_API_KEY")
         .env("ANTHROPIC_BASE_URL", format!("http://127.0.0.1:{port}"))
-        .env("ANTHROPIC_API_KEY", token)
         .env("ANTHROPIC_AUTH_TOKEN", token)
         .env("NO_PROXY", "localhost,127.0.0.1")
         .env("no_proxy", "localhost,127.0.0.1");
@@ -4042,6 +4160,7 @@ fn launch_original(
     share_home: bool,
     three_p: bool,
     cowork: bool,
+    builtin_browser: bool,
     quick_write: bool,
     remote_control: bool,
 ) -> Result<()> {
@@ -4065,7 +4184,7 @@ fn launch_original(
             // （就是本地服务），不经代理、也不需要模拟账号。只换 deploymentMode 和 configLibrary。
             let sets = profile_sets();
             apply_real_profile(&sets, root, "3p")?;
-            write_gateway_library(&sets, &gateway_config_entry(port, upstream, cowork))?;
+            write_gateway_library(&sets, &gateway_config_entry(port, upstream, cowork, builtin_browser))?;
             command.arg(gateway_flag(port));
             if localization {
                 command.arg("--lang=zh-CN");
@@ -4135,11 +4254,15 @@ pub fn stop_backend() {
     reap_orphan_proxies(&root);
 }
 
-/// 应用退出时停止本地代理并清理临时写入的 egressProxyUrl 策略。
+/// 应用退出时停止本地代理、清理临时写入的 egressProxyUrl 策略；若此时 Claude Desktop 已退出，一并还原真实 profile。
 pub fn shutdown_on_exit() {
     stop_backend();
     if let Ok(_guard) = OPERATION.try_lock() {
-        let _ = remove_managed_egress_config_libraries(&profile_sets());
+        let sets = profile_sets();
+        let _ = remove_managed_egress_config_libraries(&sets);
+        if claude_processes().is_ok_and(|listing| listing.trim().is_empty()) {
+            let _ = restore_real_profile(&sets, &root_dir());
+        }
     }
 }
 
@@ -4481,7 +4604,7 @@ pub fn try_takeover_unmanaged_desktop(ignored_pids: &[u32]) -> Result<TakeoverOu
             reason: "本地证书尚未信任".into(),
         });
     }
-    if config.voice_input && !host().dictation_ready(&config) {
+    if !config.three_p_mode && config.voice_input && !host().dictation_ready(&config) {
         return Ok(TakeoverOutcome::NotReady {
             pids,
             reason: "本地听写尚未就绪，跳过接管避免中断当前 Claude 会话".into(),
@@ -4510,25 +4633,33 @@ fn run_prelaunch_session_tasks(config: &ClaudeLocalSettings, root: &Path) -> Str
     if config.session_sync {
         let sets = profile_sets();
         if let Some(main) = sets.first() {
-            match crate::session_sync::sync_sessions(
-                &main.three_p.join("claude-code-sessions"),
-                &[root.join("claude-code-3p"), home_dir().join(".claude")],
-                &main.data.join("claude-code-sessions"),
-                &full_mode_code_dirs(root, config),
-                &root.join("backups/session-sync"),
-            ) {
-                Ok(report) if report.to_full + report.to_three_p + report.updated > 0 => {
-                    sync_summary = format!(
-                        "已同步会话：3p→完整 {} 个，完整→3p {} 个，更新 {} 个。",
-                        report.to_full, report.to_three_p, report.updated
-                    );
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    let _ = crate::host::diagnostic(
-                        "claude_session_sync.launch_failed",
-                        serde_json::json!({"error": format!("{error:#}")}),
-                    );
+            let three_p_sessions = main.three_p.join("claude-code-sessions");
+            // 1P 共用 ~/.claude 且本机没有 3P 会话目录时，无需在每次启动时扫描并写空 Claude-3p/claude-code-sessions。
+            let skip_redundant_3p_sync =
+                !config.three_p_mode && code_share_home(config) && !three_p_sessions.is_dir();
+            if !skip_redundant_3p_sync {
+                // 把 ~/.claude 放在 three_p_configs 首位，共用模式与 1P 指向同一目录时 paths_same_file 零 I/O 短路，
+                // 不再向闲置的 claude-code-3p 目录重复复制数 MB 会话记录。
+                match crate::session_sync::sync_sessions(
+                    &three_p_sessions,
+                    &[home_dir().join(".claude"), root.join("claude-code-3p")],
+                    &main.data.join("claude-code-sessions"),
+                    &full_mode_code_dirs(root, config),
+                    &root.join("backups/session-sync"),
+                ) {
+                    Ok(report) if report.to_full + report.to_three_p + report.updated > 0 => {
+                        sync_summary = format!(
+                            "已同步会话：3p→完整 {} 个，完整→3p {} 个，更新 {} 个。",
+                            report.to_full, report.to_three_p, report.updated
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(error) => {
+                        let _ = crate::host::diagnostic(
+                            "claude_session_sync.launch_failed",
+                            serde_json::json!({"error": format!("{error:#}")}),
+                        );
+                    }
                 }
             }
         }
@@ -4604,7 +4735,7 @@ fn launch_claude_under_lock(
         (summary, prep)
     });
     let node = prep_result?;
-    if config.voice_input {
+    if config.voice_input && !config.three_p_mode {
         prepare_dictation(root, &node)?;
     }
     let upstream = host().prepare_upstream(config)?;
@@ -4619,6 +4750,7 @@ fn launch_claude_under_lock(
         code_share_home(config),
         config.three_p_mode,
         config.cowork,
+        config.builtin_browser,
         config.quick_write,
         config.remote_control,
     ) {
@@ -5697,10 +5829,10 @@ server.listen(0,'127.0.0.1',()=>{
         };
 
         apply_real_profile(&sets, &state, "3p").unwrap();
-        write_gateway_library(&sets, &gateway_config_entry(54321, &upstream, true)).unwrap();
+        write_gateway_library(&sets, &gateway_config_entry(54321, &upstream, true, true)).unwrap();
         // 同一模式再来一次（换了端口）：不报错，配置跟着更新。
         apply_real_profile(&sets, &state, "3p").unwrap();
-        write_gateway_library(&sets, &gateway_config_entry(54322, &upstream, true)).unwrap();
+        write_gateway_library(&sets, &gateway_config_entry(54322, &upstream, true, true)).unwrap();
 
         assert_eq!(read_json(&support.join("Claude/claude_desktop_config.json"))["deploymentMode"], json!("3p"));
         let library = support.join("Claude-3p/configLibrary");
@@ -5750,7 +5882,7 @@ server.listen(0,'127.0.0.1',()=>{
         apply_real_profile_one_p(&sets, &state).unwrap();
         assert_eq!(read_json(&state.join(SWITCH_STATE_FILE))["mode"], json!("1p"));
         apply_real_profile(&sets, &state, "3p").unwrap();
-        write_gateway_library(&sets, &gateway_config_entry(1, &upstream, true)).unwrap();
+        write_gateway_library(&sets, &gateway_config_entry(1, &upstream, true, true)).unwrap();
         let switched = read_json(&state.join(SWITCH_STATE_FILE));
         assert_eq!(switched["mode"], json!("3p"));
         // 记下的是用户最初的值，不是中间那次 1p。
@@ -5791,7 +5923,7 @@ server.listen(0,'127.0.0.1',()=>{
             ..Upstream::default()
         };
 
-        let cowork_on = gateway_config_entry(54321, &upstream, true);
+        let cowork_on = gateway_config_entry(54321, &upstream, true, true);
         assert_eq!(cowork_on["builtinBrowserEnabled"], json!(true));
         assert_eq!(cowork_on["desktopHome"], json!("standard"));
         assert_eq!(
@@ -5809,8 +5941,9 @@ server.listen(0,'127.0.0.1',()=>{
             ])
         );
 
-        let cowork_off = gateway_config_entry(54321, &upstream, false);
+        let cowork_off = gateway_config_entry(54321, &upstream, false, false);
         assert_eq!(cowork_off["desktopHome"], json!("simple"));
+        assert_eq!(cowork_off["builtinBrowserEnabled"], json!(false));
     }
 
     #[test]
@@ -6921,10 +7054,26 @@ RGvMS5OzZFvnFlekIHE6c+6QK9QtWD7P+PkIpRa1D01cb9SwsRHqGfs7o2UbaZxs\n\
                 .collect()
         };
 
-        // 1) magpie-artifacts 未启用：注入 NODE_EXTRA_CA_CERTS 且置空 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC
+        // 1) magpie-artifacts 未启用：注入性能默认项、仅用 ANTHROPIC_AUTH_TOKEN 防冲突、注入 NODE_EXTRA_CA_CERTS 且置空 CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC
         let mut native_cmd = Command::new("claude");
         apply_one_p_launch_env(&mut native_cmd, temp.path(), 50088, "tok-1", &[], false, true);
         let native_env = env_map(&native_cmd);
+        for (key, expected) in DESKTOP_CODE_DEFAULT_PERF_ENV {
+            assert_eq!(
+                native_env.get(*key).and_then(|v| v.as_deref()),
+                Some(*expected),
+                "1P launch should inject default perf env {key}"
+            );
+        }
+        assert_eq!(
+            native_env.get("ANTHROPIC_AUTH_TOKEN").and_then(|v| v.as_deref()),
+            Some("tok-1")
+        );
+        assert_eq!(
+            native_env.get("ANTHROPIC_API_KEY"),
+            Some(&None),
+            "1P launch should clear inherited ANTHROPIC_API_KEY to prevent Claude Code auth conflict warnings"
+        );
         assert_eq!(
             native_env.get("NODE_EXTRA_CA_CERTS").and_then(|v| v.as_deref()),
             Some(ca_pem.to_str().unwrap())
@@ -6985,5 +7134,75 @@ RGvMS5OzZFvnFlekIHE6c+6QK9QtWD7P+PkIpRa1D01cb9SwsRHqGfs7o2UbaZxs\n\
             Some(ca_pem.to_str().unwrap())
         );
         assert!(!magpie_env.contains_key("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"));
+    }
+
+    #[test]
+    fn hash_reflects_native_code_artifacts_toggle_and_isolated_merge_strips_nonessential_flag() {
+        let config = ClaudeLocalSettings::default();
+        assert_ne!(
+            hash_with_desktop_and_artifacts(&config, Value::Null, None, false),
+            hash_with_desktop_and_artifacts(&config, Value::Null, None, true),
+            "toggling magpie-artifacts / native code artifacts must invalidate config hash"
+        );
+
+        let temp = tempfile::tempdir().unwrap();
+        let cli_settings = temp.path().join("cli-settings.json");
+        let host_settings = temp.path().join("host-settings.json");
+        let target_settings = temp.path().join("target-settings.json");
+        let baseline = temp.path().join("baseline.json");
+        fs::write(
+            &cli_settings,
+            r#"{"env":{"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC":"1","DISABLE_TELEMETRY":"1"}}"#,
+        )
+        .unwrap();
+        fs::write(&host_settings, "{}").unwrap();
+        merge_code_settings_with_flags(
+            Some(&cli_settings),
+            &host_settings,
+            &target_settings,
+            &baseline,
+            false,
+            true,
+        )
+        .unwrap();
+        let merged: Value = serde_json::from_slice(&fs::read(&target_settings).unwrap()).unwrap();
+        assert_eq!(merged["env"].get("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"), None);
+        assert_eq!(merged["env"]["DISABLE_TELEMETRY"], json!("1"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_cli_shared_assets_merges_atomic_written_claude_json_and_prunes_old_backups() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home-user");
+        let cli_dir = home.join(".claude");
+        let code_dir = home.join(".claude-desktop-local/claude-code");
+        fs::create_dir_all(&cli_dir).unwrap();
+        fs::create_dir_all(&code_dir).unwrap();
+        fs::write(
+            home.join(".claude.json"),
+            r#"{"mcpServers":{"cliSrv":{}},"projects":{"/a":{"trust":true}}}"#,
+        )
+        .unwrap();
+        // 模拟 Desktop Claude Code 原子重写覆盖了软链，写入了新的 mcpServer 与新项目
+        fs::write(
+            code_dir.join(".claude.json"),
+            r#"{"mcpServers":{"cliSrv":{"changed":true},"desktopSrv":{}},"projects":{"/b":{"trust":true}},"desktopFlag":true}"#,
+        )
+        .unwrap();
+        for idx in 1..=7 {
+            fs::create_dir_all(code_dir.join(format!("backups/pre-symlink-000000000{idx}"))).unwrap();
+        }
+        sync_cli_shared_assets(&home, &code_dir).unwrap();
+        assert_eq!(fs::read_link(code_dir.join(".claude.json")).unwrap(), home.join(".claude.json"));
+        let host_json: Value = serde_json::from_slice(&fs::read(home.join(".claude.json")).unwrap()).unwrap();
+        // CLI 原有条目不被覆盖，Desktop 新增条目无损合并回 ~/.claude.json
+        assert_eq!(host_json["mcpServers"]["cliSrv"], json!({}));
+        assert_eq!(host_json["mcpServers"]["desktopSrv"], json!({}));
+        assert_eq!(host_json["projects"]["/b"]["trust"], json!(true));
+        assert_eq!(host_json["desktopFlag"], json!(true));
+        // pre-symlink-* 历史备份被收敛在最近 5 个以内
+        let remaining = fs::read_dir(code_dir.join("backups")).unwrap().count();
+        assert!(remaining <= 5, "expected at most 5 backup dirs, got {remaining}");
     }
 }
