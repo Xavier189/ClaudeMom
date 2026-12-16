@@ -2359,20 +2359,24 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
       }),
     };
     if (runtime.managed) {
-      // Claude Desktop 18.57950.2 内置浏览器 / Cowork 浏览器面板桌面门控（对齐官方 forcedFor.builtinBrowser 并保留本分支本地增强）：
+      // Claude Desktop 19.28495.1 内置浏览器 / Cowork 浏览器面板桌面门控（对齐官方 forcedFor.builtinBrowser 并保留本分支本地增强）：
       // - 17519066 / 3990395613 / 519660009：内置浏览器主开关、Cowork 浏览器与普通 Cowork 会话准入
-      // - 1037176078 / 1856403889 / 82412199 / 2885273120 / 3613815716：隐藏停靠助手、敏态保护、后台标签页截图/自动化与外部预览交互
+      // - 1037176078 / 1856403889 / 82412199 / 2885273120：隐藏停靠助手、敏态保护与后台标签页截图/自动化（3613815716 已于 19.28495.1 下线）
       // - 3424452980：Cowork 容器内 localhost 预览（isContainerLocalhostEnabled）
-      // - 2464731750 / 3868149774 / 4137635339 / 2404871234 / 2506458905：站点权限请求、UA 兼容回退、标签页聚焦、预览拖拽测量与隐藏标签页热截图保活
-      // （已移除 18.57950.2 下线的 1310399734；继续省略仅用于云端会话操控本机浏览器的 1951152674）
+      // - 2464731750 / 3868149774 / 4137635339 / 2404871234 / 2506458905 / 2085122811：站点权限请求、UA 兼容回退、标签页聚焦、预览拖拽测量、隐藏标签页热截图保活与截图窗格状态元信息（watchPanePicture）
+      // - 1763140627：内置浏览器指针滑动与免等待悬停/滚动参数（官方 forcedFor.builtinBrowser）
+      // （已移除下线的 1310399734 / 3613815716；继续省略仅用于云端会话操控本机浏览器的 1951152674）
       const browserEnabled = runtime.cowork && runtime.builtinBrowser;
       for (const id of [
         "17519066", "82412199", "519660009", "1037176078", "1856403889",
-        "2885273120", "3613815716", "3990395613", "3424452980",
-        "2464731750", "3868149774", "4137635339", "2404871234", "2506458905",
+        "2885273120", "3990395613", "3424452980",
+        "2464731750", "3868149774", "4137635339", "2404871234", "2506458905", "2085122811",
       ]) {
         features[id] = forcedDesktopFeature(browserEnabled);
       }
+      features["1763140627"] = browserEnabled
+        ? forcedDesktopFeature({ glideMaxMs: 250, restMs: 50, hoverAndScrollWait: false, jumpAfterIdleS: 300 })
+        : forcedDesktopFeature(false);
       for (const id of ["2486083521", "36693946", "2461748452"]) {
         features[id] = forcedDesktopFeature(runtime.computerUse);
       }
@@ -2381,43 +2385,42 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
       features["4293378213"] = forcedDesktopFeature(false);
       // 托管模式本地交互与性能桌面门控：
       // - 4219913589 / 2812812313 / 1463346175：原地热回退（rewind_conversation）与未完成轮次原地撤回，避免杀 CLI 进程导致卡顿与主题/插件失效
-      // - 3035426859 / 3596818853 / 613003975：大 transcript 分片/尾读、独立 heavyWorkWorker 线程读记录与子代理并发读（已移除 18.57950.2 下线的 3584135426）
+      // - 3035426859 / 3596818853 / 613003975：大 transcript 分片/尾读、独立 heavyWorkWorker 线程读记录与子代理并发读（已移除下线的 3584135426）
       // - 34744562：关闭主进程 stallWatchBeat 采样开销（官方 3P 强制开启）
-      // - 714014285 / 66187241 / 1412563253：工具参数细粒度实时流式展示、工具调用语义摘要与交互问答 HTML 预览
-      // - 478602036 / 1192160640 / 2487484738：冗余内置工具裁剪、本地 MCP 延迟接入与低内存后台 Shell 自动回收（已移除 19.9903.0 下线的 1129419822）
+      // - 714014285 / 66187241：工具参数细粒度实时流式展示与工具调用语义摘要（1412563253 已于 19.28495.1 下线）
+      // - 478602036 / 1192160640 / 2487484738：冗余内置工具裁剪、本地 MCP 延迟接入与低内存后台 Shell 自动回收（已移除下线的 1129419822）
       // - 510851244：非 Windows 异步获取未跟踪新文件列表（gitStatus.listNewFiles，600ms 超时兜底）
-      // - 162211072 / 2120747855 / 3531779070：提示词建议与思考摘要
-      // - 19.9903.1 1P 专属启动性能 latched 门控（写入本地偏好，下次启动生效；绝不下发 1817273986 pageCodeCacheOffLatched）：
+      // - 162211072 / 2120747855：提示词建议与思考摘要（3531779070 已于 19.28495.1 下线）
+      // - 19.28495.1 1P 启动与渲染内存 latched 门控（写入本地偏好，下次启动生效；绝不下发 1817273986 pageCodeCacheOffLatched）：
       //   * 2751228931 (largerThreadPoolLatched)：主进程 UV_THREADPOOL_SIZE 4→8（初始化后清除，不污染子进程）
       //   * 1018455323 (freeWindowBuffersLatched)：窗口隐藏时释放合成缓冲（显著缓解 16GB 内存压力）
-      //   * 2787100454 (compressIdleScriptsLatched)：macOS 26+ 空闲脚本压缩（CompressParkableStrings）
-      //   * 2821875191 (mappedScriptTextLatched)：启动期 app.asar 脚本文本 mmap
-      //   * 950465585 / 1606357865 (earlyPageProcessLatched / earlyPageFilesLatched)：预起主视图渲染进程与页面资源预读
-      // - 19.9903.1 官方 3P forced / 纯本地能力补齐（不含任何自动更新、云端宿主或拒答改模型门控）：
+      //   * 2787100454 / 3935945585 (compressIdleScriptsLatched / compressScriptsInUseLatched)：启用 ParkableString 压缩并关闭 LessAggressiveParkableString
+      //   * 874605702 (memoryCacheUnpinnedLatched)：解除 Blink MemoryCacheStrongReference 强引用常驻，缓解高内存占用
+      //   * 2821875191 (mappedScriptTextLatched)：启动期 app.asar 脚本文本 mmap（950465585 / 1606357865 已于 19.28495.1 毕业下线）
+      // - 19.28495.1 官方 3P forced / 纯本地能力补齐（不含任何自动更新、云端宿主或拒答改模型门控）：
       //   * 1992087837：Code worktree 预热池（createWorktreePool）
-      //   * 3419386423 / 4209944320 / 2036470228：运行中会话/子代理插话（messageAgent）、peer_message_hold 与恢复时 MCP 状态探测
+      //   * 3419386423：运行中会话/子代理插话（messageAgent；4209944320 / 2036470228 已于 19.28495.1 下线）
       //   * 2537760906 / 3300773012 / 1648655587：定时任务无人应答权限超时自动拒绝、唤醒重试策略与并发上限（perTask=1, global=3）
       //   * 2094727775：低流量网络暂停 warm 下载（574954405/2341459129 为反转 killswitch，true 会关闭 Bash 内存压力监控与 NetworkService 崩溃恢复，必须保持关闭）
       //   * 3946462706 / 4113347374：SSH 远程会话优先系统 OpenSSH 传输
-      //   * 275616732 / 2572195078 / 45599298：scratch 文件预览、MCP 服务端提问应用内应答、会话 goal 目标跟踪
-      //   * 846970509：本地 PR CI Monitor / Auto-fix 增强提示词与防注入边界（走本机 gh CLI，官方 3P 强制开启）
+      //   * 275616732 / 2572195078 / 45599298：scratch 文件预览、MCP 服务端提问应用内应答、会话 goal 目标跟踪（846970509 已于 19.28495.1 毕业下线）
       //   * 3094990371 / 2844393040：主视图就绪仅判断 isLoadingMainFrame（防子 frame 拖慢启动）与关闭 last-run-marks 磁盘遥测写入
-      //   * 959099749 / 2238464035 / 3050791174：Code VCS SDK 实时事件流、Git Worktree hostHooks 与 CLI 二进制能力检测
+      //   * 959099749 / 2238464035：Code VCS SDK 实时事件流与 Git Worktree hostHooks（3050791174 已于 19.28495.1 毕业下线）
       //   （默认保留官方本地能力，仍不强开依赖云端的 2115990222 与 16GB 机器易颠簸的 2543758118 Spare 预热池；
       //     继续省略 7 个自动更新门控防止静默升级破坏按版本适配）
       for (const id of [
         "4219913589", "2812812313", "1463346175",
         "3035426859", "3596818853", "34744562",
         "613003975", "510851244",
-        "714014285", "66187241", "1412563253",
+        "714014285", "66187241",
         "478602036", "1192160640", "2487484738",
-        "162211072", "2120747855", "3531779070",
-        "2751228931", "1018455323", "2787100454", "2821875191", "950465585", "1606357865",
-        "1992087837", "3419386423", "4209944320", "2036470228",
+        "162211072", "2120747855",
+        "2751228931", "1018455323", "2787100454", "3935945585", "874605702", "2821875191",
+        "1992087837", "3419386423",
         "2537760906", "2094727775",
         "3946462706", "4113347374",
-        "275616732", "2572195078", "45599298", "846970509",
-        "3094990371", "2844393040", "959099749", "2238464035", "3050791174",
+        "275616732", "2572195078", "45599298",
+        "3094990371", "2844393040", "959099749", "2238464035",
       ]) {
         features[id] = forcedDesktopFeature(true);
       }
@@ -3322,15 +3325,18 @@ function isDictationPatchedAsset(url) {
   );
 }
 
-// 录制模板 a4ced7f85b 自带的旧版 shared-9-*.js 中，Cowork `@` 本地文件引用（local-files）
-// 只读首页草稿 store（Gr.getState().selectedFolders），打开已有会话或重启后为空数组导致列表恒空
-// （Anthropic 已在 Claude 19.9903.1 ion-dist 新前端修复为优先读会话的 userSelectedFolders）。
-// 此处按精确签名对旧版 shared-*.js 做幂等内存热修：非新建会话时走官方 O(1) metadataOnly IPC
-// `LocalAgentModeSessions.getSession(sid, { metadataOnly: true })` 获取该会话真实挂载目录，
-// 与 app.asar `listFilesInFolderImpl` 校验口径完全一致；未来模板升级到已修复前端时自动跳过。
+// 录制模板 a4ced7f85b 自带的旧版 shared-9-*.js 中，Cowork `@` 本地文件引用（local-files）存在两处断层：
+// 1. MR.fetchOptions 只读首页草稿 store（Gr.getState().selectedFolders），打开已有会话或重启后为空数组导致列表恒空；
+// 2. Chorus 统一首页（带 coworkComposerScope）里 nN 写死了 `if(a){_=null;break bb0}` 且未在草稿态回落到 `"local_session_new"`，
+//    尽管 app.asar `getSession("local_session_new")` 与 `listFilesInFolderImpl` 原生已支持读取 `draftSessionFolders`。
+// 此处按精确签名对旧版 shared-*.js 做幂等内存热修：统一通过官方 O(1) metadataOnly IPC
+// `LocalAgentModeSessions.getSession(sid, { metadataOnly: true })` 获取真实挂载/草稿目录，并在 Chorus 统一首页
+// 放开 local-files 提供者（同步更新 React Compiler 缓存依赖 `r||Boolean(a)`）；未来模板升级到已修复前端时自动跳过。
 const COWORK_LOCAL_FILES_MARKER = Buffer.from('id:"local-files",fetchOptions:async ');
 const COWORK_LOCAL_FILES_BUG_RE =
   /(id:"local-files",fetchOptions:async ([A-Za-z_$][\w$]*)=>\{let ([A-Za-z_$][\w$]*)=([A-Za-z_$][\w$]*)\(\);if\(!\3\)return\[\];let ([A-Za-z_$][\w$]*)=([A-Za-z_$][\w$]*)\(\);)(if\(\5\.length===0\)return\[\];)/g;
+const COWORK_HOME_LOCAL_FILES_BUG_RE =
+  /([A-Za-z_$][\w$]*)=([A-Za-z_$][\w$]*)\(([A-Za-z_$][\w$]*),(\d+),([A-Za-z_$][\w$]*)\)\|\|([A-Za-z_$][\w$]*)\(\3,(\d+),([A-Za-z_$][\w$]*)\.considerEnabledForNonUI,([A-Za-z_$][\w$]*)\)\?([A-Za-z_$][\w$]*)\(\3,\7,([A-Za-z_$][\w$]*)\(\3,\4,\(\)=>\8\.considerEnabledForNonUI\?\9\|\|\(\5\?"local_session_new":null\):null,\5\),\8\.considerEnabledForNonUI,\9\):\3\[(\d+)\](,[^;]*?"local-files"[^;]*?;([A-Za-z_$][\w$]*):\{if\(!\8\.considerEnabledForNonUI\)\{([A-Za-z_$][\w$]*)=null;break \14\})if\(([A-Za-z_$][\w$]*)\)\{\15=null;break \14\}/g;
 
 function isCoworkLocalFilesCandidate(url, headers) {
   return (
@@ -3349,20 +3355,30 @@ function patchCoworkLocalFilesAsset(url, body, headers) {
   if (!body.includes(COWORK_LOCAL_FILES_MARKER)) {
     return { body, patched: false };
   }
-  const text = body.toString("utf8");
-  if (text.includes("LocalAgentModeSessions?.getSession")) {
-    return { body, patched: false };
+  let text = body.toString("utf8");
+  let patched = false;
+  if (!text.includes("LocalAgentModeSessions?.getSession")) {
+    const matches = [...text.matchAll(COWORK_LOCAL_FILES_BUG_RE)];
+    if (matches.length === 1) {
+      text = text.replace(
+        COWORK_LOCAL_FILES_BUG_RE,
+        (_, prefix, _queryVar, sidVar, _getSid, dirsVar, _getDirs, emptyCheck) =>
+          `${prefix}try{const __cm_s=await globalThis["claude.web"]?.LocalAgentModeSessions?.getSession?.(${sidVar},{metadataOnly:!0});if(Array.isArray(__cm_s?.userSelectedFolders))${dirsVar}=__cm_s.userSelectedFolders}catch{}${emptyCheck}`,
+      );
+      patched = true;
+    }
   }
-  const matches = [...text.matchAll(COWORK_LOCAL_FILES_BUG_RE)];
-  if (matches.length !== 1) {
-    return { body, patched: false };
+  const homeMatches = [...text.matchAll(COWORK_HOME_LOCAL_FILES_BUG_RE)];
+  if (homeMatches.length === 1) {
+    text = text.replace(
+      COWORK_HOME_LOCAL_FILES_BUG_RE,
+      (_, pVar, j1, cacheVar, slotA, isNewVar, j2, slotB, nonUiVar, sidVar, i2, z1, slotC, midPrefix, _lbl, _outVar, scopeVar) =>
+        `${pVar}=${j1}(${cacheVar},${slotA},${isNewVar}||Boolean(${scopeVar}))||${j2}(${cacheVar},${slotB},${nonUiVar}.considerEnabledForNonUI,${sidVar})?${i2}(${cacheVar},${slotB},${z1}(${cacheVar},${slotA},()=>${nonUiVar}.considerEnabledForNonUI?${sidVar}||(${isNewVar}||Boolean(${scopeVar})?"local_session_new":null):null,${isNewVar}||Boolean(${scopeVar})),${nonUiVar}.considerEnabledForNonUI,${sidVar}):${cacheVar}[${slotC}]${midPrefix}`,
+    );
+    patched = true;
   }
-  const rewritten = text.replace(
-    COWORK_LOCAL_FILES_BUG_RE,
-    (_, prefix, _queryVar, sidVar, _getSid, dirsVar, _getDirs, emptyCheck) =>
-      `${prefix}if(${sidVar}!=="local_session_new"){try{const __cm_s=await globalThis["claude.web"]?.LocalAgentModeSessions?.getSession?.(${sidVar},{metadataOnly:!0});if(Array.isArray(__cm_s?.userSelectedFolders))${dirsVar}=__cm_s.userSelectedFolders}catch{}}${emptyCheck}`,
-  );
-  return { body: Buffer.from(rewritten, "utf8"), patched: true };
+  if (!patched) return { body, patched: false };
+  return { body: Buffer.from(text, "utf8"), patched: true };
 }
 
 function applyPatchedStaticAssetHeaders(headers, url, coworkPatched) {
