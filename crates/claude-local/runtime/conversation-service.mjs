@@ -11,7 +11,7 @@ import crypto from "node:crypto";
 import http from "node:http";
 import https from "node:https";
 import { StringDecoder } from "node:string_decoder";
-import { gatewayErrorText, gatewayHttpError, gatewayModel, gatewayTarget, opencodeSessionHeaders, runtimeConfig, withConversationCache } from "./runtime.mjs";
+import { gatewayErrorText, gatewayHttpError, gatewayModel, gatewayTarget, isRetryableStaleSocketError, opencodeSessionHeaders, runtimeConfig, withConversationCache } from "./runtime.mjs";
 import { withProjectContext } from "./projects.mjs";
 import { withMemoryContext } from "./memory.mjs";
 import {
@@ -188,72 +188,104 @@ function anthropicTurn(messages, model, tools, signal, callbacks, request = defa
       }
     };
 
-    const req = request(
-      u,
-      {
-        hostname: u.hostname, port: u.port || (u.protocol === "https:" ? 443 : 80),
-        path: u.pathname + u.search,
-        method: "POST", timeout: 300000,
-        headers: {
-          "content-type": "application/json",
-          "x-api-key": runtime.key,
-          authorization: `Bearer ${runtime.key}`,
-          "anthropic-version": "2023-06-01",
-          accept: "text/event-stream",
-          ...opencodeSessionHeaders(u, () => sessionId),
+    const serializedPayload = JSON.stringify(payload);
+    let activeReq = null;
+    const onAbort = () => { try { activeReq?.destroy(); } catch {} };
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+    const cleanupAbort = () => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+    };
+    const settleFail = (err) => {
+      cleanupAbort();
+      fail(err);
+    };
+    const settleFinalize = () => {
+      cleanupAbort();
+      finalize();
+    };
+
+    const sendAttempt = (attempt) => {
+      const startedAt = Date.now();
+      let gotResponse = false;
+      const req = request(
+        u,
+        {
+          hostname: u.hostname, port: u.port || (u.protocol === "https:" ? 443 : 80),
+          path: u.pathname + u.search,
+          method: "POST", timeout: 300000,
+          headers: {
+            "content-type": "application/json",
+            "x-api-key": runtime.key,
+            authorization: `Bearer ${runtime.key}`,
+            "anthropic-version": "2023-06-01",
+            accept: "text/event-stream",
+            ...opencodeSessionHeaders(u, () => sessionId),
+          },
         },
-      },
-      (res) => {
-        if (res.statusCode < 200 || res.statusCode >= 300) {
-          const chunks = [];
-          let size = 0;
-          res.on("data", (c) => { if (size < 65536) { chunks.push(c); size += c.length; } });
-          res.on("end", () => fail(new Error(gatewayHttpError(res.statusCode, Buffer.concat(chunks)))));
-          res.on("error", fail);
-          return;
+        (res) => {
+          gotResponse = true;
+          if (res.statusCode < 200 || res.statusCode >= 300) {
+            const chunks = [];
+            let size = 0;
+            res.on("data", (c) => { if (size < 65536) { chunks.push(c); size += c.length; } });
+            res.on("end", () => settleFail(new Error(gatewayHttpError(res.statusCode, Buffer.concat(chunks)))));
+            res.on("error", settleFail);
+            return;
+          }
+          res.on("data", (chunk) => feed(typeof chunk === "string" ? chunk : decoder.write(chunk)));
+          res.on("end", () => {
+            feed(decoder.end());
+            if (buf.trim()) dispatch(buf);
+            // 网关忽略 stream:true 回整段 JSON 的兜底
+            if (!wrote) {
+              let value = null;
+              try { value = JSON.parse(buf); } catch {}
+              if (value && (value.type === "error" || (value.error && !Array.isArray(value.content)))) {
+                return settleFail(new Error(`上游返回错误：${gatewayErrorText(value) || buf.slice(0, 300)}`));
+              }
+              const blocks = Array.isArray(value?.content) ? value.content : [];
+              for (const block of blocks) {
+                if (block?.type === "thinking" && block.thinking) {
+                  sawThinking = true;
+                  onThinking?.(block.thinking);
+                  onThinkingStop?.();
+                }
+                if (block?.type === "text") {
+                  text += block.text || "";
+                  if (block.text) onText?.(block.text);
+                }
+                if (block?.type === "tool_use") {
+                  open.set(open.size, { id: block.id, name: block.name, json: JSON.stringify(block.input || {}) });
+                }
+              }
+            }
+            if (settled) return;
+            if (!text && !open.size && !(sawThinking && onThinking)) {
+              return settleFail(new Error(buf.trim()
+                ? `上游返回的不是流式回复：${buf.slice(0, 300)}`
+                : "上游没有返回任何内容"));
+            }
+            settleFinalize();
+          });
+          res.on("error", settleFail);
+        },
+      );
+      activeReq = req;
+      req.on("timeout", () => req.destroy(new Error("上游超时：5 分钟没有响应")));
+      req.on("error", (err) => {
+        if (req !== activeReq) return;
+        if (attempt === 0 && !gotResponse && !settled && !signal?.aborted && isRetryableStaleSocketError(req, err, startedAt)) {
+          return sendAttempt(1);
         }
-        res.on("data", (chunk) => feed(typeof chunk === "string" ? chunk : decoder.write(chunk)));
-        res.on("end", () => {
-          feed(decoder.end());
-          if (buf.trim()) dispatch(buf);
-          // 网关忽略 stream:true 回整段 JSON 的兜底
-          if (!wrote) {
-            let value = null;
-            try { value = JSON.parse(buf); } catch {}
-            if (value && (value.type === "error" || (value.error && !Array.isArray(value.content)))) {
-              return fail(new Error(`上游返回错误：${gatewayErrorText(value) || buf.slice(0, 300)}`));
-            }
-            const blocks = Array.isArray(value?.content) ? value.content : [];
-            for (const block of blocks) {
-              if (block?.type === "thinking" && block.thinking) {
-                sawThinking = true;
-                onThinking?.(block.thinking);
-                onThinkingStop?.();
-              }
-              if (block?.type === "text") {
-                text += block.text || "";
-                if (block.text) onText?.(block.text);
-              }
-              if (block?.type === "tool_use") {
-                open.set(open.size, { id: block.id, name: block.name, json: JSON.stringify(block.input || {}) });
-              }
-            }
-          }
-          if (settled) return;
-          if (!text && !open.size && !(sawThinking && onThinking)) {
-            return fail(new Error(buf.trim()
-              ? `上游返回的不是流式回复：${buf.slice(0, 300)}`
-              : "上游没有返回任何内容"));
-          }
-          finalize();
-        });
-        res.on("error", fail);
-      },
-    );
-    req.on("timeout", () => req.destroy(new Error("上游超时：5 分钟没有响应")));
-    req.on("error", fail);
-    if (signal) signal.addEventListener("abort", () => { try { req.destroy(); } catch {} });
-    req.end(JSON.stringify(payload));
+        settleFail(err);
+      });
+      if (signal?.aborted) {
+        req.destroy();
+        return;
+      }
+      req.end(serializedPayload);
+    };
+    sendAttempt(0);
   });
 }
 

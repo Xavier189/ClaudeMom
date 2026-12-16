@@ -362,6 +362,22 @@ export function createArtifactService({
     }
   }
 
+  function statBlob(id, entry) {
+    const hash = typeof entry?.[1] === "string" ? entry[1] : "";
+    if (!hash) return { sha256: "", size: 0 };
+    try {
+      const file = blobPath(id, hash);
+      const st = fs.statSync(file);
+      if (/^[0-9a-f]{64}$/i.test(hash)) {
+        return { sha256: hash, size: st.size };
+      }
+      const buffer = fs.readFileSync(file);
+      return { sha256: sha256(buffer), size: buffer.length };
+    } catch {
+      return { sha256: "", size: 0 };
+    }
+  }
+
   /** 一个作品的最新版本 */
   function latestOf(id) {
     const { doc, versions } = versionsOf(id);
@@ -960,10 +976,9 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
     const { latest } = latestOf(id);
     const project = ((latest?.files) || []).filter((entry) => String(entry[0]).startsWith("project/"));
     for (const entry of project) {
-      const buffer = readBlob(id, entry);
-      const size = buffer ? buffer.length : 0;
+      const { sha256: digest, size } = statBlob(id, entry);
       manifest.files[entry[0]] = {
-        sha256: buffer ? sha256(buffer) : "",
+        sha256: digest,
         size,
         contentType: entry[2] || mimeOf(entry[0]),
       };
@@ -1027,12 +1042,12 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
         };
     const { latest, first } = latestOf(id);
     const projectFiles = ((latest?.files) || []).map((entry) => {
-      const buffer = readBlob(id, entry);
+      const { sha256: digest, size } = statBlob(id, entry);
       return {
         path: entry[0],
-        size: buffer ? buffer.length : 0,
+        size,
         contentType: entry[2] || mimeOf(entry[0]),
-        sha256: buffer ? sha256(buffer) : "",
+        sha256: digest,
       };
     });
     if (!doc.kind) doc.kind = "authed";
@@ -1580,7 +1595,12 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
     const match = /^\/_f\/([^/]+)\/?(.*)$/.exec(p);
     if (match) {
       const ver = match[1];
-      const rest = match[2] || "index.html";
+      let rest = match[2] || "index.html";
+      try {
+        rest = decodeURIComponent(rest);
+      } catch {
+        return json(res, { error: "bad_request" }, 400), true;
+      }
       if (!id) return json(res, { error: "not_found" }, 404), true;
       const meta = metaOf(id);
       const typeName = normalizedTypeName(meta);
@@ -2150,9 +2170,13 @@ a{display:inline-block;padding:9px 16px;border-radius:10px;background:#b4472e;co
       reply({ protocolVersion: msg.params?.protocolVersion || "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "claude-artifacts", version: "local" } });
       return true;
     }
-    if (msg.method === "notifications/initialized" || msg.method === "ping") {
+    if (msg.method === "notifications/initialized") {
       res.writeHead(202, { "content-length": 0 });
       res.end();
+      return true;
+    }
+    if (msg.method === "ping") {
+      reply({});
       return true;
     }
     if (msg.method === "tools/list") {

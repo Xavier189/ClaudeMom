@@ -144,6 +144,8 @@ test("reasoning and JSON output controls are translated without copying Anthropi
   assert.equal(mapped.text.format.type, "json_schema");
   assert.equal(mapped.temperature, 0.2);
   assert.equal(mapped.thinking, undefined);
+  const xhigh = toResponsesRequest(request({ output_config: { effort: "xhigh" } }));
+  assert.deepEqual(xhigh.reasoning, { effort: "xhigh" });
 });
 
 test("JSON Responses convert text, function calls, refusals, stop reasons and cached usage", () => {

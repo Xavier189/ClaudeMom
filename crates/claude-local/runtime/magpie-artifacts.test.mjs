@@ -521,6 +521,20 @@ test("handleMagpieArtifactsRequest supports native viewer shell, raw source mode
       req.end();
     });
     assert.equal(evilStatus, 403);
+
+    // 7. Destructive / management APIs reject Origin: null & cross-site requests with 403
+    for (const headers of [
+      { origin: "null" },
+      { origin: "https://evil.example" },
+      { "sec-fetch-site": "cross-site", origin: "https://claude.ai" },
+    ]) {
+      const deniedDelete = await fetch(`${bridge.origin}${MAGPIE_ARTIFACTS_PREFIX}api/delete`, {
+        method: "POST",
+        headers: { "content-type": "application/json", ...headers },
+        body: JSON.stringify({ id: artifactId }),
+      });
+      assert.equal(deniedDelete.status, 403);
+    }
   } finally {
     await close(bridge.server);
     await close(magpie.server);

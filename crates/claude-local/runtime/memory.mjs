@@ -209,6 +209,7 @@ export function createMemoryStore(dir = "") {
     }
     return {
       indexChanged,
+      parsed,
       meta: {
         path: relPath,
         memory_id: memoryId,
@@ -223,11 +224,14 @@ export function createMemoryStore(dir = "") {
 
   loadIndex();
 
-  function list() {
+  function listEntries() {
     if (!rootDir) {
       return [...memFiles.entries()]
-        .map(([relPath, entry]) => buildMeta(relPath, entry.content, entry.updated_at).meta)
-        .sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
+        .map(([relPath, entry]) => {
+          const built = buildMeta(relPath, entry.content, entry.updated_at);
+          return { meta: built.meta, parsed: built.parsed };
+        })
+        .sort((a, b) => String(b.meta.updated_at).localeCompare(String(a.meta.updated_at)));
     }
     loadIndex();
     const found = walkMarkdown(rootDir);
@@ -242,7 +246,7 @@ export function createMemoryStore(dir = "") {
         seen.add(rel);
         const built = buildMeta(rel, content, stat.mtime.toISOString());
         if (built.indexChanged) dirty = true;
-        items.push(built.meta);
+        items.push({ meta: built.meta, parsed: built.parsed });
       } catch {}
     }
     for (const key of Object.keys(index)) {
@@ -254,7 +258,11 @@ export function createMemoryStore(dir = "") {
     if (dirty) {
       try { saveIndex(); } catch {}
     }
-    return items.sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
+    return items.sort((a, b) => String(b.meta.updated_at).localeCompare(String(a.meta.updated_at)));
+  }
+
+  function list() {
+    return listEntries().map((entry) => entry.meta);
   }
 
   function read(rawPath) {
@@ -348,14 +356,13 @@ export function createMemoryStore(dir = "") {
   }
 
   function promptContext(maxChars = MAX_PROMPT_CHARS) {
-    const items = list();
-    if (!items.length) return "";
+    const entries = listEntries();
+    if (!entries.length) return "";
     const sections = [];
     let total = 0;
-    for (const item of items) {
-      const doc = read(item.path);
-      if (!doc || !doc.parsed.body) continue;
-      const block = `### ${doc.path} (${doc.parsed.name})\n${doc.parsed.body}`;
+    for (const { meta, parsed } of entries) {
+      if (!parsed.body) continue;
+      const block = `### ${meta.path} (${parsed.name})\n${parsed.body}`;
       if (total + block.length > maxChars && sections.length > 0) break;
       sections.push(block);
       total += block.length + 2;

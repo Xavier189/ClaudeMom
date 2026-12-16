@@ -419,7 +419,7 @@ const GATEWAY_BODY_FAST_PATH_SCAN_BYTES = 4096;
  * 仅在 JSON 顶层（大括号深度 === 1）扫描指定字符串字段，正确跳过嵌套对象/数组与转义引号，
  * 避免 `tools`/`metadata`/`system` 内的同名 `"model"` 误命中。
  */
-function findTopLevelJsonStringField(text, fieldName) {
+function findTopLevelJsonStringFieldSpan(text, fieldName) {
   let i = 0;
   const n = text.length;
   while (i < n && (text[i] === " " || text[i] === "\n" || text[i] === "\r" || text[i] === "\t")) i += 1;
@@ -466,7 +466,9 @@ function findTopLevelJsonStringField(text, fieldName) {
               if (c === "\\") return null; // 含转义字符回退完整 JSON.parse
               if (c === '"') {
                 const value = text.slice(valStart, j);
-                return value.length >= 1 && value.length <= 128 ? value : null;
+                return value.length >= 1 && value.length <= 128
+                  ? { value, quoteStart: k, quoteEnd: j + 1 }
+                  : null;
               }
             }
             return null;
@@ -485,19 +487,94 @@ function findTopLevelJsonStringField(text, fieldName) {
 
 function tryFastPathGatewayBody(config, buf) {
   if (buf.length < GATEWAY_BODY_FAST_PATH_MIN_BYTES) return null;
-  // 快速跳过大上下文 Code 请求的整包 JSON.parse：仅当首尾为 JSON 对象、无 diagnostics 字段、
-  // 且前 4KB 头部经深度精确扫描提取到顶层 model 且与 gatewayModel 一致时零拷贝透传；任何不确定情况回落完整解析。
+  // 快速跳过大上下文 Code/Cowork 请求的整包 JSON.parse：首尾为 JSON 对象、无 diagnostics 字段、
+  // 且前 4KB 头部经深度精确扫描提取到顶层 model 时，model 一致则零拷贝透传，
+  // 需要映射到网关模型时直接对 Buffer 切片原地替换 model 字段，避免序列化多 MB 截图/长上下文。
   let start = 0;
   while (start < buf.length && (buf[start] === 0x20 || buf[start] === 0x0a || buf[start] === 0x0d || buf[start] === 0x09)) start += 1;
   let end = buf.length - 1;
   while (end > start && (buf[end] === 0x20 || buf[end] === 0x0a || buf[end] === 0x0d || buf[end] === 0x09)) end -= 1;
   if (buf[start] !== 0x7b || buf[end] !== 0x7d) return null;
   if (buf.indexOf('"diagnostics"') !== -1) return null;
-  const head = buf.subarray(start, Math.min(buf.length, start + GATEWAY_BODY_FAST_PATH_SCAN_BYTES)).toString("utf8");
-  const requestedModel = findTopLevelJsonStringField(head, "model");
-  if (!requestedModel) return null;
-  if (gatewayModel(config, requestedModel) !== requestedModel) return null;
-  return buf;
+  const scanEnd = Math.min(buf.length, start + GATEWAY_BODY_FAST_PATH_SCAN_BYTES);
+  const head = buf.subarray(start, scanEnd).toString("utf8");
+  const found = findTopLevelJsonStringFieldSpan(head, "model");
+  if (!found) return null;
+  const resolvedModel = gatewayModel(config, found.value);
+  if (resolvedModel === found.value) return buf;
+  // 头部包含非法 UTF-8 替换字符时放弃字节偏移拼接，回退完整 JSON.parse。
+  if (head.slice(0, found.quoteEnd).includes("\uFFFD")) return null;
+  const valByteStart = start + Buffer.byteLength(head.slice(0, found.quoteStart), "utf8");
+  const valByteEnd = start + Buffer.byteLength(head.slice(0, found.quoteEnd), "utf8");
+  if (buf[valByteStart] !== 0x22 || buf[valByteEnd - 1] !== 0x22) return null;
+  return Buffer.concat([
+    buf.subarray(0, valByteStart),
+    Buffer.from(JSON.stringify(resolvedModel), "utf8"),
+    buf.subarray(valByteEnd),
+  ]);
+}
+
+export function isRetryableStaleSocketError(reqObj, err, startedAt = 0) {
+  if (!reqObj?.reusedSocket) return false;
+  if (err?.code !== "ECONNRESET" && err?.code !== "EPIPE") return false;
+  // 非幂等 POST 仅在写管道已断开、请求体尚未发完或 2s 极短连接复用窗口内重试，避免上游执行后重复计费。
+  return err.code === "EPIPE" || !reqObj.writableFinished || (startedAt > 0 && Date.now() - startedAt < 2000);
+}
+
+/**
+ * 本地估算 /v1/messages/count_tokens 的输入 token 数：
+ * 无 base64 媒体块时按字节长度 / 4 快速估算；包含图片或 PDF 的 base64 块时按视觉/文档合理 token 估算，
+ * 避免一张 1.5MB 浏览器截图被当成 50 万 token 误触发上下文超限或提前压缩。
+ */
+export function estimateMessageTokens(raw) {
+  const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw || "");
+  if (!buf.length) return 1;
+  if (!buf.includes('"base64"')) {
+    return Math.max(1, Math.ceil(buf.length / 4));
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(buf.toString("utf8"));
+  } catch {
+    return Math.max(1, Math.ceil(buf.length / 4));
+  }
+  let textChars = 0;
+  let mediaTokens = 0;
+  const walk = (node, parentType = "", depth = 0) => {
+    if (node == null || depth > 32) return;
+    if (typeof node === "string") {
+      textChars += node.length;
+      return;
+    }
+    if (typeof node === "number" || typeof node === "boolean") {
+      textChars += 4;
+      return;
+    }
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item, parentType, depth + 1);
+      return;
+    }
+    if (typeof node !== "object") return;
+    if (node.type === "base64" && typeof node.data === "string") {
+      const mediaType = String(node.media_type || "").toLowerCase();
+      if (parentType === "image" || mediaType.startsWith("image/")) {
+        mediaTokens += 1600;
+      } else if (parentType === "document" || mediaType === "application/pdf") {
+        mediaTokens += Math.min(16_000, Math.max(1_500, Math.ceil(node.data.length / 400)));
+      } else {
+        mediaTokens += Math.min(4_000, Math.max(256, Math.ceil(node.data.length / 1024)));
+      }
+      textChars += mediaType.length + 16;
+      return;
+    }
+    const nextParentType = typeof node.type === "string" ? node.type : parentType;
+    for (const [k, v] of Object.entries(node)) {
+      textChars += k.length + 3;
+      walk(v, nextParentType, depth + 1);
+    }
+  };
+  walk(parsed);
+  return Math.max(1, Math.ceil(textChars / 4) + mediaTokens);
 }
 
 export function gatewayBody(config, raw) {
@@ -706,6 +783,7 @@ export function mergePoolModels(bootstrap, config) {
         clearModelGates(entry);
         entry.disabled = false;
         entry.disabled_reason = null;
+        if (entry.id === config.model) entry.section = "main";
         entry.hard_limit = modelWindow(config, entry.id);
         entry.context_window = modelWindow(config, entry.id);
         entry.runtime = { max_input_tokens: modelWindow(config, entry.id) };
@@ -718,6 +796,7 @@ export function mergePoolModels(bootstrap, config) {
           name: label(id).name,
           short_name: label(id).name,
           description: label(id).description || id,
+          ...(id === config.model ? { section: "main" } : {}),
           hard_limit: modelWindow(config, id),
           context_window: modelWindow(config, id),
           runtime: { max_input_tokens: modelWindow(config, id) },
@@ -730,10 +809,20 @@ export function mergePoolModels(bootstrap, config) {
     }
   }
   if (Array.isArray(bootstrap.model_selector_state)) {
-    const thinking = { type: "effort", effort: "medium" };
-    bootstrap.model_selector_state = bootstrap.model_selector_state.map((s) => s && typeof s === "object"
-      ? { ...s, model: config.model, thinking_by_model: ids.map((id) => ({ id, thinking })) }
-      : s);
+    const defaultThinking = { type: "effort", effort: "medium" };
+    bootstrap.model_selector_state = bootstrap.model_selector_state.map((s) => {
+      if (!s || typeof s !== "object") return s;
+      // 保留录制模板各 surface 原有的 thinking 结构（如 effort_and_mode + mode:"auto"），避免破坏思考模式切换。
+      const thinking = isRecord(s.thinking) && typeof s.thinking.type === "string"
+        ? structuredClone(s.thinking)
+        : { ...defaultThinking };
+      return {
+        ...s,
+        model: config.model,
+        thinking,
+        thinking_by_model: ids.map((id) => ({ id, thinking: structuredClone(thinking) })),
+      };
+    });
   }
   if (config.hideUnroutedModels) dropUnroutedModels(bootstrap, config);
 }
@@ -853,7 +942,7 @@ export function modelSelectors(config, selected = config.model) {
     hard_limit: modelWindow(config, id),
     context_window: modelWindow(config, id),
     runtime: { max_input_tokens: modelWindow(config, id) },
-    capabilities: { compass: false, gsuite_tools: false, mm_images: false, mm_pdf: false, web_search: false },
+    capabilities: { compass: false, gsuite_tools: false, mm_images: true, mm_pdf: true, web_search: false },
     thinking: {
       type: "effort",
       effort_options: [
@@ -865,7 +954,11 @@ export function modelSelectors(config, selected = config.model) {
       ],
     },
   }));
-  const surfaces = ["chat", "code", "cc", "ccr", "ccd", "cowork", "design", "office_agent", "claude_science"];
+  const surfaces = [
+    "chat", "code", "cc", "ccr", "ccd",
+    "code_projects_coordinator", "code_projects_threads",
+    "cowork", "design", "office_agent", "chrome", "voice", "claude_science",
+  ];
   return {
     model_selector_state: surfaces.map((id) => ({
       id, model, thinking, thinking_by_model: config.models.map((id) => ({ id, thinking })),
@@ -892,6 +985,7 @@ export const LOCAL_SETTINGS_KEYS = [
   "banners",
   "dismissedFlags",
   "dismissedExperiences",
+  "modelSelectorState",
 ];
 
 const UNSAFE_JSON_KEYS = new Set(["__proto__", "constructor", "prototype"]);

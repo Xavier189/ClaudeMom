@@ -33,6 +33,22 @@ const WS_DIRECT_LIVE_RE = /^\/a\/([a-z0-9]{8,64}(?:@[1-9]\d{0,5})?)\/_api\/live$
 const DEFAULT_MAGPIE_ADDR = "127.0.0.1:3425";
 const MAX_JSON_BODY = 64 * 1024;
 const CLI_TIMEOUT_MS = 15_000;
+const ALLOWED_CONTROL_ORIGINS = new Set([
+  "https://claude.ai",
+  "https://www.claude.ai",
+  "https://claude.com",
+  "https://www.claude.com",
+]);
+
+function isAllowedControlOrigin(req) {
+  const fetchSite = typeof req.headers?.["sec-fetch-site"] === "string"
+    ? req.headers["sec-fetch-site"].trim().toLowerCase()
+    : "";
+  if (fetchSite && fetchSite !== "same-origin") return false;
+  const origin = typeof req.headers?.origin === "string" ? req.headers.origin.trim().toLowerCase() : "";
+  if (origin && !ALLOWED_CONTROL_ORIGINS.has(origin)) return false;
+  return true;
+}
 const LIST_CACHE_TTL_MS = 4_000;
 const MAX_WS_CONNECTIONS = 16;
 const MAX_WS_HEAD_BYTES = 64 * 1024;
@@ -528,7 +544,11 @@ export function handleMagpieArtifactsRequest(req, res, url, opts = {}) {
     return true;
   }
 
-  // 2. 管理 API：list / share / unshare / open / delete
+  // 2. 管理 API：list / share / unshare / open / delete（防跨站 / sandboxed iframe 越权调用）
+  if (sub.startsWith("api/") && !isAllowedControlOrigin(req)) {
+    sendJson(res, 403, { ok: false, error: "Forbidden origin" });
+    return true;
+  }
   const cacheKey = `${resolveMagpieBin(opts.env, opts.home)}::${target.origin}`;
   if (req.method === "GET" && sub === "api/list") {
     const forceRefresh = url.searchParams.get("refresh") === "1";

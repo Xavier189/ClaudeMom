@@ -187,7 +187,7 @@ export function toResponsesRequest(body) {
     if (choice.disable_parallel_tool_use !== undefined) result.parallel_tool_calls = !choice.disable_parallel_tool_use;
   }
   const effort = body.output_config?.effort;
-  if (effort && ["low", "medium", "high", "max"].includes(effort)) {
+  if (effort && ["low", "medium", "high", "xhigh", "max"].includes(effort)) {
     result.reasoning = { effort: effort === "max" ? "xhigh" : effort };
   } else if (body.thinking?.type === "enabled" || body.thinking?.type === "adaptive") {
     result.reasoning = { effort: "high" };
