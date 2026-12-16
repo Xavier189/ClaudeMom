@@ -25,9 +25,26 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const LOCAL_ID_RE = /^local_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 const MAX_JSON_BODY = 64 * 1024;
 const LIVE_SYNC_FALLBACK_INTERVAL_MS = 60_000;
-const LIVE_SYNC_WATCH_DEBOUNCE_MS = 500;
+const LIVE_SYNC_WATCH_DEBOUNCE_MS = 2_500;
+const CACHE_SAVE_DEBOUNCE_MS = 10_000;
 const HANDOFF_CACHE_VERSION = 1;
 const HANDOFF_CACHE_MAX_ENTRIES = 2000;
+const ALLOWED_CONTROL_ORIGINS = new Set([
+  "https://claude.ai",
+  "https://www.claude.ai",
+  "https://claude.com",
+  "https://www.claude.com",
+]);
+
+function isAllowedControlOrigin(req) {
+  const fetchSite = typeof req.headers?.["sec-fetch-site"] === "string"
+    ? req.headers["sec-fetch-site"].trim().toLowerCase()
+    : "";
+  if (fetchSite && fetchSite !== "same-origin") return false;
+  const origin = typeof req.headers?.origin === "string" ? req.headers.origin.trim().toLowerCase() : "";
+  if (origin && !ALLOWED_CONTROL_ORIGINS.has(origin)) return false;
+  return true;
+}
 
 export function shellQuote(value) {
   return `'${String(value ?? "").replace(/'/g, `'\\''`)}'`;
@@ -339,10 +356,19 @@ function readDesktopMetadata(desktopSessionsDir) {
       if (UUID_RE.test(rec.cliSessionId)) {
         byCliId.set(rec.cliSessionId.toLowerCase(), rec);
       }
-      if (Array.isArray(rec.raw.priorCliSessionIds)) {
-        for (const prior of rec.raw.priorCliSessionIds) {
-          if (typeof prior === "string" && UUID_RE.test(prior)) {
-            byCliId.set(prior.toLowerCase(), rec);
+      // 索引所有历史/清空前/溢出 cliSessionId，防止 Desktop /clear 或上下文溢出后产生幽灵重复会话卡。
+      for (const singleKey of ["unarchivedCliSessionId", "preClearCliSessionId"]) {
+        const val = rec.raw[singleKey];
+        if (typeof val === "string" && UUID_RE.test(val)) {
+          byCliId.set(val.toLowerCase(), rec);
+        }
+      }
+      for (const listKey of ["priorCliSessionIds", "overflowCliSessionIds"]) {
+        if (Array.isArray(rec.raw[listKey])) {
+          for (const prior of rec.raw[listKey]) {
+            if (typeof prior === "string" && UUID_RE.test(prior)) {
+              byCliId.set(prior.toLowerCase(), rec);
+            }
           }
         }
       }
@@ -507,7 +533,15 @@ export function createLiveSyncEngine(opts = {}) {
     }
   }
 
+  let cacheSaveTimer = null;
+  let pendingCacheSave = false;
+
   function savePersistedCache() {
+    if (cacheSaveTimer) {
+      clearTimeout(cacheSaveTimer);
+      cacheSaveTimer = null;
+    }
+    pendingCacheSave = false;
     if (!cachePath) return;
     try {
       const entriesList = [...processedTranscripts.entries()];
@@ -518,6 +552,21 @@ export function createLiveSyncEngine(opts = {}) {
       const entries = Object.fromEntries(entriesList);
       atomicWriteJson(cachePath, { version: HANDOFF_CACHE_VERSION, entries });
     } catch {}
+  }
+
+  function scheduleSavePersistedCache() {
+    if (!cachePath) return;
+    pendingCacheSave = true;
+    if (cacheSaveTimer) return;
+    cacheSaveTimer = setTimeout(() => {
+      cacheSaveTimer = null;
+      if (pendingCacheSave) savePersistedCache();
+    }, CACHE_SAVE_DEBOUNCE_MS);
+    cacheSaveTimer.unref?.();
+  }
+
+  function flushCache() {
+    if (pendingCacheSave) savePersistedCache();
   }
 
   loadPersistedCache();
@@ -715,7 +764,7 @@ export function createLiveSyncEngine(opts = {}) {
     }
   }
 
-  function finalizeSyncPass(seenFiles, ctx, failedDirPrefixes = []) {
+  function finalizeSyncPass(seenFiles, ctx, failedDirPrefixes = [], { deferCacheSave = false } = {}) {
     for (const cachedPath of processedTranscripts.keys()) {
       if (!seenFiles.has(cachedPath)) {
         if (failedDirPrefixes.some((prefix) => cachedPath.startsWith(prefix))) continue;
@@ -723,7 +772,10 @@ export function createLiveSyncEngine(opts = {}) {
         ctx.cacheDirty = true;
       }
     }
-    if (ctx.cacheDirty) savePersistedCache();
+    if (ctx.cacheDirty) {
+      if (deferCacheSave) scheduleSavePersistedCache();
+      else savePersistedCache();
+    }
     return {
       historyAdded: ctx.historyAdded,
       cliImported: ctx.cliImported,
@@ -789,7 +841,7 @@ export function createLiveSyncEngine(opts = {}) {
     return finalizeSyncPass(seenFiles, ctx, failedDirPrefixes);
   }
 
-  async function syncOnceAsync({ yieldEvery = 1 } = {}) {
+  async function syncOnceAsync({ yieldEvery = 1, deferCacheSave = false, skipActiveDesktopStreaming = false } = {}) {
     if (asyncInFlight) return asyncInFlight;
     const yieldEventLoop = () => new Promise((resolve) => setImmediate(resolve));
     asyncInFlight = (async () => {
@@ -836,6 +888,12 @@ export function createLiveSyncEngine(opts = {}) {
           if (!UUID_RE.test(cliKey) || tombstones.has(cliKey) || isDeletedInProjectDir(id, names)) continue;
           const filePath = path.join(dirPath, name);
           seenFiles.add(filePath);
+          if (skipActiveDesktopStreaming) {
+            const live = ctx.liveByCli.get(cliKey);
+            if (live && live.entrypoint === "claude-desktop" && live.status && !["idle", "exited", "unknown"].includes(live.status)) {
+              continue;
+            }
+          }
           let stat;
           try {
             stat = await fs.promises.stat(filePath);
@@ -863,14 +921,14 @@ export function createLiveSyncEngine(opts = {}) {
         }
       }
 
-      return finalizeSyncPass(seenFiles, ctx, failedDirPrefixes);
+      return finalizeSyncPass(seenFiles, ctx, failedDirPrefixes, { deferCacheSave });
     })().finally(() => {
       asyncInFlight = null;
     });
     return asyncInFlight;
   }
 
-  return { syncOnce, syncOnceAsync, cachePath };
+  return { syncOnce, syncOnceAsync, flushCache, cachePath };
 }
 
 export function startLiveSessionSync(opts = {}) {
@@ -895,7 +953,7 @@ export function startLiveSessionSync(opts = {}) {
     }
     running = true;
     watchDirty = false;
-    engine.syncOnceAsync()
+    engine.syncOnceAsync({ deferCacheSave: true, skipActiveDesktopStreaming: true })
       .catch(() => {})
       .finally(() => {
         running = false;
@@ -965,6 +1023,7 @@ export function startLiveSessionSync(opts = {}) {
         try { watcher.close(); } catch {}
         watcher = null;
       }
+      engine.flushCache();
     },
   };
 }
@@ -1070,14 +1129,21 @@ export async function launchTerminalWithCommand(command, opts = {}) {
   const terminalApp = detectPreferredTerminal(opts.terminalApp, opts.env);
   if (terminalApp === "iTerm") {
     const escaped = escapeAppleScriptString(command);
+    // 使用登录 shell 会话 + write text，避免 `command "..."` 绕过 login shell 导致 `cd && claude` 失败或缺少 PATH。
     const script = [
       'tell application "iTerm"',
       "  activate",
       "  if (count of windows) = 0 then",
-      `    create window with default profile command "${escaped}"`,
+      "    set newWin to (create window with default profile)",
+      "    tell current session of newWin",
+      `      write text "${escaped}"`,
+      "    end tell",
       "  else",
       "    tell current window",
-      `      create tab with default profile command "${escaped}"`,
+      "      set newTab to (create tab with default profile)",
+      "      tell current session of newTab",
+      `        write text "${escaped}"`,
+      "      end tell",
       "    end tell",
       "  end if",
       "end tell",
@@ -1192,6 +1258,10 @@ export function resolveSessionTarget(body, opts = {}) {
 
 export function handleSessionHandoffRequest(req, res, url, opts = {}) {
   if (!url.pathname.startsWith(SESSION_HANDOFF_PREFIX)) return false;
+  if (!isAllowedControlOrigin(req)) {
+    sendJson(res, 403, { ok: false, error: "Forbidden origin" });
+    return true;
+  }
   const sub = url.pathname.slice(SESSION_HANDOFF_PREFIX.length);
 
   if (req.method === "GET" && sub === "api/sessions") {

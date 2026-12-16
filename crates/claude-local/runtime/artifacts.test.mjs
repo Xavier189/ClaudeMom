@@ -673,4 +673,35 @@ test("MCP aligns with Claude Code 2.1.345 native protocol: describe_type, create
   const autoBody = JSON.parse(autoCreated.json.result.content[0].text);
   assert.ok(autoBody.slug);
   assert.equal(autoBody.title, "Auto Created");
+
+  // MCP ping 必须返回 200 JSON-RPC { result: {} }（不能返回 202 空体）
+  const pingRes = await rpc({ jsonrpc: "2.0", id: 16, method: "ping" });
+  assert.equal(pingRes.status, 200);
+  assert.deepEqual(pingRes.json, { jsonrpc: "2.0", id: 16, result: {} });
+
+  // serveFrameContent 正确 URL 解码包含空格与中文的文件名
+  const encodedPub = await rpc({
+    jsonrpc: "2.0",
+    id: 17,
+    method: "tools/call",
+    params: {
+      name: "publish_files",
+      arguments: {
+        slug: autoBody.slug,
+        files: [{ as: "project/设计 稿.html", content: "<h1>中文空格</h1>" }],
+      },
+    },
+  });
+  assert.equal(encodedPub.json.result.isError, undefined);
+  const { res: frameRes, done: frameDone } = mockRes();
+  const served = svc.handleFrameHost(
+    mockReq("GET", `/_f/v1/${encodeURI("project/设计 稿.html")}`),
+    frameRes,
+    new URL(`https://${autoBody.slug}.claudeusercontent.com/_f/v1/${encodeURI("project/设计 稿.html")}`),
+    `${autoBody.slug}.claudeusercontent.com`,
+  );
+  assert.equal(served, true);
+  const frameResult = await frameDone;
+  assert.equal(frameResult.status, 200);
+  assert.equal(frameResult.text, "<h1>中文空格</h1>");
 });

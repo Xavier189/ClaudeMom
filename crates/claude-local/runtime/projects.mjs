@@ -302,6 +302,41 @@ export function withProjectMessages(gated) {
  */
 export function createProjectApi({ projects, blobs, account, changed, conversations, conversationRecord, removeConversation, json, readBody, decodeJsonBody }) {
   const creator = () => ({ uuid: account.uuid, full_name: account.name, email_address: account.email });
+  // 会话级上传文件（Chat / Cowork 经 POST /api/:org/upload 上传的图片、PDF 或文档）：
+  // 限 256 条 FIFO，文件内容复用 blobs 存储，供 preview/thumbnail/document/contents 与对话多模态块读取。
+  const MAX_SESSION_UPLOADS = 256;
+  const sessionUploads = new Map();
+  function rememberUpload(file) {
+    sessionUploads.set(file.file_uuid, file);
+    if (sessionUploads.size > MAX_SESSION_UPLOADS) {
+      const oldestKey = sessionUploads.keys().next().value;
+      if (oldestKey) {
+        sessionUploads.delete(oldestKey);
+        blobs.remove(oldestKey);
+      }
+    }
+  }
+  function findStoredFile(fileUuid) {
+    const uploaded = sessionUploads.get(fileUuid);
+    if (uploaded) return uploaded;
+    for (const project of projects.values()) {
+      const file = project.files.find((entry) => entry.file_uuid === fileUuid);
+      if (file) return file;
+      const doc = project.docs.find((entry) => entry.uuid === fileUuid);
+      if (doc) {
+        return {
+          file_uuid: doc.uuid,
+          file_name: doc.file_name,
+          file_kind: "document",
+          mime: "text/plain; charset=utf-8",
+          size: doc.content_length,
+          created_at: doc.created_at,
+          isTextDoc: true,
+        };
+      }
+    }
+    return null;
+  }
 
   function docRecord(doc, { content = false } = {}) {
     return {
@@ -483,18 +518,67 @@ export function createProjectApi({ projects, blobs, account, changed, conversati
   function handle(req, res, url, p) {
     const method = req.method;
     const orgRoute = /^\/api\/organizations\/([^/]+)\/(.+)$/.exec(p);
-    const fileRoute = /^\/api\/([^/]+)\/files\/([0-9a-f-]{36})\/(preview|thumbnail|document)$/.exec(p);
+    const fileRoute = /^\/api\/(?:organizations\/)?([^/]+)\/files\/([0-9a-f-]{36})\/(preview|thumbnail|document|contents)$/.exec(p);
+    const sessionUploadRoute = /^\/api\/(?:organizations\/)?([^/]+)\/upload$/.exec(p);
 
-    // 项目文件的内容（知识面板的缩略图、预览）。
+    // Chat / Cowork 会话级文件上传（图片、PDF、Office/文本文件）。
+    if (sessionUploadRoute && method === "POST") {
+      const org = sessionUploadRoute[1];
+      readUpload(req, res, (upload) => {
+        const kind = uploadKind(upload.data);
+        const fileUuid = crypto.randomUUID();
+        if (kind) {
+          const file = {
+            file_uuid: fileUuid,
+            file_name: upload.filename.slice(0, 1024),
+            file_kind: kind.kind,
+            mime: kind.mime,
+            size: upload.data.length,
+            created_at: now(),
+            ...(kind.kind === "image" ? imageSize(upload.data) ?? {} : { page_count: pdfPages(upload.data) }),
+          };
+          blobs.put(fileUuid, upload.data);
+          rememberUpload(file);
+          return json(res, fileRecord(org, file));
+        }
+        const extracted = extractText(upload.filename, upload.data);
+        const file = {
+          file_uuid: fileUuid,
+          file_name: upload.filename.slice(0, 1024),
+          file_kind: "document",
+          mime: upload.type || (extracted !== null ? "text/plain; charset=utf-8" : "application/octet-stream"),
+          size: upload.data.length,
+          created_at: now(),
+          ...(extracted !== null ? { extracted_content: extracted.slice(0, MAX_DOC_CHARS) } : {}),
+        };
+        blobs.put(fileUuid, upload.data);
+        rememberUpload(file);
+        json(res, {
+          ...fileRecord(org, file),
+          ...(file.extracted_content !== undefined ? { extracted_content: file.extracted_content } : {}),
+        });
+      });
+      return true;
+    }
+
+    // 项目文件与会话上传文件的内容（缩略图、预览、Cowork / ProjectSync 的 /contents 原始字节下载）。
     if (fileRoute && method === "GET") {
-      for (const project of projects.values()) {
-        const file = project.files.find((entry) => entry.file_uuid === fileRoute[2]);
-        if (!file) continue;
+      const file = findStoredFile(fileRoute[2]);
+      if (file) {
         const data = blobs.get(file.file_uuid);
-        if (!data) break;
-        res.writeHead(200, { "content-type": file.mime, "content-length": data.length, "cache-control": "private, max-age=3600" });
-        res.end(data);
-        return true;
+        if (data) {
+          const headers = {
+            "content-type": file.mime || "application/octet-stream",
+            "content-length": data.length,
+            "cache-control": "private, max-age=3600",
+          };
+          if (fileRoute[3] === "contents") {
+            headers["x-served-file-size"] = String(data.length);
+          }
+          res.writeHead(200, headers);
+          res.end(data);
+          return true;
+        }
       }
       notFound(res);
       return true;
@@ -962,5 +1046,40 @@ export function createProjectApi({ projects, blobs, account, changed, conversati
     return { system: parts.length ? `Project: ${project.name}\n\n${parts.join("\n\n")}` : "", blocks };
   }
 
-  return { handle, handleChannels, context, has: (uuid) => projects.has(uuid), remove: deleteProject };
+  /** 将 REST /completion 携带的 file_uuid 列表转为 Anthropic 多模态内容块。 */
+  function blocksForFiles(fileRefs) {
+    if (!Array.isArray(fileRefs) || !fileRefs.length) return [];
+    const blocks = [];
+    const seen = new Set();
+    for (const ref of fileRefs) {
+      const uuid = typeof ref === "string"
+        ? ref
+        : (typeof ref?.file_uuid === "string" ? ref.file_uuid : (typeof ref?.uuid === "string" ? ref.uuid : ""));
+      if (!isUuid(uuid) || seen.has(uuid)) continue;
+      seen.add(uuid);
+      const file = findStoredFile(uuid);
+      if (!file) continue;
+      if (file.file_kind === "image" || file.mime === "application/pdf") {
+        const data = blobs.get(file.file_uuid);
+        if (!data) continue;
+        const source = { type: "base64", media_type: file.mime, data: data.toString("base64") };
+        blocks.push(file.file_kind === "image"
+          ? { type: "image", source }
+          : { type: "document", source, title: file.file_name });
+      } else {
+        const text = typeof file.extracted_content === "string"
+          ? file.extracted_content
+          : (file.isTextDoc ? blobs.get(file.file_uuid)?.toString("utf8") : null);
+        if (text) {
+          blocks.push({
+            type: "text",
+            text: `<attachment name="${escapeXml(file.file_name)}">\n${text}\n</attachment>`,
+          });
+        }
+      }
+    }
+    return blocks;
+  }
+
+  return { handle, handleChannels, context, blocksForFiles, has: (uuid) => projects.has(uuid), remove: deleteProject };
 }

@@ -28,7 +28,7 @@ import { fileURLToPath } from "node:url";
 import { ConnectorError, connectorRecord, createConnectorService } from "./connectors.mjs";
 import { createConversationService } from "./conversation-service.mjs";
 import { isPatchedStartupAsset, startupAssets } from "./scripts/patch-dictation-start.mjs";
-import { createGatewayStreamParser, createStateStore, gatewayBetaHeader, gatewayBody, gatewayHttpError, gatewayModel, gatewayTarget, isLocalNetworkHost, isPrivateFile, localSessionKey, mergePoolModels, modelList, modelSelectors, modelWindow, normalizeCurrentUserAccess, opencodeSessionHeaders, planProfile, requestSessionId, runtimeConfig, sanitizeJsonValue, withConversationCache } from "./runtime.mjs";
+import { createGatewayStreamParser, createStateStore, estimateMessageTokens, gatewayBetaHeader, gatewayBody, gatewayHttpError, gatewayModel, gatewayTarget, isLocalNetworkHost, isPrivateFile, isRetryableStaleSocketError, localSessionKey, mergePoolModels, modelList, modelSelectors, modelWindow, normalizeCurrentUserAccess, opencodeSessionHeaders, planProfile, requestSessionId, runtimeConfig, sanitizeJsonValue, withConversationCache } from "./runtime.mjs";
 import { responsesRequest } from "./gateway.mjs";
 import { createOfficialAssets, createFrameAssets, loadCoworkSystemPrompt } from "./official-assets.mjs";
 import { createArtifactService } from "./artifacts.mjs";
@@ -654,13 +654,6 @@ const projectApi = createProjectApi({
   readBody,
   decodeJsonBody,
 });
-
-function isRetryableStaleSocketError(reqObj, err, startedAt = 0) {
-  if (!reqObj?.reusedSocket) return false;
-  if (err?.code !== "ECONNRESET" && err?.code !== "EPIPE") return false;
-  // 非幂等 POST 仅在写管道已断开、请求体尚未发完或 2s 极短连接复用窗口内重试，避免上游执行后重复计费。
-  return err.code === "EPIPE" || !reqObj.writableFinished || (startedAt > 0 && Date.now() - startedAt < 2000);
-}
 
 function completeWithGateway({ system, user, model, maxTokens = 2048 }) {
   return new Promise((resolve, reject) => {
@@ -1598,6 +1591,34 @@ function resolvedBootstrap() {
     result.gated_imports_build_id = officialAssets.buildId;
   }
   mergePoolModels(result, runtime);
+  const savedSelectors = LOCAL_SETTINGS.modelSelectorState;
+  if (savedSelectors && typeof savedSelectors === "object" && Array.isArray(result.model_selector_state)) {
+    const validModels = new Set(runtime.models);
+    result.model_selector_state = result.model_selector_state.map((entry) => {
+      if (!entry || typeof entry !== "object" || !Object.hasOwn(savedSelectors, entry.id)) return entry;
+      const saved = savedSelectors[entry.id];
+      if (!saved || typeof saved !== "object") return entry;
+      const next = { ...entry };
+      if (typeof saved.model === "string" && validModels.has(saved.model)) {
+        next.model = saved.model;
+      }
+      if (saved.thinking && typeof saved.thinking === "object" && !Array.isArray(saved.thinking)) {
+        next.thinking = { ...next.thinking, ...saved.thinking };
+      }
+      if (Array.isArray(saved.thinking_by_model)) {
+        const byModel = new Map((Array.isArray(next.thinking_by_model) ? next.thinking_by_model : [])
+          .filter((item) => item && typeof item.id === "string")
+          .map((item) => [item.id, item]));
+        for (const item of saved.thinking_by_model) {
+          if (item && typeof item.id === "string" && validModels.has(item.id) && item.thinking && typeof item.thinking === "object") {
+            byModel.set(item.id, { id: item.id, thinking: item.thinking });
+          }
+        }
+        next.thinking_by_model = [...byModel.values()];
+      }
+      return next;
+    });
+  }
   resolvedBootstrapCache = result;
   return result;
 }
@@ -2075,16 +2096,59 @@ function mockApi(req, res, url) {
   if (artifactService.handleFrameApi(method, url, req, res)) return;
   if (method === "POST" && p === "/api/artifacts/mcp") return serveArtifactsMcp(req, res, url, url.hostname);
 
-  // Code 的上下文来自 CLI model_selector，不读取网页的 hard_limit。
+  // Code 的上下文来自 CLI model_selector，不读取网页的 hard_limit；优先复用 resolvedBootstrap()
+  // 中合并了录制模板与用户选择的完整配置，缺失 surface 时再回落到 modelSelectors(runtime)。
   const selector = p.match(/^\/api\/(?:organizations\/[^/]+\/)?model_selector\/([^/]+)$/);
   if (method === "GET" && selector) {
-    const catalog = modelSelectors(runtime);
-    const config = catalog.model_selector_config.find((entry) => entry.id === selector[1]);
-    const state = catalog.model_selector_state.find((entry) => entry.id === selector[1]);
+    const surface = selector[1];
+    const boot = resolvedBootstrap();
+    const fallback = modelSelectors(runtime);
+    const config = (Array.isArray(boot.model_selector_config)
+      ? boot.model_selector_config.find((entry) => entry?.id === surface)
+      : null) || fallback.model_selector_config.find((entry) => entry.id === surface);
+    const state = (Array.isArray(boot.model_selector_state)
+      ? boot.model_selector_state.find((entry) => entry?.id === surface)
+      : null) || fallback.model_selector_state.find((entry) => entry.id === surface);
     return json(res, {
       model_selector_config: config ? [config] : [],
       model_selector_state: state ? [state] : [],
       organization_uuid: ORG.uuid,
+    });
+  }
+  const selectorStatePatch = p.match(/^\/api\/(?:organizations\/[^/]+\/)?model_selector(?:_state)?(?:\/([^/]+))?$/);
+  if ((method === "PATCH" || method === "PUT") && selectorStatePatch) {
+    return readBody(req, (raw) => {
+      const patch = sanitizeJsonValue(decodeJsonBody(req, raw)) || {};
+      const surface = selectorStatePatch[1] || (typeof patch.id === "string" ? patch.id : (typeof patch.surface === "string" ? patch.surface : ""));
+      if (!surface || surface.length > 64 || ["__proto__", "constructor", "prototype"].includes(surface)) {
+        return json(res, { error: "Invalid model selector surface" }, 400);
+      }
+      const nextAll = LOCAL_SETTINGS.modelSelectorState && typeof LOCAL_SETTINGS.modelSelectorState === "object"
+        ? { ...LOCAL_SETTINGS.modelSelectorState }
+        : {};
+      const prev = nextAll[surface] && typeof nextAll[surface] === "object" ? nextAll[surface] : {};
+      const updated = { ...prev };
+      if (typeof patch.model === "string" && runtime.models.includes(patch.model)) {
+        updated.model = patch.model;
+      }
+      if (patch.thinking && typeof patch.thinking === "object" && !Array.isArray(patch.thinking)) {
+        updated.thinking = { ...(prev.thinking || {}), ...patch.thinking };
+      }
+      if (Array.isArray(patch.thinking_by_model)) {
+        updated.thinking_by_model = patch.thinking_by_model.filter(
+          (item) => item && typeof item.id === "string" && runtime.models.includes(item.id) && item.thinking && typeof item.thinking === "object",
+        );
+      }
+      nextAll[surface] = updated;
+      LOCAL_SETTINGS.modelSelectorState = nextAll;
+      resolvedBootstrapCache = undefined;
+      stateStore.flush();
+      const boot = resolvedBootstrap();
+      const fallback = modelSelectors(runtime);
+      const state = (Array.isArray(boot.model_selector_state)
+        ? boot.model_selector_state.find((entry) => entry?.id === surface)
+        : null) || fallback.model_selector_state.find((entry) => entry.id === surface) || { id: surface, ...updated };
+      return json(res, { ...state, model_selector_state: [state], organization_uuid: ORG.uuid });
     });
   }
 
@@ -2840,24 +2904,42 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
   if (method === "GET" && /^\/api\/organizations\/[^/]+\/cowork\/scheduled_tasks$/.test(p)) {
     return json(res, { triggers: [], tasks: [], data: [], items: [], has_more: false, next_cursor: null });
   }
+  // Cowork 网页抓取：原生接口返回 { url, destination_url, title, content_type, text, links }，
+  // 落到裸 {} 会触发前端 `TypeError: x.links is not iterable`。
+  if (method === "POST" && /^\/api\/organizations\/[^/]+\/cowork\/web_fetch$/.test(p)) {
+    return handleCoworkWebFetch(req, res);
+  }
 
-  // Code 模式设备注册：POST 提交 enclave 公钥注册设备行，GET 要看到 {id, k} 行；
+  // Code 模式设备注册：POST 提交 enclave 公钥注册设备行，GET 要看到 {id, k} 行，PATCH/PUT 更新设备元数据；
   // 空 {} 会触发 device_register_miss(no_row_pk) → "Couldn't verify your sign-in"
-  if (/\/cowork\/remote_devices$/.test(p)) {
-    if (req.method === "POST" || req.method === "PUT") {
+  const remoteDeviceMatch = p.match(/\/cowork\/remote_devices(?:\/([^/]+))?$/);
+  if (remoteDeviceMatch) {
+    const deviceId = remoteDeviceMatch[1] || null;
+    if (req.method === "POST" || req.method === "PUT" || req.method === "PATCH") {
       return readBody(req, (raw) => {
         try {
-          const d = JSON.parse(raw.toString("utf8"));
+          const d = sanitizeJsonValue(JSON.parse(raw.toString("utf8"))) || {};
+          const prev = DEVICE_ROW && (!deviceId || DEVICE_ROW.id === deviceId) ? DEVICE_ROW : {};
           DEVICE_ROW = {
-            id: crypto.randomUUID(),
+            ...prev,
+            id: deviceId || prev.id || crypto.randomUUID(),
             ...d,
-            k: d.k ?? d.public_key ?? d.enclave_public_key ?? d.key ?? d.device_key,
+            k: d.k ?? d.public_key ?? d.enclave_public_key ?? d.key ?? d.device_key ?? prev.k,
           };
         } catch {
-          DEVICE_ROW ??= { id: crypto.randomUUID() };
+          DEVICE_ROW ??= { id: deviceId || crypto.randomUUID() };
         }
         return json(res, DEVICE_ROW);
       });
+    }
+    if (deviceId) {
+      if (req.method === "DELETE") {
+        if (DEVICE_ROW?.id === deviceId) DEVICE_ROW = null;
+        return json(res, { ok: true, id: deviceId });
+      }
+      return DEVICE_ROW && DEVICE_ROW.id === deviceId
+        ? json(res, DEVICE_ROW)
+        : json(res, { error: "not_found" }, 404);
     }
     return json(res, {
       devices: DEVICE_ROW ? [DEVICE_ROW] : [],
@@ -3089,8 +3171,13 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
         conv.project_uuid = projectUuid;
         stateStore.changed();
       }
+      const uploadedRefs = [
+        ...(Array.isArray(body.files) ? body.files : []),
+        ...(Array.isArray(body.files_v2) ? body.files_v2 : []),
+      ];
       const sendEv = (ev, obj) => {
-        res.write(`event: ${ev}\ndata: ${JSON.stringify(obj)}\n\n`);
+        if (res.destroyed || res.writableEnded) return true;
+        return res.write(`event: ${ev}\ndata: ${JSON.stringify(obj)}\n\n`);
       };
       res.socket?.setNoDelay?.(true);
       res.writeHead(200, {
@@ -3103,7 +3190,13 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
         message: { uuid: asst, parent_uuid: human, model: body.model || model, role: "assistant", content: [] },
       });
       if (conv && !conv.chat_messages.some((m) => m.uuid === human)) {
-        pushMessage(conv, { uuid: human, sender: "human", text: prompt, parent: body.parent_message_uuid });
+        pushMessage(conv, {
+          uuid: human,
+          sender: "human",
+          text: prompt,
+          parent: body.parent_message_uuid,
+          ...(uploadedRefs.length ? { files: uploadedRefs } : {}),
+        });
         if ((!conv.name || conv.name === "New conversation") && prompt.trim()) {
           const compact = prompt.replace(/\s+/g, " ").trim();
           conv.name = compact.length > 30 ? `${compact.slice(0, 30)}…` : compact;
@@ -3150,6 +3243,34 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
       const maxTokens = Number.isSafeInteger(requestedMax) && requestedMax >= 256 && requestedMax <= 65536
         ? requestedMax
         : runtime.chatMaxTokens;
+      const formatMessageContent = (text, fileRefs) => {
+        const blocks = projectApi.blocksForFiles(fileRefs);
+        if (!blocks.length) return text;
+        return [...blocks, ...(text ? [{ type: "text", text }] : [])];
+      };
+      const builtMessages = [];
+      if (conv) {
+        const all = conv.chat_messages;
+        for (let i = 0; i < all.length; i += 1) {
+          const msg = all[i];
+          const isCurrent = msg.uuid === human || i === all.length - 1;
+          if (msg.sender === "human") {
+            if (isCurrent) {
+              builtMessages.push({ role: "user", content: formatMessageContent(msg.text, msg.files?.length ? msg.files : uploadedRefs) });
+              break;
+            }
+            // 跳过此前失败/取消后未配对助手回复的用户消息，避免发送连续两条 role:"user" 触发 Anthropic 400。
+            const next = all[i + 1];
+            if (!next || next.sender !== "assistant" || !next.text) continue;
+            builtMessages.push({ role: "user", content: formatMessageContent(msg.text, msg.files) });
+          } else if (msg.sender === "assistant" && msg.text && builtMessages.at(-1)?.role === "user") {
+            builtMessages.push({ role: "assistant", content: msg.text });
+          }
+        }
+      }
+      if (!builtMessages.length) {
+        builtMessages.push({ role: "user", content: formatMessageContent(prompt, uploadedRefs) });
+      }
       const baseCompletionPayload = {
         model,
         max_tokens: maxTokens,
@@ -3157,91 +3278,122 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
         ...(body.thinking && typeof body.thinking === "object" && !Array.isArray(body.thinking)
           ? { thinking: body.thinking }
           : {}),
-        messages: conv ? conv.chat_messages.map((message) => ({
-          role: message.sender === "human" ? "user" : "assistant", content: message.text,
-        })) : [{ role: "user", content: prompt }],
+        messages: builtMessages,
       };
       const payload = JSON.stringify(withConversationCache(withMemoryContext(withProjectContext(
         baseCompletionPayload,
         projectApi.context(conv?.project_uuid),
       ), allowMemory ? memoryApi.promptContext() : "")));
       const target = gatewayTarget(runtime, "/v1/messages");
-      const greq = gatewayRequest(
-        target,
-        {
-          hostname: target.hostname,
-          port: target.port || (target.protocol === "https:" ? 443 : 80),
-          path: target.pathname + target.search,
-          method: "POST",
-          timeout: 300000,
-          headers: {
-            "content-type": "application/json",
-            "x-api-key": runtime.key,
-            authorization: `Bearer ${runtime.key}`,
-            "anthropic-version": "2023-06-01",
-            accept: "text/event-stream",
-            ...opencodeSessionHeaders(target, () => convUuid),
+      let activeReq = null;
+      const onClientAbort = () => {
+        if (!settled) {
+          settled = true;
+          activeReq?.destroy();
+        }
+      };
+      const cleanupClient = () => {
+        req.off("aborted", onClientAbort);
+        res.off("close", onClientAbort);
+      };
+      req.once("aborted", onClientAbort);
+      res.once("close", onClientAbort);
+      const sendAttempt = (attempt) => {
+        const startedAt = Date.now();
+        let gotResponse = false;
+        const greq = gatewayRequest(
+          target,
+          {
+            hostname: target.hostname,
+            port: target.port || (target.protocol === "https:" ? 443 : 80),
+            path: target.pathname + target.search,
+            method: "POST",
+            timeout: 300000,
+            headers: {
+              "content-type": "application/json",
+              "x-api-key": runtime.key,
+              authorization: `Bearer ${runtime.key}`,
+              "anthropic-version": "2023-06-01",
+              accept: "text/event-stream",
+              ...opencodeSessionHeaders(target, () => convUuid),
+            },
           },
-        },
-        (gres) => {
-          if (gres.statusCode < 200 || gres.statusCode >= 300) {
-            const chunks = [];
-            let size = 0;
-            gres.on("data", (c) => { if (size < 65536) { chunks.push(c); size += c.length; } });
-            gres.on("end", () => fail(gatewayHttpError(gres.statusCode, Buffer.concat(chunks))));
-            gres.on("error", (e) => fail(e.message));
-            return;
+          (gres) => {
+            gotResponse = true;
+            if (gres.statusCode < 200 || gres.statusCode >= 300) {
+              const chunks = [];
+              let size = 0;
+              gres.on("data", (c) => { if (size < 65536) { chunks.push(c); size += c.length; } });
+              gres.on("end", () => { cleanupClient(); fail(gatewayHttpError(gres.statusCode, Buffer.concat(chunks))); });
+              gres.on("error", (e) => { cleanupClient(); fail(e.message); });
+              return;
+            }
+            const writeWithBackpressure = (ev, obj) => {
+              if (!sendEv(ev, obj) && !gres.destroyed) {
+                gres.pause();
+                res.once("drain", () => { if (!settled && !gres.destroyed) gres.resume(); });
+              }
+            };
+            const parser = createGatewayStreamParser({
+              thinking: (thinking) => {
+                if (settled) return;
+                ensureBlock("thinking");
+                writeWithBackpressure("content_block_delta", {
+                  type: "content_block_delta",
+                  index: blockIndex,
+                  delta: { type: "thinking_delta", thinking },
+                });
+              },
+              thinkingStop: () => {
+                if (settled) return;
+                if (currentBlockType === "thinking") closeBlock();
+              },
+              text: (text) => {
+                if (settled) return;
+                ensureBlock("text");
+                acc += text;
+                writeWithBackpressure("content_block_delta", {
+                  type: "content_block_delta",
+                  index: blockIndex,
+                  delta: { type: "text_delta", text },
+                });
+              },
+              stop: () => {
+                if (settled) return;
+                settled = true;
+                cleanupClient();
+                if (conv && !conv.chat_messages.some((m) => m.uuid === asst)) {
+                  pushMessage(conv, { uuid: asst, sender: "assistant", parent: human, text: acc, stop_reason: "end_turn" });
+                  stateStore.flush();
+                }
+                if (allowMemory) {
+                  memoryApi.scheduleAutoExtract({ conversationId: convUuid, prompt, reply: acc, model });
+                }
+                closeBlock();
+                sendEv("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn" } });
+                sendEv("message_stop", { type: "message_stop" });
+                res.end();
+              },
+              error: (msg) => { cleanupClient(); fail(msg); },
+            });
+            gres.on("data", (chunk) => parser.write(chunk));
+            gres.on("end", () => parser.end());
+            gres.on("error", (e) => { cleanupClient(); fail(e.message); });
+          },
+        );
+        activeReq = greq;
+        greq.setTimeout(300_000, () => greq.destroy(new Error("上游超时：5 分钟没有响应")));
+        greq.on("error", (e) => {
+          if (greq !== activeReq) return;
+          if (attempt === 0 && !gotResponse && !settled && isRetryableStaleSocketError(greq, e, startedAt)) {
+            return sendAttempt(1);
           }
-          const parser = createGatewayStreamParser({
-            thinking: (thinking) => {
-              if (settled) return;
-              ensureBlock("thinking");
-              sendEv("content_block_delta", {
-                type: "content_block_delta",
-                index: blockIndex,
-                delta: { type: "thinking_delta", thinking },
-              });
-            },
-            thinkingStop: () => {
-              if (settled) return;
-              if (currentBlockType === "thinking") closeBlock();
-            },
-            text: (text) => {
-              if (settled) return;
-              ensureBlock("text");
-              acc += text;
-              sendEv("content_block_delta", {
-                type: "content_block_delta",
-                index: blockIndex,
-                delta: { type: "text_delta", text },
-              });
-            },
-            stop: () => {
-              if (settled) return;
-              settled = true;
-              if (conv && !conv.chat_messages.some((m) => m.uuid === asst)) {
-                pushMessage(conv, { uuid: asst, sender: "assistant", parent: human, text: acc, stop_reason: "end_turn" });
-                stateStore.flush();
-              }
-              if (allowMemory) {
-                memoryApi.scheduleAutoExtract({ conversationId: convUuid, prompt, reply: acc, model });
-              }
-              closeBlock();
-              sendEv("message_delta", { type: "message_delta", delta: { stop_reason: "end_turn" } });
-              sendEv("message_stop", { type: "message_stop" });
-              res.end();
-            },
-            error: fail,
-          });
-          gres.on("data", (chunk) => parser.write(chunk));
-          gres.on("end", () => parser.end());
-          gres.on("error", (e) => fail(e.message));
-        },
-      );
-      greq.setTimeout(300_000, () => greq.destroy(new Error("上游超时：5 分钟没有响应")));
-      greq.on("error", (e) => fail(e.message));
-      res.on("close", () => { if (!settled) { settled = true; greq.destroy(); } });
-      greq.end(payload);
+          cleanupClient();
+          fail(e.message);
+        });
+        greq.end(payload);
+      };
+      sendAttempt(0);
     });
   }
   // 这两个接口 Claude 用 zod 校验：通用兜底的 {} 会报「Invalid BFF response format」，
@@ -3656,6 +3808,10 @@ function forwardGateway(req, res, requestPath, raw) {
   };
   let activeUp = null;
   let clientClosed = false;
+  const cleanupClientListeners = () => {
+    req.off("aborted", onClientAbort);
+    res.off("close", onResClose);
+  };
   const onClientAbort = () => {
     clientClosed = true;
     activeUp?.destroy();
@@ -3674,9 +3830,15 @@ function forwardGateway(req, res, requestPath, raw) {
     let gotResponse = false;
     const up = gatewayRequest(target, reqOptions, (response) => {
       gotResponse = true;
+      if (clientClosed || res.headersSent || res.destroyed) {
+        cleanupClientListeners();
+        response.resume();
+        return;
+      }
       res.socket?.setNoDelay?.(true);
       res.writeHead(response.statusCode, streamedResponseHeaders(response.headers));
-      response.on("error", () => res.destroy());
+      response.on("end", cleanupClientListeners);
+      response.on("error", () => { cleanupClientListeners(); res.destroy(); });
       response.pipe(res);
     });
     activeUp = up;
@@ -3687,12 +3849,209 @@ function forwardGateway(req, res, requestPath, raw) {
         log(`gateway stale keep-alive socket reset (${err.code}); retrying once`);
         return sendAttempt(1);
       }
+      cleanupClientListeners();
       if (res.headersSent) return res.destroy();
       json(res, { type: "error", error: { type: "api_error", message: "Local gateway unavailable" } }, 502);
     });
     up.end(body);
   };
   sendAttempt(0);
+}
+
+const COWORK_WEB_FETCH_MAX_BYTES = 2 * 1024 * 1024;
+const COWORK_WEB_FETCH_MAX_TEXT_CHARS = 200_000;
+const COWORK_WEB_FETCH_MAX_LINKS = 100;
+const COWORK_WEB_FETCH_MAX_REDIRECTS = 5;
+const COWORK_WEB_FETCH_TIMEOUT_MS = 20_000;
+
+function decodeHtmlEntitiesBasic(str) {
+  return String(str || "")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&#(\d+);/g, (_, n) => {
+      const code = Number(n);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
+    })
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+      const code = parseInt(hex, 16);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : "";
+    });
+}
+
+function extractWebFetchPayload(originalUrl, finalUrl, contentType, rawBody) {
+  const ct = String(contentType || "text/plain").split(";")[0].trim().toLowerCase();
+  const isHtml = ct === "text/html" || ct === "application/xhtml+xml";
+  const rawText = rawBody.toString("utf8");
+  if (!isHtml) {
+    return {
+      url: originalUrl,
+      destination_url: finalUrl,
+      title: "",
+      content_type: ct || "text/plain",
+      text: rawText.slice(0, COWORK_WEB_FETCH_MAX_TEXT_CHARS),
+      links: [],
+    };
+  }
+  const titleMatch = rawText.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
+  const title = titleMatch ? decodeHtmlEntitiesBasic(titleMatch[1]).replace(/\s+/g, " ").trim().slice(0, 500) : "";
+  const links = [];
+  const seenLinks = new Set();
+  const hrefRe = /<a\b[^>]*\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
+  let m;
+  while ((m = hrefRe.exec(rawText)) !== null && links.length < COWORK_WEB_FETCH_MAX_LINKS) {
+    const rawHref = (m[1] ?? m[2] ?? m[3] ?? "").trim();
+    if (!rawHref || /^(?:javascript|mailto|tel|data):/i.test(rawHref) || rawHref.startsWith("#")) continue;
+    try {
+      const resolved = new URL(rawHref, finalUrl);
+      if ((resolved.protocol === "http:" || resolved.protocol === "https:") && !seenLinks.has(resolved.href)) {
+        seenLinks.add(resolved.href);
+        links.push(resolved.href);
+      }
+    } catch {}
+  }
+  const stripped = rawText
+    .replace(/<(script|style|noscript|svg|template)\b[^>]*>[\s\S]*?<\/\1>/gi, " ")
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(/<\/?(?:p|div|br|li|tr|h[1-6]|section|article|header|footer|nav|main|blockquote|pre)\b[^>]*>/gi, "\n")
+    .replace(/<[^>]+>/g, " ");
+  const text = decodeHtmlEntitiesBasic(stripped)
+    .replace(/[ \t\r\f\v]+/g, " ")
+    .replace(/\n[ \t]+/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim()
+    .slice(0, COWORK_WEB_FETCH_MAX_TEXT_CHARS);
+  return {
+    url: originalUrl,
+    destination_url: finalUrl,
+    title,
+    content_type: ct,
+    text,
+    links,
+  };
+}
+
+function handleCoworkWebFetch(req, res) {
+  readBody(req, (raw) => {
+    const body = decodeJsonBody(req, raw);
+    const originalUrl = typeof body.url === "string" ? body.url.trim() : "";
+    let startUrl;
+    try {
+      startUrl = new URL(originalUrl);
+    } catch {
+      return json(res, { type: "error", error: { type: "invalid_request_error", message: "Invalid URL" } }, 400);
+    }
+    if (startUrl.protocol !== "http:" && startUrl.protocol !== "https:") {
+      return json(res, { type: "error", error: { type: "invalid_request_error", message: "Only http and https URLs are supported" } }, 400);
+    }
+    let settled = false;
+    let activeUp = null;
+    const finishError = (status, type, message) => {
+      if (settled) return;
+      settled = true;
+      if (!res.headersSent && !res.destroyed) {
+        json(res, { type: "error", error: { type, message } }, status);
+      }
+    };
+    const onClose = () => {
+      if (!settled) {
+        settled = true;
+        activeUp?.destroy();
+      }
+    };
+    res.once("close", onClose);
+    const userAgent = String(req.headers["user-agent"] || "") ||
+      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Claude Chrome Safari/537.36";
+
+    const fetchHop = (currentUrl, redirectsLeft) => {
+      if (settled) return;
+      const mappedBase = UPSTREAM_MAP[currentUrl.host];
+      if (!mappedBase && isLocalNetworkHost(currentUrl.hostname)) {
+        return finishError(400, "invalid_request_error", "Local network URLs are not allowed");
+      }
+      const dialTarget = mappedBase
+        ? new URL(currentUrl.pathname + currentUrl.search, mappedBase)
+        : currentUrl;
+      const reqOpts = {
+        hostname: dialTarget.hostname,
+        port: dialTarget.port || (dialTarget.protocol === "https:" ? 443 : 80),
+        path: dialTarget.pathname + dialTarget.search,
+        method: "GET",
+        timeout: COWORK_WEB_FETCH_TIMEOUT_MS,
+        headers: {
+          host: currentUrl.host,
+          "user-agent": userAgent,
+          accept: "text/html,application/xhtml+xml,text/plain,application/json;q=0.9,*/*;q=0.8",
+          "accept-encoding": "gzip, deflate, br",
+        },
+      };
+      const up = dialTarget.protocol === "https:"
+        ? upstreamRequest(dialTarget, reqOpts, onResponse)
+        : (UPSTREAM_PROXY && !mappedBase && !isLocalNetworkHost(dialTarget.hostname)
+          ? http.request({
+              host: UPSTREAM_PROXY.hostname,
+              port: Number(UPSTREAM_PROXY.port || 80),
+              method: "GET",
+              path: dialTarget.href,
+              timeout: COWORK_WEB_FETCH_TIMEOUT_MS,
+              headers: { ...reqOpts.headers, ...upstreamProxyAuth() },
+            }, onResponse)
+          : http.request(reqOpts, onResponse));
+      activeUp = up;
+      up.on("timeout", () => up.destroy(new Error("web_fetch timeout")));
+      up.on("error", (err) => finishError(502, "api_error", `Failed to fetch URL: ${err.message}`));
+      up.end();
+
+      function onResponse(upRes) {
+        if (settled) { upRes.resume(); return; }
+        const status = upRes.statusCode || 502;
+        if ([301, 302, 303, 307, 308].includes(status) && upRes.headers.location && redirectsLeft > 0) {
+          upRes.resume();
+          let nextUrl;
+          try {
+            nextUrl = new URL(upRes.headers.location, currentUrl);
+          } catch {
+            return finishError(502, "api_error", "Invalid redirect target");
+          }
+          if (nextUrl.protocol !== "http:" && nextUrl.protocol !== "https:") {
+            return finishError(400, "invalid_request_error", "Unsupported redirect protocol");
+          }
+          return fetchHop(nextUrl, redirectsLeft - 1);
+        }
+        if (status < 200 || status >= 300) {
+          upRes.resume();
+          return finishError(502, "api_error", `Upstream returned HTTP ${status}`);
+        }
+        const chunks = [];
+        let total = 0;
+        upRes.on("data", (chunk) => {
+          if (total >= COWORK_WEB_FETCH_MAX_BYTES) return;
+          const remaining = COWORK_WEB_FETCH_MAX_BYTES - total;
+          chunks.push(chunk.length > remaining ? chunk.subarray(0, remaining) : chunk);
+          total += Math.min(chunk.length, remaining);
+        });
+        upRes.on("error", (err) => finishError(502, "api_error", err.message));
+        upRes.on("end", () => {
+          if (settled) return;
+          settled = true;
+          res.off("close", onClose);
+          let bodyBuf = Buffer.concat(chunks);
+          const enc = String(upRes.headers["content-encoding"] || "").toLowerCase().trim();
+          try {
+            if (enc === "gzip" || enc === "x-gzip") bodyBuf = zlib.gunzipSync(bodyBuf, { maxOutputLength: 4 * 1024 * 1024 });
+            else if (enc === "br") bodyBuf = zlib.brotliDecompressSync(bodyBuf, { maxOutputLength: 4 * 1024 * 1024 });
+            else if (enc === "deflate") bodyBuf = zlib.inflateSync(bodyBuf, { maxOutputLength: 4 * 1024 * 1024 });
+          } catch {}
+          const payload = extractWebFetchPayload(originalUrl, currentUrl.href, upRes.headers["content-type"], bodyBuf);
+          if (!res.headersSent && !res.destroyed) json(res, payload);
+        });
+      }
+    };
+    fetchHop(startUrl, COWORK_WEB_FETCH_MAX_REDIRECTS);
+  });
 }
 
 // 测试/运维可把某主机的上游重定向到本地 fixture；默认保留原始主机走 https。
@@ -3798,6 +4157,8 @@ class UpstreamTunnelAgent extends https.Agent {
         socket.destroy();
         return tunnel.destroy(new Error(`upstream proxy CONNECT ${response.statusCode}`));
       }
+      // 清除 CONNECT 握手期的 20s 超时，避免空闲复用中的持久隧道被误断。
+      socket.setTimeout(0);
       if (head?.length) socket.unshift(head);
       tunnel.attach(socket);
     });
@@ -4601,9 +4962,9 @@ function handle(req, res, hostHeader) {
   ) {
     return artifactService.serveViewerShell(req, res, url);
   }
-  if (MODE === "mock" && req.method === "GET" &&
+  if (MODE === "mock" && ["GET", "PATCH", "PUT"].includes(req.method) &&
       (isMainClaudeHost || hostName === "api.anthropic.com") &&
-      /^\/api\/(?:organizations\/[^/]+\/)?model_selector\/[^/]+\/?$/.test(url.pathname)) {
+      /^\/api\/(?:organizations\/[^/]+\/)?model_selector(?:_state)?(?:\/[^/]+)?\/?$/.test(url.pathname)) {
     return mockApi(req, res, url);
   }
   if (runtime.managed && isMainClaudeHost && handleMagpieArtifactsRequest(req, res, url)) {
@@ -4834,12 +5195,13 @@ function handle(req, res, hostHeader) {
 
   // 只有主站 claude.ai/claude.com 本身走 mock；其余子域（downloads/assets-proxy 等）
   // 和其他 MITM 域一样直通真 host —— 否则 downloads.claude.ai 会被改写成 claude.ai 而 404。
-  if (!/^(claude\.ai|www\.claude\.ai|claude\.com|www\.claude\.com)$/i.test(host)) {
+  // 统一使用剥掉端口后的 hostName 匹配，避免客户端携带 `:443` 绕过本地 mock 泄漏到真 Anthropic。
+  if (!isMainClaudeHost) {
     if (serveCachedStaticAsset(req, res, url)) return;
-    if (MODE !== "passthrough" && /(^|\.)(anthropic\.com|claude\.ai|claude\.com)$/i.test(host)) {
+    if (MODE !== "passthrough" && /(^|\.)(anthropic\.com|claude\.ai|claude\.com)$/i.test(hostName)) {
       if (handleBrowserExtensionPolicyCheck(req, res, url)) return;
     }
-    if (MODE !== "passthrough" && /(^|\.)anthropic\.com$/i.test(host)) {
+    if (MODE !== "passthrough" && /(^|\.)anthropic\.com$/i.test(hostName)) {
       // oauth profile / account：authorize 后的身份与订阅档位确认
       if (req.method === "GET" && url.pathname === "/api/oauth/profile") {
         const { fullName } = savedAccountFields();
@@ -4939,10 +5301,10 @@ function handle(req, res, hostHeader) {
       if (/^\/api\/claude_code\/organizations\/[^/]+\/plugins\/marketplaces$/.test(url.pathname)) {
         return json(res, { marketplaces: [DIRECTORY_MARKETPLACE] });
       }
-      // token 计数：网关不一定实现，本地估算
+      // token 计数：网关不一定实现，本地估算（对 base64 图片/PDF 按合理视觉 token 估算，避免截图撑爆窗口）
       if (req.method === "POST" && url.pathname === "/v1/messages/count_tokens") {
         return readBody(req, (raw) =>
-          json(res, { input_tokens: Math.max(1, Math.ceil(raw.length / 4)), context_management: null }),
+          json(res, { input_tokens: estimateMessageTokens(raw), context_management: null }),
         );
       }
       if (req.method === "GET" && /^\/v1\/models/.test(url.pathname)) {
@@ -4956,6 +5318,23 @@ function handle(req, res, hostHeader) {
       }
       if (projectApi.handleChannels(req, res, url, url.pathname.replace(/\/+$/, ""))) return;
       if (remoteBridge?.handleBridgeApi(req, res, url, "https://api.anthropic.com")) return;
+      // REMOTE_CONTROL_ENABLED=0 时本地承接 /v1/code/sessions/*，避免删会话或查桥接时泄漏到真 Anthropic 报 401。
+      // LocalSessionManager 要求 404 错误体包含 sessionId 才认定为 settled 不再重试。
+      if (!remoteBridge && /^\/v1\/code\/sessions(?:\/|$)/.test(url.pathname)) {
+        const sessionMatch = url.pathname.match(/^\/v1\/code\/sessions\/([^/]+?)(?:\/(archive|bridge|worker\/events(?:\/stream)?))?\/?$/);
+        if (!sessionMatch) {
+          if (req.method === "GET") return json(res, { data: [], has_more: false, first_id: null, last_id: null });
+          return readBody(req, () => json(res, { type: "error", error: { type: "not_found_error", message: "Remote control is disabled" } }, 404));
+        }
+        const [, sessionId, subAction] = sessionMatch;
+        if (req.method === "DELETE" || (req.method === "POST" && subAction === "archive")) {
+          return readBody(req, () => json(res, { ok: true, id: sessionId }));
+        }
+        return readBody(req, () => json(res, {
+          type: "error",
+          error: { type: "not_found_error", message: `Session ${sessionId} not found` },
+        }, 404));
+      }
       if (handleDesignApi(req, res, url.pathname.replace(/\/+$/, ""))) return;
       if (req.method === "GET" && url.pathname === "/v1/code/github/org-connection/installations-status") {
         return json(res, { installations: [], org_connection: null, connected: false, viewer: null });
@@ -5088,7 +5467,7 @@ function handle(req, res, hostHeader) {
 
   // mock 模式：静态资源优先走本地缓存，避免被上游按地区 302
   if (MODE !== "passthrough" && !dataManaged && req.method === "GET") {
-    const key = `${host}${url.pathname}${url.search}`;
+    const key = `${hostName}${url.pathname}${url.search}`;
     const cp = cachePathFor(key);
     const docNav = isDocNav(req, url);
     if (fs.existsSync(cp) && fs.existsSync(`${cp}.json`)) {
@@ -5362,13 +5741,70 @@ inner.on("upgrade", (req, clientSocket, head) => {
   handleDictationUpgrade(req, clientSocket, head);
 });
 
-// 外层 HTTP server：CONNECT 做 TLS 终止；普通 HTTP（桌面 CLI 的 ANTHROPIC_BASE_URL 流量）
-// 剥掉桌面端多发、上游网关不认的字段后转给本地 magpie。
+function forwardHttpProxy(req, res, targetUrl) {
+  noteClient();
+  // 防跨站浏览器向本机回环服务发起 CSRF 探测；顶层导航（无 Origin）仍允许本机预览。
+  if (isLoopbackHost(targetUrl.hostname) && req.headers.origin !== undefined) {
+    return json(res, { error: "Loopback forward proxy origins are not allowed" }, 403);
+  }
+  if (MITM_HOSTS.test(targetUrl.hostname)) {
+    res.writeHead(301, { location: `https://${targetUrl.host}${targetUrl.pathname}${targetUrl.search}`, "content-length": 0 });
+    return res.end();
+  }
+  const cleanHeaders = withoutHopByHop(req.headers);
+  delete cleanHeaders["proxy-connection"];
+  cleanHeaders.host = targetUrl.host;
+  const useUpstreamProxy = Boolean(UPSTREAM_PROXY && !isLocalNetworkHost(targetUrl.hostname));
+  const reqOpts = useUpstreamProxy
+    ? {
+        host: UPSTREAM_PROXY.hostname,
+        port: Number(UPSTREAM_PROXY.port || 80),
+        method: req.method,
+        path: targetUrl.href,
+        timeout: 30_000,
+        headers: { ...cleanHeaders, ...upstreamProxyAuth() },
+      }
+    : {
+        hostname: targetUrl.hostname,
+        port: Number(targetUrl.port || 80),
+        method: req.method,
+        path: targetUrl.pathname + targetUrl.search,
+        timeout: 30_000,
+        headers: cleanHeaders,
+      };
+  const up = http.request(reqOpts, (upRes) => {
+    if (res.destroyed || res.headersSent) {
+      upRes.resume();
+      return;
+    }
+    res.writeHead(upRes.statusCode || 502, streamedResponseHeaders(upRes.headers));
+    upRes.on("error", () => res.destroy());
+    upRes.pipe(res);
+  });
+  const abortUp = () => { if (!res.writableEnded) up.destroy(); };
+  req.once("aborted", abortUp);
+  res.once("close", abortUp);
+  up.on("timeout", () => up.destroy(new Error("HTTP proxy timeout")));
+  up.on("error", () => {
+    if (res.headersSent) return res.destroy();
+    res.writeHead(502, { "content-type": "text/plain; charset=utf-8" });
+    res.end("Bad Gateway\n");
+  });
+  req.pipe(up);
+}
+
+// 外层 HTTP server：CONNECT 做 TLS 终止；标准明文 HTTP 正向代理透传给外部站点/内网服务；
+// 直连本机监听端口的请求（桌面 CLI 的 ANTHROPIC_BASE_URL 流量）剥掉不兼容字段后转给上游网关。
 const outer = http.createServer((req, res) => {
+  const isAbsoluteHttpProxy = /^http:\/\//i.test(req.url || "");
   const u = safeParseUrl(req.url, `http://${req.headers.host || "127.0.0.1"}`);
   if (!u) {
     res.writeHead(400, { "content-type": "text/plain" });
     return res.end("bad request\n");
+  }
+  const targetsOwnListener = isLoopbackHost(u.hostname) && Number(u.port || 80) === listeningPort;
+  if (isAbsoluteHttpProxy && !targetsOwnListener) {
+    return forwardHttpProxy(req, res, u);
   }
   // 连接器登录的回调是浏览器直接打开的，带不了本地凭据：凭的是登录开始时发出去的随机 state。
   if (req.method === "GET" && u.pathname === CONNECTOR_SIGN_IN_PATH) return connectorSignInCallback(res, u);
@@ -5439,11 +5875,13 @@ const outer = http.createServer((req, res) => {
     return res.end(body);
   }
   if (req.method === "POST" && u.pathname === "/v1/messages/count_tokens") {
-    return readBody(req, (raw) => json(res, { input_tokens: Math.max(1, Math.ceil(raw.length / 4)), context_management: null }));
+    return readBody(req, (raw) => json(res, { input_tokens: estimateMessageTokens(raw), context_management: null }));
   }
   // 其余 HTTP 请求（GET/POST 等）原样转发 magpie
   return readBody(req, fwd);
 });
+outer.keepAliveTimeout = 65_000;
+outer.headersTimeout = 70_000;
 
 const MITM_HOSTS = runtime.managed
   ? /(^|\.)(claude\.ai|claude\.com|anthropic\.com|claudeusercontent\.com)$/i
@@ -5500,7 +5938,7 @@ function passThrough(clientSocket, host, port, head) {
     clientSocket.pipe(upstream);
   };
 
-  if (UPSTREAM_PROXY && !isLoopbackHost(host)) {
+  if (UPSTREAM_PROXY && !isLocalNetworkHost(host)) {
     const authority = net.isIPv6(host) ? `[${host}]:${port}` : `${host}:${port}`;
     pending = http.request({
       host: UPSTREAM_PROXY.hostname,

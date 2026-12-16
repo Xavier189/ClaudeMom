@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import { after, before, test } from "node:test";
 import { all, asBool, asInt, asMsg, asStr, decode, frame, get, ld, vi } from "./rpc.mjs";
 import { createOfficialAssets, loadCoworkSystemPrompt } from "./official-assets.mjs";
-import { createGatewayStreamParser, createStateStore, dropUnroutedModels, gatewayBetaHeader, gatewayBody, gatewayHttpError, isLocalNetworkHost, isPrivateFile, gatewayModel, gatewayTarget, localSessionKey, mergePoolModels, modelLabel, modelSelectors, modelWindow, normalizeCurrentUserAccess, opencodeSessionHeaders, planProfile, requestSessionId, runtimeConfig, withConversationCache } from "./runtime.mjs";
+import { createGatewayStreamParser, createStateStore, dropUnroutedModels, estimateMessageTokens, gatewayBetaHeader, gatewayBody, gatewayHttpError, isLocalNetworkHost, isPrivateFile, gatewayModel, gatewayTarget, localSessionKey, mergePoolModels, modelLabel, modelSelectors, modelWindow, normalizeCurrentUserAccess, opencodeSessionHeaders, planProfile, requestSessionId, runtimeConfig, withConversationCache } from "./runtime.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const testCaDir = process.env.CLAUDE_LOCAL_TEST_CA_DIR || path.join(here, "ca");
@@ -1158,7 +1158,7 @@ test("clean managed runtime uses synthetic bootstrap and configured catalogs wit
     assert.equal(result.json.user.memberships[0].organization.uuid, result.json.activeOrganization.uuid);
     assert.ok(result.headers["set-cookie"].some((cookie) => cookie.startsWith(`lastActiveOrg=${result.json.activeOrganization.uuid};`)));
     assert.deepEqual(result.json.model_selector_config.find((entry) => entry.id === "chat").models.map((model) => model.id), modelIds);
-    assert.ok(result.json.model_selector_config[0].models.every((model) => model.capabilities.mm_images === false));
+    assert.ok(result.json.model_selector_config[0].models.every((model) => model.capabilities.mm_images === true && model.capabilities.mm_pdf === true));
   }
   const profile = await request(service, "/api/account_profile", { host: "claude.ai" });
   assert.equal(profile.json.privateFixture, undefined);
@@ -4378,4 +4378,301 @@ test("managed proxy persists Experiences coachmark/spotlight dismissals across p
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("outer HTTP forward proxy forwards plain http:// without gateway credentials, redirects MITM hosts, and guards loopback CSRF", async () => {
+  const seenHeaders = [];
+  const plainServer = http.createServer((req, res) => {
+    seenHeaders.push({ url: req.url, host: req.headers.host, apiKey: req.headers["x-api-key"], auth: req.headers.authorization });
+    res.writeHead(200, { "content-type": "text/plain" });
+    res.end(`plain-ok:${req.url}`);
+  });
+  plainServer.listen(0, "127.0.0.1");
+  await once(plainServer, "listening");
+  const plainPort = plainServer.address().port;
+
+  // 构造一个模拟外部站点代理请求：请求行用绝对 http:// URL 经 outer 端口转发。
+  const sendRawProxyReq = (targetHref, headers = {}) => new Promise((resolve, reject) => {
+    const req = http.request({
+      host: "127.0.0.1",
+      port: service.port,
+      method: "GET",
+      path: targetHref,
+      headers,
+    }, (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString("utf8") }));
+    });
+    req.on("error", reject);
+    req.end();
+  });
+
+  try {
+    // 1. 无 Origin 的明文 http:// 转发（如 Built-in Browser 顶层导航或 Cowork VM）允许直连且绝不附加本地网关密钥
+    const ok = await sendRawProxyReq(`http://127.0.0.1:${plainPort}/hello?x=1`, { Host: `127.0.0.1:${plainPort}` });
+    assert.equal(ok.status, 200);
+    assert.equal(ok.body, "plain-ok:/hello?x=1");
+    assert.equal(seenHeaders[0].apiKey, undefined);
+    assert.equal(seenHeaders[0].auth, undefined);
+
+    // 2. 携带 Origin 探测本机其他回环端口必须被 403 拦截（防跨站 CSRF）
+    const csrf = await sendRawProxyReq(`http://127.0.0.1:${plainPort}/secret`, {
+      Host: `127.0.0.1:${plainPort}`,
+      Origin: "https://evil.example",
+    });
+    assert.equal(csrf.status, 403);
+
+    // 3. 明文 http://claude.ai 重定向升级到 https://claude.ai
+    const redirect = await sendRawProxyReq("http://claude.ai/new?tab=1", { Host: "claude.ai" });
+    assert.equal(redirect.status, 301);
+    assert.equal(redirect.headers.location, "https://claude.ai/new?tab=1");
+
+    // 4. 目标就是本地代理自身端口时仍执行网关鉴权，不能被正向代理分支绕过
+    const ownPort = await sendRawProxyReq(`http://127.0.0.1:${service.port}/v1/models`, { Host: `127.0.0.1:${service.port}` });
+    assert.equal(ownPort.status, 403);
+  } finally {
+    await closeServer(plainServer);
+  }
+});
+
+test("count_tokens estimates multimodal base64 images/PDFs realistically and gatewayBody fast-path swaps model in place", async () => {
+  const bigBase64Png = "A".repeat(2_000_000);
+  const imageBody = {
+    model: modelIds[0],
+    messages: [{
+      role: "user",
+      content: [
+        { type: "text", text: "Describe this screenshot" },
+        { type: "image", source: { type: "base64", media_type: "image/png", data: bigBase64Png } },
+      ],
+    }],
+  };
+  const estimatedImg = estimateMessageTokens(Buffer.from(JSON.stringify(imageBody)));
+  assert.ok(estimatedImg >= 1600 && estimatedImg < 2500, `expected ~1600-2500 tokens, got ${estimatedImg}`);
+
+  // 经 MITM api.anthropic.com（带 :443 端口）和 outer 直连都应走同一精确估算
+  const viaMitm = await request(service, "/v1/messages/count_tokens", {
+    host: "api.anthropic.com",
+    extraHeaders: { host: "api.anthropic.com:443" },
+    body: imageBody,
+  });
+  assert.equal(viaMitm.status, 200);
+  assert.ok(viaMitm.json.input_tokens >= 1600 && viaMitm.json.input_tokens < 2500);
+
+  const viaOuter = await fetch(`http://127.0.0.1:${service.port}/v1/messages/count_tokens`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-api-key": "test-local-gateway-token" },
+    body: JSON.stringify(imageBody),
+  });
+  assert.equal(viaOuter.status, 200);
+  const outerJson = await viaOuter.json();
+  assert.ok(outerJson.input_tokens >= 1600 && outerJson.input_tokens < 2500);
+
+  // gatewayBody fast-path 对 >64KB 请求原地切片替换 model 字段，无需整包 JSON.parse/stringify
+  const cfg = runtimeConfig({
+    CLAUDE_LOCAL_MANAGED: "1",
+    CLAUDE_LOCAL_GATEWAY_URL: "http://127.0.0.1:3425",
+    CLAUDE_LOCAL_GATEWAY_KEY: "test-key",
+    CLAUDE_LOCAL_GATEWAY_MODEL: "alpha/claude-opus-4-6",
+    CLAUDE_LOCAL_GATEWAY_MODELS: JSON.stringify(["alpha/claude-opus-4-6"]),
+  });
+  const bigReqBuf = Buffer.from(JSON.stringify({
+    model: "claude-sonnet-4-6",
+    messages: [{ role: "user", content: "测试中文前缀 " + "x".repeat(80 * 1024) }],
+  }));
+  const rewritten = gatewayBody(cfg, bigReqBuf);
+  const parsed = JSON.parse(rewritten.toString("utf8"));
+  assert.equal(parsed.model, "alpha/claude-opus-4-6");
+  assert.equal(parsed.messages[0].content.length, "测试中文前缀 ".length + 80 * 1024);
+});
+
+test("Host: api.anthropic.com:443 stays local and /v1/code/sessions settles with session-id 404 when remote control is off", async () => {
+  const modelsRes = await request(service, "/v1/models", {
+    host: "api.anthropic.com",
+    extraHeaders: { host: "api.anthropic.com:443" },
+  });
+  assert.equal(modelsRes.status, 200);
+  assert.deepEqual(modelsRes.json.data.map((m) => m.id), modelIds);
+
+  const sid = "sha256_deadbeef1234";
+  const getSession = await request(service, `/v1/code/sessions/${sid}`, {
+    host: "api.anthropic.com",
+    extraHeaders: { host: "api.anthropic.com:443" },
+  });
+  assert.equal(getSession.status, 404);
+  assert.ok(getSession.json.error.message.includes(sid), "404 error body must name session id so Desktop settles without 401 retry");
+
+  const delSession = await request(service, `/v1/code/sessions/${sid}`, {
+    host: "api.anthropic.com",
+    method: "DELETE",
+  });
+  assert.equal(delSession.status, 200);
+  assert.equal(delSession.json.ok, true);
+
+  const listSessions = await request(service, "/v1/code/sessions", { host: "api.anthropic.com" });
+  assert.equal(listSessions.status, 200);
+  assert.deepEqual(listSessions.json.data, []);
+});
+
+test("Cowork web_fetch returns structured links/text, enforces SSRF guard, and remote_devices supports PATCH", async () => {
+  const webFixture = http.createServer((req, res) => {
+    if (req.url === "/redirect-local") {
+      res.writeHead(302, { location: "http://127.0.0.1:9999/internal" });
+      return res.end();
+    }
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+    res.end(`<!doctype html><html><head><title>Doc &amp; Guide</title><style>body{color:red}</style></head>
+      <body><h1>Hello Cowork</h1><script>evil()</script><p>Body text</p>
+      <a href="/next">Next</a><a href="https://example.org/ext">Ext</a><a href="javascript:void(0)">Skip</a></body></html>`);
+  });
+  webFixture.listen(0, "127.0.0.1");
+  await once(webFixture, "listening");
+  const webPort = webFixture.address().port;
+
+  const instance = await start({
+    CLAUDE_LOCAL_UPSTREAM_MAP: JSON.stringify({ "docs.example.test": `http://127.0.0.1:${webPort}` }),
+  });
+  try {
+    // 1. 合法网页抓取返回 { url, destination_url, title, content_type, text, links }
+    const fetched = await request(instance, "/api/organizations/local/cowork/web_fetch", {
+      host: "claude.ai",
+      body: { url: "http://docs.example.test/start" },
+    });
+    assert.equal(fetched.status, 200);
+    assert.equal(fetched.json.title, "Doc & Guide");
+    assert.equal(fetched.json.content_type, "text/html");
+    assert.ok(fetched.json.text.includes("Hello Cowork"));
+    assert.ok(!fetched.json.text.includes("evil()"));
+    assert.deepEqual(fetched.json.links, ["http://docs.example.test/next", "https://example.org/ext"]);
+
+    // 2. 直连本机 / 内网地址被 SSRF 防护拦截
+    const ssrf = await request(instance, "/api/organizations/local/cowork/web_fetch", {
+      host: "claude.ai",
+      body: { url: "http://127.0.0.1:8080/secret" },
+    });
+    assert.equal(ssrf.status, 400);
+
+    // 3. 302 跳转到回环地址同样在重定向跳上被拦截
+    const redirectSsrf = await request(instance, "/api/organizations/local/cowork/web_fetch", {
+      host: "claude.ai",
+      body: { url: "http://docs.example.test/redirect-local" },
+    });
+    assert.equal(redirectSsrf.status, 400);
+
+    // 4. PATCH /cowork/remote_devices/:id 更新已注册设备
+    const created = await request(instance, "/api/organizations/local/cowork/remote_devices", {
+      host: "claude.ai",
+      body: { name: "MacBook", public_key: "pk_1" },
+    });
+    assert.equal(created.status, 200);
+    const patched = await request(instance, `/api/organizations/local/cowork/remote_devices/${created.json.id}`, {
+      host: "claude.ai",
+      method: "PATCH",
+      body: { name: "MacBook Pro" },
+    });
+    assert.equal(patched.status, 200);
+    assert.equal(patched.json.id, created.json.id);
+    assert.equal(patched.json.name, "MacBook Pro");
+    assert.equal(patched.json.k, "pk_1");
+  } finally {
+    await stop(instance);
+    await closeServer(webFixture);
+  }
+});
+
+test("model_selector surfaces preserve effort_and_mode, persist PATCH state, and cover new Desktop surfaces", async () => {
+  const cfg = runtimeConfig({
+    CLAUDE_LOCAL_MANAGED: "1",
+    CLAUDE_LOCAL_GATEWAY_URL: "http://127.0.0.1:3425",
+    CLAUDE_LOCAL_GATEWAY_KEY: "test-key",
+    CLAUDE_LOCAL_GATEWAY_MODEL: modelIds[0],
+    CLAUDE_LOCAL_GATEWAY_MODELS: JSON.stringify(modelIds),
+  });
+  const boot = {
+    model_selector_config: [{ id: "cowork", models: [{ id: "claude-sonnet-5-5", section: "more", capabilities: { mm_images: true, mm_pdf: true } }] }],
+    model_selector_state: [{ id: "cowork", model: "claude-sonnet-5-5", thinking: { type: "effort_and_mode", effort: "high", mode: "auto" } }],
+  };
+  mergePoolModels(boot, cfg);
+  assert.equal(boot.model_selector_config[0].models.find((m) => m.id === modelIds[0]).section, "main");
+  assert.deepEqual(boot.model_selector_state[0].thinking, { type: "effort_and_mode", effort: "high", mode: "auto" });
+  assert.deepEqual(boot.model_selector_state[0].thinking_by_model[0].thinking, { type: "effort_and_mode", effort: "high", mode: "auto" });
+
+  // 新增 surface（code_projects_coordinator / chrome 等）均返回可用模型列表
+  for (const surface of ["code_projects_coordinator", "code_projects_threads", "chrome", "voice"]) {
+    const res = await request(service, `/api/model_selector/${surface}`, { host: "claude.ai" });
+    assert.equal(res.status, 200);
+    assert.equal(res.json.model_selector_config[0]?.id, surface);
+  }
+
+  // PATCH model_selector_state/:surface 持久化并在 bootstrap 与 GET model_selector 中生效
+  const patchRes = await request(service, "/api/organizations/local/model_selector_state/cowork", {
+    host: "claude.ai",
+    method: "PATCH",
+    body: { model: modelIds[1], thinking: { type: "effort", effort: "high" } },
+  });
+  assert.equal(patchRes.status, 200);
+  const afterSel = await request(service, "/api/model_selector/cowork", { host: "claude.ai" });
+  assert.equal(afterSel.json.model_selector_state[0].model, modelIds[1]);
+  assert.equal(afterSel.json.model_selector_state[0].thinking.effort, "high");
+  // 恢复默认避免影响后续共享 service 用例
+  await request(service, "/api/organizations/local/model_selector_state/cowork", {
+    host: "claude.ai",
+    method: "PATCH",
+    body: { model: modelIds[0], thinking: { type: "effort", effort: "medium" } },
+  });
+});
+
+test("session upload (/api/:org/upload), /files/:uuid/contents, and REST /completion multimodal + history pairing", async () => {
+  // 1x1 valid PNG bytes
+  const pngBytes = Buffer.from(
+    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082",
+    "hex",
+  );
+  const boundary = "----ClaudeMomTestBoundary77";
+  const multipartBody = Buffer.concat([
+    Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="shot.png"\r\nContent-Type: image/png\r\n\r\n`),
+    pngBytes,
+    Buffer.from(`\r\n--${boundary}--\r\n`),
+  ]);
+
+  const uploadRes = await request(service, "/api/e0e877d3-8475-44a1-a501-4fc431b085ab/upload", {
+    host: "claude.ai",
+    method: "POST",
+    body: multipartBody,
+    extraHeaders: { "content-type": `multipart/form-data; boundary=${boundary}` },
+  });
+  assert.equal(uploadRes.status, 200);
+  assert.equal(uploadRes.json.file_kind, "image");
+  const fileUuid = uploadRes.json.file_uuid;
+  assert.ok(fileUuid);
+
+  // /files/:uuid/contents 返回原始字节 + x-served-file-size，不存在的 UUID 返回 404（绝不返回 200 {}）
+  const contentsRes = await request(service, `/api/organizations/e0e877d3-8475-44a1-a501-4fc431b085ab/files/${fileUuid}/contents`, {
+    host: "claude.ai",
+  });
+  assert.equal(contentsRes.status, 200);
+  assert.equal(contentsRes.headers["x-served-file-size"], String(pngBytes.length));
+  assert.deepEqual(contentsRes.bytes, pngBytes);
+
+  const missingContents = await request(service, `/api/organizations/e0e877d3-8475-44a1-a501-4fc431b085ab/files/${crypto.randomUUID()}/contents`, {
+    host: "claude.ai",
+  });
+  assert.equal(missingContents.status, 404);
+
+  // REST /completion 携带已上传的 files 时把 image base64 块真正发给网关
+  const convId = crypto.randomUUID();
+  const beforeLen = received.length;
+  const compRes = await request(service, `/api/organizations/local/chat_conversations/${convId}/completion`, {
+    host: "claude.ai",
+    body: { prompt: "看看这张图", files: [fileUuid], model: modelIds[0] },
+  });
+  assert.equal(compRes.status, 200);
+  const gwCall = received[beforeLen];
+  assert.ok(gwCall, "gateway should receive completion request");
+  const firstContent = gwCall.body.messages.at(-1).content;
+  assert.ok(Array.isArray(firstContent));
+  assert.equal(firstContent[0].type, "image");
+  assert.equal(firstContent[0].source.data, pngBytes.toString("base64"));
+  assert.equal(firstContent[1].text, "看看这张图");
 });

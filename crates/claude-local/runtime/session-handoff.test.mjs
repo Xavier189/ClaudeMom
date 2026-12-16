@@ -429,3 +429,68 @@ test("createLiveSyncEngine preserves partial trailing JSONL lines and handles hi
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test("session-handoff rejects cross-origin/sandboxed CSRF requests and avoids ghost duplicates for cleared/overflow sessions", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "handoff-csrf-"));
+  const cliDir = path.join(tmp, "cli");
+  const desktopSessionsDir = path.join(tmp, "desktop-sessions");
+  const desktopCodeDir = path.join(tmp, "desktop-code");
+  const projectsDir = path.join(cliDir, "projects", "-tmp-app");
+  fs.mkdirSync(desktopSessionsDir, { recursive: true });
+  fs.mkdirSync(projectsDir, { recursive: true });
+
+  const activeId = "11111111-2222-4333-8444-555555555555";
+  const preClearId = "66666666-2222-4333-8444-555555555555";
+  const overflowId = "77777777-2222-4333-8444-555555555555";
+  fs.writeFileSync(path.join(desktopSessionsDir, `local_${activeId}.json`), JSON.stringify({
+    sessionId: `local_${activeId}`,
+    cliSessionId: activeId,
+    preClearCliSessionId: preClearId,
+    overflowCliSessionIds: [overflowId],
+    cwd: "/tmp/app",
+    title: "主会话",
+    lastActivityAt: Date.now() + 60_000,
+  }));
+  writeTranscript(path.join(projectsDir, `${preClearId}.jsonl`), { sessionId: preClearId, cwd: "/tmp/app", prompt: "清空前记录" });
+  writeTranscript(path.join(projectsDir, `${overflowId}.jsonl`), { sessionId: overflowId, cwd: "/tmp/app", prompt: "溢出前记录" });
+
+  const opts = { cliDir, desktopSessionsDir, desktopCodeDir, checkAlive: () => false };
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url, "https://claude.ai");
+    if (handleSessionHandoffRequest(req, res, url, opts)) return;
+    res.writeHead(404);
+    res.end();
+  });
+  const srv = await listen(server);
+  try {
+    // 1. preClearCliSessionId 与 overflowCliSessionIds 已被索引，绝不生成幽灵 local_*.json
+    const engine = createLiveSyncEngine(opts);
+    const syncRes = engine.syncOnce();
+    assert.equal(syncRes.cliImported, 0);
+    assert.ok(!fs.existsSync(path.join(desktopSessionsDir, `local_${preClearId}.json`)));
+    assert.ok(!fs.existsSync(path.join(desktopSessionsDir, `local_${overflowId}.json`)));
+
+    // 2. 跨站 / Origin: null 沙箱 iframe 请求必须被 403 拒绝
+    for (const headers of [
+      { origin: "null" },
+      { origin: "https://evil.example" },
+      { "sec-fetch-site": "cross-site", origin: "https://claude.ai" },
+    ]) {
+      const blocked = await fetch(`${srv.origin}${SESSION_HANDOFF_PREFIX}api/resume-in-terminal`, {
+        method: "POST",
+        headers: { "content-type": "application/json", ...headers },
+        body: JSON.stringify({ sessionId: `local_${activeId}` }),
+      });
+      assert.equal(blocked.status, 403);
+    }
+
+    // 3. 合法同源 https://claude.ai + sec-fetch-site: same-origin 放行
+    const allowed = await fetch(`${srv.origin}${SESSION_HANDOFF_PREFIX}api/sessions`, {
+      headers: { origin: "https://claude.ai", "sec-fetch-site": "same-origin" },
+    });
+    assert.equal(allowed.status, 200);
+  } finally {
+    await close(srv.server);
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
