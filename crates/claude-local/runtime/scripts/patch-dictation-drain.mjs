@@ -111,14 +111,33 @@ function validateMeta(meta) {
     && !meta.headers?.["content-encoding"];
 }
 
+function fileHeaderContainsUrl(filePath, urlBuf, probeBuf) {
+  let fd;
+  try {
+    fd = fs.openSync(filePath, "r");
+    const read = fs.readSync(fd, probeBuf, 0, probeBuf.length, 0);
+    return read >= urlBuf.length && probeBuf.subarray(0, read).includes(urlBuf);
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) {
+      try { fs.closeSync(fd); } catch {}
+    }
+  }
+}
+
 function locateElectronAsset(cacheDir, expectedUrl = assetUrl) {
   if (!fs.existsSync(cacheDir)) return null;
   const matches = [];
+  const urlBuf = Buffer.from(expectedUrl, "utf8");
+  // Simple Cache 条目的 URL 键紧跟在 24 字节文件头之后：先探测头部再决定是否整文件读入，避免把数百 MB 缓存全读进内存。
+  const probeBuf = Buffer.allocUnsafe(Math.max(1024, urlBuf.length + 256));
   for (const entry of fs.readdirSync(cacheDir, { withFileTypes: true })) {
     if (!entry.isFile() || !entry.name.endsWith("_0")) continue;
     const filePath = path.join(cacheDir, entry.name);
+    if (!fileHeaderContainsUrl(filePath, urlBuf, probeBuf)) continue;
     const bytes = fs.readFileSync(filePath);
-    if (!bytes.includes(Buffer.from(expectedUrl, "utf8"))) continue;
+    if (!bytes.includes(urlBuf)) continue;
     matches.push(extractElectronCacheAsset(bytes, expectedUrl));
   }
   if (matches.length === 0) return null;
