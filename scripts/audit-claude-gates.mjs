@@ -150,8 +150,8 @@ export function extractBundleGateFacts(chunks) {
       }
     }
 
-    // 2. 提取 1P latched 门控：D_("id","xxxLatched") 或 {gate:"id",preference:"xxxLatched"}
-    for (const m of text.matchAll(/D_\("(\d{7,10})","([A-Za-z0-9_]+Latched)"\)/g)) {
+    // 2. 提取 1P latched 门控：任意压缩函数名 X("id","xxxLatched") 或 {gate:"id",preference:"xxxLatched"}
+    for (const m of text.matchAll(/[A-Za-z_$][\w$]*\("(\d{7,10})","([A-Za-z0-9_]+Latched)"\)/g)) {
       latchedGates.set(m[1], m[2]);
     }
     for (const m of text.matchAll(/\{gate:"(\d{7,10})",preference:"([A-Za-z0-9_]+Latched)"/g)) {
@@ -191,7 +191,7 @@ export function auditGates(proxySource, chunks) {
       id,
       preference,
       emitted: proxy.enabledIds.has(id),
-      isKillswitch: preference.includes("DisabledLatched") || preference === "pageCodeCacheOffLatched",
+      isKillswitch: /(?:Disabled|Off)Latched$/.test(preference),
     }))
     .sort((a, b) => a.preference.localeCompare(b.preference));
 

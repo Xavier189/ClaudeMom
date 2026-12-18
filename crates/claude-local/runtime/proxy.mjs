@@ -2455,13 +2455,16 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
       // - 478602036 / 1192160640 / 2487484738：冗余内置工具裁剪、本地 MCP 延迟接入与低内存后台 Shell 自动回收（已移除下线的 1129419822）
       // - 510851244：非 Windows 异步获取未跟踪新文件列表（gitStatus.listNewFiles，600ms 超时兜底）
       // - 162211072 / 2120747855：提示词建议与思考摘要（3531779070 已于 19.28495.1 下线）
-      // - 19.28495.1 1P 启动与渲染内存 latched 门控（写入本地偏好，下次启动生效；绝不下发 1817273986 pageCodeCacheOffLatched）：
+      // - 19.39161.1 1P 启动与渲染内存 latched 门控（写入本地偏好，下次启动生效；绝不下发 1817273986 pageCodeCacheOffLatched）：
       //   * 2751228931 (largerThreadPoolLatched)：主进程 UV_THREADPOOL_SIZE 4→8（初始化后清除，不污染子进程）
       //   * 1018455323 (freeWindowBuffersLatched)：窗口隐藏时释放合成缓冲（显著缓解 16GB 内存压力）
-      //   * 2787100454 / 3935945585 (compressIdleScriptsLatched / compressScriptsInUseLatched)：启用 ParkableString 压缩并关闭 LessAggressiveParkableString
+      //   * 2787100454 (compressIdleScriptsLatched)：启用 ParkableString 压缩（3935945585 已于 19.39161.1 移除）
       //   * 874605702 (memoryCacheUnpinnedLatched)：解除 Blink MemoryCacheStrongReference 强引用常驻，缓解高内存占用
       //   * 2821875191 (mappedScriptTextLatched)：启动期 app.asar 脚本文本 mmap（950465585 / 1606357865 已于 19.28495.1 毕业下线）
-      // - 19.28495.1 官方 3P forced / 纯本地能力补齐（不含任何自动更新、云端宿主或拒答改模型门控）：
+      //   * 859980972 (macOneProcessLatched)：macOS 早期单实例交接，减少二次拉起抖动
+      //   * 2694715967 (blockFocusWithoutPressLatched)：启用 BlockingFocusWithoutUserActivation，防 iframe/后台页抢键盘焦点
+      //   * 1986102547 (frameSoundNeedsPressLatched)：启用 autoplayPolicy=document-user-activation-required，防预览帧自动放音
+      // - 19.39161.1 官方 3P forced / 纯本地能力补齐（不含任何自动更新、云端宿主或拒答改模型门控）：
       //   * 1992087837：Code worktree 预热池（createWorktreePool）
       //   * 3419386423：运行中会话/子代理插话（messageAgent；4209944320 / 2036470228 已于 19.28495.1 下线）
       //   * 2537760906 / 3300773012 / 1648655587：定时任务无人应答权限超时自动拒绝、唤醒重试策略与并发上限（perTask=1, global=3）
@@ -2470,7 +2473,7 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
       //   * 275616732 / 2572195078 / 45599298：scratch 文件预览、MCP 服务端提问应用内应答、会话 goal 目标跟踪（846970509 已于 19.28495.1 毕业下线）
       //   * 3094990371 / 2844393040：主视图就绪仅判断 isLoadingMainFrame（防子 frame 拖慢启动）与关闭 last-run-marks 磁盘遥测写入
       //   * 959099749 / 2238464035：Code VCS SDK 实时事件流与 Git Worktree hostHooks（3050791174 已于 19.28495.1 毕业下线）
-      //   （默认保留官方本地能力，仍不强开依赖云端的 2115990222 与 16GB 机器易颠簸的 2543758118 Spare 预热池；
+      //   （默认保留官方本地能力，仍不强开依赖云端的 2115990222 与 16GB 机器易颠簸的 2543758118 Spare 预热池 / 2856104009 originKeyedProcesses；
       //     继续省略 7 个自动更新门控防止静默升级破坏按版本适配）
       for (const id of [
         "4219913589", "2812812313", "1463346175",
@@ -2479,7 +2482,8 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
         "714014285", "66187241",
         "478602036", "1192160640", "2487484738",
         "162211072", "2120747855",
-        "2751228931", "1018455323", "2787100454", "3935945585", "874605702", "2821875191",
+        "2751228931", "1018455323", "2787100454", "874605702", "2821875191",
+        "859980972", "2694715967", "1986102547",
         "1992087837", "3419386423",
         "2537760906", "2094727775",
         "3946462706", "4113347374",
@@ -2548,9 +2552,7 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
         "1328180239", // Simulator auto-mode rules
         "596004596",  // Simulator screenshot editor
         "705531665",  // Simulator screenshot flight
-        "114137935",  // Simulator session scope
-        "1304447983", // iOS Simulator forcedFor group (19.9903.0)
-        "3182074789", // iOS Simulator setup guide (19.9903.0)
+        "1304447983", // iOS Simulator forcedFor group (19.9903.0；114137935 / 3182074789 已于 19.39161.1 下线)
         "2088149064", // iOS Simulator inspector (19.9903.1)
         "3824145208", // Android Emulator inspector (19.9903.1)
         "2476640756", // iOS Simulator previews (19.9903.1)
@@ -3141,6 +3143,7 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
     }
     if (method === "DELETE") {
       CONV_STATE.delete(convMatch[1]);
+      projectApi.forgetConversation(convMatch[1]);
       stateStore.flush();
       res.writeHead(204, { "content-length": 0 });
       return res.end();
@@ -3175,6 +3178,7 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
         ...(Array.isArray(body.files) ? body.files : []),
         ...(Array.isArray(body.files_v2) ? body.files_v2 : []),
       ];
+      const inlineAttachments = Array.isArray(body.attachments) ? body.attachments : [];
       const sendEv = (ev, obj) => {
         if (res.destroyed || res.writableEnded) return true;
         return res.write(`event: ${ev}\ndata: ${JSON.stringify(obj)}\n\n`);
@@ -3196,6 +3200,7 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
           text: prompt,
           parent: body.parent_message_uuid,
           ...(uploadedRefs.length ? { files: uploadedRefs } : {}),
+          ...(inlineAttachments.length ? { attachments: inlineAttachments } : {}),
         });
         if ((!conv.name || conv.name === "New conversation") && prompt.trim()) {
           const compact = prompt.replace(/\s+/g, " ").trim();
@@ -3243,8 +3248,8 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
       const maxTokens = Number.isSafeInteger(requestedMax) && requestedMax >= 256 && requestedMax <= 65536
         ? requestedMax
         : runtime.chatMaxTokens;
-      const formatMessageContent = (text, fileRefs) => {
-        const blocks = projectApi.blocksForFiles(fileRefs);
+      const formatMessageContent = (text, fileRefs, attachmentsList) => {
+        const blocks = projectApi.blocksForFiles(fileRefs, attachmentsList, convUuid);
         if (!blocks.length) return text;
         return [...blocks, ...(text ? [{ type: "text", text }] : [])];
       };
@@ -3256,20 +3261,27 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
           const isCurrent = msg.uuid === human || i === all.length - 1;
           if (msg.sender === "human") {
             if (isCurrent) {
-              builtMessages.push({ role: "user", content: formatMessageContent(msg.text, msg.files?.length ? msg.files : uploadedRefs) });
+              builtMessages.push({
+                role: "user",
+                content: formatMessageContent(
+                  msg.text,
+                  msg.files?.length ? msg.files : uploadedRefs,
+                  msg.attachments?.length ? msg.attachments : inlineAttachments,
+                ),
+              });
               break;
             }
             // 跳过此前失败/取消后未配对助手回复的用户消息，避免发送连续两条 role:"user" 触发 Anthropic 400。
             const next = all[i + 1];
             if (!next || next.sender !== "assistant" || !next.text) continue;
-            builtMessages.push({ role: "user", content: formatMessageContent(msg.text, msg.files) });
+            builtMessages.push({ role: "user", content: formatMessageContent(msg.text, msg.files, msg.attachments) });
           } else if (msg.sender === "assistant" && msg.text && builtMessages.at(-1)?.role === "user") {
             builtMessages.push({ role: "assistant", content: msg.text });
           }
         }
       }
       if (!builtMessages.length) {
-        builtMessages.push({ role: "user", content: formatMessageContent(prompt, uploadedRefs) });
+        builtMessages.push({ role: "user", content: formatMessageContent(prompt, uploadedRefs, inlineAttachments) });
       }
       const baseCompletionPayload = {
         model,
@@ -4932,6 +4944,14 @@ function handle(req, res, hostHeader) {
     return;
   }
 
+  // Desktop 的远程 Files API 用独立 Bearer 身份，不能混用网页 Cookie，亦不能落入真站转发。
+  if (MODE !== "passthrough" && (isMainClaudeHost || hostName === "api.anthropic.com") &&
+      /^\/v1\/(?:files|filestore)(?:\/|$)/.test(url.pathname)) {
+    return json(res, {
+      type: "error",
+      error: { type: "invalid_request_error", message: "本地模式暂不支持远程 Files API。" },
+    }, 501);
+  }
   // Artifacts：MCP 端点（主站与 api.anthropic.com 均可用），经鉴权闸。
   if (req.method === "POST" && url.pathname === "/api/artifacts/mcp") {
     return serveArtifactsMcp(req, res, url, hostName);

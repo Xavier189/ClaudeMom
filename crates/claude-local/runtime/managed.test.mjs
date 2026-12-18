@@ -2670,7 +2670,8 @@ test("free-tier recorded templates unlock local user access features and v6 desk
       "478602036", "1192160640", "2487484738",
       "2371478310", "857846362",
       "162211072", "2120747855",
-      "2751228931", "1018455323", "2787100454", "3935945585", "874605702", "2821875191",
+      "2751228931", "1018455323", "2787100454", "874605702", "2821875191",
+      "859980972", "2694715967", "1986102547",
       "1992087837", "3419386423",
       "2537760906", "2094727775",
       "3946462706", "4113347374",
@@ -2728,7 +2729,7 @@ test("free-tier recorded templates unlock local user access features and v6 desk
       assert.equal(desktop[id].on, false, id);
       assert.equal(desktop[id].value, false, id);
     }
-    for (const id of ["4219913589", "2812812313", "1463346175", "3035426859", "3596818853", "34744562", "2371478310", "3094990371", "2844393040", "959099749", "2238464035", "3935945585", "874605702"]) {
+    for (const id of ["4219913589", "2812812313", "1463346175", "3035426859", "3596818853", "34744562", "2371478310", "3094990371", "2844393040", "959099749", "2238464035", "874605702", "859980972", "2694715967", "1986102547"]) {
       assert.equal(desktop[id].on, true, `${id} stays on when cowork/computerUse=0`);
       assert.equal(desktop[id].value, true, `${id} stays true when cowork/computerUse=0`);
     }
@@ -4032,7 +4033,7 @@ test("managed desktop features unlock Quick Write, Watch Record, Simulator, Arti
     // Simulator (iOS + Android + logs/clipboard/editor/inspector/previews/grpc + build cache)
     for (const id of [
       "3577536076", "1403324732", "3608536666", "2852146080", "1110694084", "3892734450",
-      "2784298314", "1328180239", "596004596", "705531665", "114137935", "1304447983", "3182074789",
+      "2784298314", "1328180239", "596004596", "705531665", "1304447983",
       "2088149064", "3824145208", "2476640756", "2948282628", "3322959098", "1566248881",
     ]) {
       assert.equal(f[id].value, true, `simulator flag ${id} should be on`);
@@ -4040,8 +4041,8 @@ test("managed desktop features unlock Quick Write, Watch Record, Simulator, Arti
     assert.equal(f["596112014"].value, "packages", "iOS simulator build cache should default to packages");
     assert.equal(f["1129419822"], undefined, "retired gate 1129419822 stays omitted");
     assert.equal(f["510851244"].value, true, "async gitStatus.listNewFiles gate 510851244 stays on");
-    for (const retired of ["1412563253", "1606357865", "2036470228", "3050791174", "3531779070", "3613815716", "4209944320", "846970509", "950465585"]) {
-      assert.equal(f[retired], undefined, `retired 19.28495.1 gate ${retired} stays omitted`);
+    for (const retired of ["1412563253", "1606357865", "2036470228", "3050791174", "3531779070", "3613815716", "4209944320", "846970509", "950465585", "3935945585", "114137935", "3182074789"]) {
+      assert.equal(f[retired], undefined, `retired gate ${retired} stays omitted`);
     }
     // ArtifactApps tiers 1-3
     for (const id of ["2701212339", "3983690295", "3574866070"]) {
@@ -4675,4 +4676,151 @@ test("session upload (/api/:org/upload), /files/:uuid/contents, and REST /comple
   assert.equal(firstContent[0].type, "image");
   assert.equal(firstContent[0].source.data, pngBytes.toString("base64"));
   assert.equal(firstContent[1].text, "看看这张图");
+});
+
+test("Cowork/Wiggle upload routes enforce origin/path guards, conversation scoping, 501 remote-file routes, and inline attachments", async () => {
+  const orgId = "e0e877d3-8475-44a1-a501-4fc431b085ab";
+  const convA = crypto.randomUUID();
+  const convB = crypto.randomUUID();
+  const boundary = "----ClaudeMomCoworkBoundary99";
+  const makeMultipart = (filename, contentType, payload) => Buffer.concat([
+    Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="${filename}"\r\nContent-Type: ${contentType}\r\n\r\n`),
+    Buffer.isBuffer(payload) ? payload : Buffer.from(payload, "utf8"),
+    Buffer.from(`\r\n--${boundary}--\r\n`),
+  ]);
+
+  // 1. Cowork 附件上传 + 安全响应头验证
+  const coworkRes = await request(service, `/api/organizations/${orgId}/cowork/attachments`, {
+    host: "claude.ai",
+    method: "POST",
+    body: makeMultipart("../../secret/notes.txt", "text/plain", "hello cowork notes"),
+    extraHeaders: {
+      "content-type": `multipart/form-data; boundary=${boundary}`,
+      origin: "https://claude.ai",
+      "sec-fetch-site": "same-origin",
+    },
+  });
+  assert.equal(coworkRes.status, 200);
+  assert.equal(coworkRes.json.file_name, "notes.txt", "traversal prefix must be stripped");
+  assert.equal(coworkRes.json.extracted_content, "hello cowork notes");
+
+  const coworkContents = await request(service, `/api/organizations/${orgId}/files/${coworkRes.json.file_uuid}/contents`, {
+    host: "claude.ai",
+  });
+  assert.equal(coworkContents.status, 200);
+  assert.equal(coworkContents.headers["x-content-type-options"], "nosniff");
+  assert.equal(coworkContents.headers["content-security-policy"], "default-src 'none'; sandbox");
+  assert.equal(coworkContents.headers["cache-control"], "private, no-store");
+  assert.equal(coworkContents.headers["x-served-file-size"], String(Buffer.byteLength("hello cowork notes")));
+
+  // 2. Wiggle 会话绑定上传（返回 path 兼容主进程 uploadFileToWiggle）与跨会话隔离 + 删除清理
+  const wiggleRes = await request(service, `/api/organizations/${orgId}/conversations/${convA}/wiggle/upload-file`, {
+    host: "claude.ai",
+    method: "POST",
+    body: makeMultipart("report.md", "text/markdown", "# Weekly Report"),
+    extraHeaders: { "content-type": `multipart/form-data; boundary=${boundary}` },
+  });
+  assert.equal(wiggleRes.status, 200);
+  assert.equal(wiggleRes.json.path, "/mnt/user-data/uploads/report.md");
+  const wiggleUuid = wiggleRes.json.file_uuid;
+
+  const wrongConvContents = await request(service, `/api/organizations/${orgId}/files/${wiggleUuid}/contents?chat_conversation_uuid=${convB}`, {
+    host: "claude.ai",
+  });
+  assert.equal(wrongConvContents.status, 404, "conversation-scoped upload must reject mismatched chat_conversation_uuid");
+
+  const rightConvContents = await request(service, `/api/organizations/${orgId}/files/${wiggleUuid}/contents?chat_conversation_uuid=${convA}`, {
+    host: "claude.ai",
+  });
+  assert.equal(rightConvContents.status, 200);
+  assert.equal(rightConvContents.bytes.toString("utf8"), "# Weekly Report");
+
+  // 3. 跨源 / sandboxed Origin: null / Authorization / ?path= / 空文件拒绝
+  for (const extraHeaders of [
+    { origin: "https://evil.example" },
+    { origin: "null" },
+    { "sec-fetch-site": "cross-site" },
+    { authorization: "Bearer leaked-token" },
+  ]) {
+    const blocked = await request(service, `/api/organizations/${orgId}/cowork/attachments`, {
+      host: "claude.ai",
+      method: "POST",
+      body: makeMultipart("a.txt", "text/plain", "x"),
+      extraHeaders: { "content-type": `multipart/form-data; boundary=${boundary}`, ...extraHeaders },
+    });
+    assert.equal(blocked.status, 403, `upload must reject ${JSON.stringify(extraHeaders)}`);
+    const blockedGet = await request(service, `/api/organizations/${orgId}/files/${wiggleUuid}/contents`, {
+      host: "claude.ai",
+      extraHeaders,
+    });
+    assert.equal(blockedGet.status, 403, `contents must reject ${JSON.stringify(extraHeaders)}`);
+  }
+
+  const pathQueryUpload = await request(service, `/api/organizations/${orgId}/cowork/attachments?path=/etc/passwd`, {
+    host: "claude.ai",
+    method: "POST",
+    body: makeMultipart("a.txt", "text/plain", "x"),
+    extraHeaders: { "content-type": `multipart/form-data; boundary=${boundary}` },
+  });
+  assert.equal(pathQueryUpload.status, 400);
+
+  const pathQueryGet = await request(service, `/api/organizations/${orgId}/files/${wiggleUuid}/contents?path=/etc/passwd`, {
+    host: "claude.ai",
+  });
+  assert.equal(pathQueryGet.status, 400);
+
+  const emptyUpload = await request(service, `/api/organizations/${orgId}/cowork/attachments`, {
+    host: "claude.ai",
+    method: "POST",
+    body: makeMultipart("empty.txt", "text/plain", ""),
+    extraHeaders: { "content-type": `multipart/form-data; boundary=${boundary}` },
+  });
+  assert.equal(emptyUpload.status, 400);
+
+  // 4. 不支持的远程文件系统 / Files API 明确返回 501
+  for (const [host, pathname, method] of [
+    ["claude.ai", `/api/organizations/${orgId}/files/prepare-upload`, "POST"],
+    ["claude.ai", `/api/organizations/${orgId}/conversations/${convA}/files/prepare-upload`, "POST"],
+    ["claude.ai", `/api/organizations/${orgId}/conversations/${convA}/wiggle/download-file`, "POST"],
+    ["claude.ai", `/api/organizations/${orgId}/conversations/${convA}/wiggle/delete-file`, "POST"],
+    ["claude.ai", "/v1/files", "GET"],
+    ["api.anthropic.com", "/v1/files/file_123", "GET"],
+    ["api.anthropic.com", "/v1/filestore/upload", "POST"],
+  ]) {
+    const res501 = await request(service, pathname, { host, method, body: method === "POST" ? {} : undefined });
+    assert.equal(res501.status, 501, `${host}${pathname} should return 501`);
+  }
+
+  // 5. REST /completion 携带内联 attachments 与跨会话/路径走私防护
+  const beforeLen = received.length;
+  const compB = await request(service, `/api/organizations/${orgId}/chat_conversations/${convB}/completion`, {
+    host: "claude.ai",
+    body: {
+      prompt: "总结附件",
+      model: modelIds[0],
+      files: [wiggleUuid, { file_uuid: coworkRes.json.file_uuid, path: "/etc/passwd" }],
+      attachments: [
+        { file_name: "snippet.txt", extracted_content: "inline safe text" },
+        { file_name: "spoof.txt", path: "/etc/passwd", extracted_content: "must ignore" },
+      ],
+    },
+  });
+  assert.equal(compB.status, 200);
+  const gwCall = received[beforeLen];
+  const userBlocks = gwCall.body.messages.at(-1).content;
+  assert.ok(Array.isArray(userBlocks));
+  assert.equal(userBlocks.length, 2, "only safe inline attachment + prompt should reach gateway");
+  assert.match(userBlocks[0].text, /<attachment name="snippet\.txt">\ninline safe text\n<\/attachment>/);
+  assert.equal(userBlocks[1].text, "总结附件");
+
+  // 6. 删除会话时释放该会话绑定的上传文件
+  const delConv = await request(service, `/api/organizations/${orgId}/chat_conversations/${convA}`, {
+    host: "claude.ai",
+    method: "DELETE",
+  });
+  assert.equal(delConv.status, 204);
+  const afterDel = await request(service, `/api/organizations/${orgId}/files/${wiggleUuid}/contents`, {
+    host: "claude.ai",
+  });
+  assert.equal(afterDel.status, 404, "deleting conversation should purge its uploaded files");
 });

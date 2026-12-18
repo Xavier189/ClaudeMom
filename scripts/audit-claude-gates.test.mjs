@@ -34,7 +34,8 @@ test("auditGates detects retired, forbidden, unreviewed forced, and latched gate
       ".vite/build/index.chunk-test.js",
       `var IBo={1978029737:{rule:"forced",value:{coworkNativeFilePreview:!0}},777777777:{rule:"forced",value:!0}};
        Y("1978029737");Y("4293378213");Y("777777777");Y("3366735351");
-       D_("2751228931","largerThreadPoolLatched");D_("1817273986","pageCodeCacheOffLatched");`,
+       D_("2751228931","largerThreadPoolLatched");D_("1817273986","pageCodeCacheOffLatched");
+       F_("859980972","macOneProcessLatched");F_("123456789","coworkLocalTasksOffLatched");`,
     ],
   ]);
 
@@ -48,4 +49,11 @@ test("auditGates detects retired, forbidden, unreviewed forced, and latched gate
   const codeCacheOff = report.latchedSummary.find((x) => x.id === "1817273986");
   assert.equal(codeCacheOff.emitted, false);
   assert.equal(codeCacheOff.isKillswitch, true);
+  const macOneProc = report.latchedSummary.find((x) => x.id === "859980972");
+  assert.equal(macOneProc.preference, "macOneProcessLatched");
+  assert.equal(macOneProc.emitted, false);
+  assert.equal(macOneProc.isKillswitch, false);
+  const tasksOff = report.latchedSummary.find((x) => x.id === "123456789");
+  assert.equal(tasksOff.preference, "coworkLocalTasksOffLatched");
+  assert.equal(tasksOff.isKillswitch, true);
 });
