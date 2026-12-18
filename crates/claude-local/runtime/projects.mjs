@@ -302,23 +302,75 @@ export function withProjectMessages(gated) {
  */
 export function createProjectApi({ projects, blobs, account, changed, conversations, conversationRecord, removeConversation, json, readBody, decodeJsonBody }) {
   const creator = () => ({ uuid: account.uuid, full_name: account.name, email_address: account.email });
-  // 会话级上传文件（Chat / Cowork 经 POST /api/:org/upload 上传的图片、PDF 或文档）：
-  // 限 256 条 FIFO，文件内容复用 blobs 存储，供 preview/thumbnail/document/contents 与对话多模态块读取。
+  // 会话级上传文件（Chat / Cowork / Wiggle 经 /upload、/cowork/attachments、/wiggle/upload-file 上传的图片、PDF 或文档）：
+  // 限 256 条、64 MiB 总容量、2 小时 TTL，文件内容复用 blobs 存储，供 preview/thumbnail/document/contents 与对话多模态块读取。
   const MAX_SESSION_UPLOADS = 256;
+  const MAX_SESSION_UPLOAD_TOTAL_BYTES = 64 * 1024 * 1024;
+  const MAX_SESSION_UPLOAD_AGE_MS = 2 * 60 * 60 * 1000;
+  const ALLOWED_UPLOAD_ORIGINS = new Set([
+    "https://claude.ai",
+    "https://www.claude.ai",
+    "https://claude.com",
+    "https://www.claude.com",
+  ]);
   const sessionUploads = new Map();
-  function rememberUpload(file) {
-    sessionUploads.set(file.file_uuid, file);
-    if (sessionUploads.size > MAX_SESSION_UPLOADS) {
-      const oldestKey = sessionUploads.keys().next().value;
-      if (oldestKey) {
-        sessionUploads.delete(oldestKey);
-        blobs.remove(oldestKey);
+  let sessionUploadBytes = 0;
+
+  function isAllowedUploadOrigin(req) {
+    const fetchSite = typeof req.headers?.["sec-fetch-site"] === "string"
+      ? req.headers["sec-fetch-site"].trim().toLowerCase()
+      : "";
+    if (fetchSite === "cross-site") return false;
+    const origin = typeof req.headers?.origin === "string" ? req.headers.origin.trim().toLowerCase() : "";
+    if (origin && !ALLOWED_UPLOAD_ORIGINS.has(origin)) return false;
+    if (req.headers?.authorization || req.headers?.["x-api-key"]) return false;
+    return true;
+  }
+
+  function evictExpiredUploads(nowMs = Date.now()) {
+    for (const [id, entry] of sessionUploads) {
+      if (nowMs - (entry.usedAt || 0) >= MAX_SESSION_UPLOAD_AGE_MS) {
+        sessionUploads.delete(id);
+        sessionUploadBytes = Math.max(0, sessionUploadBytes - (entry.size || 0));
+        blobs.remove(id);
       }
     }
   }
+
+  function rememberUpload(file) {
+    const nowMs = Date.now();
+    evictExpiredUploads(nowMs);
+    file.usedAt = nowMs;
+    sessionUploads.set(file.file_uuid, file);
+    sessionUploadBytes += file.size || 0;
+    while (sessionUploads.size > MAX_SESSION_UPLOADS || (sessionUploadBytes > MAX_SESSION_UPLOAD_TOTAL_BYTES && sessionUploads.size > 1)) {
+      const oldestKey = sessionUploads.keys().next().value;
+      if (!oldestKey) break;
+      const oldest = sessionUploads.get(oldestKey);
+      sessionUploads.delete(oldestKey);
+      sessionUploadBytes = Math.max(0, sessionUploadBytes - (oldest?.size || 0));
+      blobs.remove(oldestKey);
+    }
+  }
+
+  function forgetConversation(convUuid) {
+    if (!convUuid) return;
+    for (const [id, entry] of sessionUploads) {
+      if (entry.conversation_uuid === convUuid) {
+        sessionUploads.delete(id);
+        sessionUploadBytes = Math.max(0, sessionUploadBytes - (entry.size || 0));
+        blobs.remove(id);
+      }
+    }
+  }
+
   function findStoredFile(fileUuid) {
+    evictExpiredUploads();
     const uploaded = sessionUploads.get(fileUuid);
-    if (uploaded) return uploaded;
+    if (uploaded) {
+      uploaded.usedAt = Date.now();
+      return uploaded;
+    }
     for (const project of projects.values()) {
       const file = project.files.find((entry) => entry.file_uuid === fileUuid);
       if (file) return file;
@@ -520,41 +572,73 @@ export function createProjectApi({ projects, blobs, account, changed, conversati
     const orgRoute = /^\/api\/organizations\/([^/]+)\/(.+)$/.exec(p);
     const fileRoute = /^\/api\/(?:organizations\/)?([^/]+)\/files\/([0-9a-f-]{36})\/(preview|thumbnail|document|contents)$/.exec(p);
     const sessionUploadRoute = /^\/api\/(?:organizations\/)?([^/]+)\/upload$/.exec(p);
+    const coworkAttachmentRoute = /^\/api\/organizations\/([^/]+)\/cowork\/attachments$/.exec(p);
+    const wiggleUploadRoute = /^\/api\/organizations\/([^/]+)\/conversations\/([0-9a-f-]{36})\/wiggle\/upload-file$/.exec(p);
 
-    // Chat / Cowork 会话级文件上传（图片、PDF、Office/文本文件）。
-    if (sessionUploadRoute && method === "POST") {
-      const org = sessionUploadRoute[1];
+    // 远程文件系统 / 按磁盘路径下载与删除接口在本地模式下明确返回 501，不落入 200 {} 兜底。
+    if (/^\/api\/organizations\/[^/]+\/(?:(?:conversations\/[^/]+\/)?files\/prepare-upload|conversations\/[^/]+\/wiggle\/(?:download-files?|delete-file))$/.test(p)) {
+      json(res, {
+        type: "error",
+        error: { type: "invalid_request_error", message: "本地模式不支持远程文件系统或按路径访问文件。" },
+      }, 501);
+      return true;
+    }
+
+    // Chat / Cowork / Wiggle 会话级文件上传（图片、PDF、Office/文本文件）。
+    if ((sessionUploadRoute || coworkAttachmentRoute || wiggleUploadRoute) && method === "POST") {
+      if (!isAllowedUploadOrigin(req)) {
+        json(res, { type: "error", error: { type: "invalid_request_error", message: "Forbidden upload origin" } }, 403);
+        return true;
+      }
+      if (url.searchParams.has("path")) {
+        json(res, { type: "error", error: { type: "invalid_request_error", message: "Path-based uploads are not supported" } }, 400);
+        return true;
+      }
+      const org = (sessionUploadRoute || coworkAttachmentRoute || wiggleUploadRoute)[1];
+      const queryConv = url.searchParams.get("chat_conversation_uuid");
+      const convUuid = wiggleUploadRoute?.[2] || (isUuid(queryConv) ? queryConv : null);
       readUpload(req, res, (upload) => {
+        if (!upload.data.length) {
+          return json(res, { type: "error", error: { type: "invalid_request_error", message: "Uploaded file is empty" } }, 400);
+        }
+        const cleanedBase = path.posix.basename(upload.filename.replace(/\\/g, "/").replace(/[\x00-\x1f\x7f]/g, "")).slice(0, 255);
+        const safeName = (!cleanedBase || cleanedBase === "." || cleanedBase === "..") ? "file" : cleanedBase;
+        const wiggleExtra = wiggleUploadRoute ? { path: `/mnt/user-data/uploads/${safeName}` } : {};
         const kind = uploadKind(upload.data);
         const fileUuid = crypto.randomUUID();
         if (kind) {
           const file = {
             file_uuid: fileUuid,
-            file_name: upload.filename.slice(0, 1024),
+            file_name: safeName,
             file_kind: kind.kind,
             mime: kind.mime,
             size: upload.data.length,
             created_at: now(),
+            conversation_uuid: convUuid,
+            cowork: Boolean(coworkAttachmentRoute || wiggleUploadRoute),
             ...(kind.kind === "image" ? imageSize(upload.data) ?? {} : { page_count: pdfPages(upload.data) }),
           };
           blobs.put(fileUuid, upload.data);
           rememberUpload(file);
-          return json(res, fileRecord(org, file));
+          return json(res, { ...fileRecord(org, file), ...wiggleExtra });
         }
-        const extracted = extractText(upload.filename, upload.data);
+        const extracted = extractText(safeName, upload.data);
         const file = {
           file_uuid: fileUuid,
-          file_name: upload.filename.slice(0, 1024),
+          file_name: safeName,
           file_kind: "document",
           mime: upload.type || (extracted !== null ? "text/plain; charset=utf-8" : "application/octet-stream"),
           size: upload.data.length,
           created_at: now(),
+          conversation_uuid: convUuid,
+          cowork: Boolean(coworkAttachmentRoute || wiggleUploadRoute),
           ...(extracted !== null ? { extracted_content: extracted.slice(0, MAX_DOC_CHARS) } : {}),
         };
         blobs.put(fileUuid, upload.data);
         rememberUpload(file);
         json(res, {
           ...fileRecord(org, file),
+          ...wiggleExtra,
           ...(file.extracted_content !== undefined ? { extracted_content: file.extracted_content } : {}),
         });
       });
@@ -563,14 +647,29 @@ export function createProjectApi({ projects, blobs, account, changed, conversati
 
     // 项目文件与会话上传文件的内容（缩略图、预览、Cowork / ProjectSync 的 /contents 原始字节下载）。
     if (fileRoute && method === "GET") {
+      if (!isAllowedUploadOrigin(req)) {
+        json(res, { type: "error", error: { type: "invalid_request_error", message: "Forbidden file origin" } }, 403);
+        return true;
+      }
+      if (url.searchParams.has("path")) {
+        json(res, { type: "error", error: { type: "invalid_request_error", message: "Invalid file query" } }, 400);
+        return true;
+      }
       const file = findStoredFile(fileRoute[2]);
       if (file) {
+        const requestedConv = url.searchParams.get("chat_conversation_uuid");
+        if (requestedConv && file.conversation_uuid && requestedConv !== file.conversation_uuid) {
+          notFound(res);
+          return true;
+        }
         const data = blobs.get(file.file_uuid);
         if (data) {
           const headers = {
             "content-type": file.mime || "application/octet-stream",
             "content-length": data.length,
-            "cache-control": "private, max-age=3600",
+            "cache-control": "private, no-store",
+            "x-content-type-options": "nosniff",
+            "content-security-policy": "default-src 'none'; sandbox",
           };
           if (fileRoute[3] === "contents") {
             headers["x-served-file-size"] = String(data.length);
@@ -1046,22 +1145,31 @@ export function createProjectApi({ projects, blobs, account, changed, conversati
     return { system: parts.length ? `Project: ${project.name}\n\n${parts.join("\n\n")}` : "", blocks };
   }
 
-  /** 将 REST /completion 携带的 file_uuid 列表转为 Anthropic 多模态内容块。 */
-  function blocksForFiles(fileRefs) {
-    if (!Array.isArray(fileRefs) || !fileRefs.length) return [];
+  /** 将 REST /completion 携带的 file_uuid 与内联文本 attachments 转为 Anthropic 多模态内容块。 */
+  function blocksForFiles(fileRefs, inlineAttachments = [], convUuid = null) {
     const blocks = [];
     const seen = new Set();
-    for (const ref of fileRefs) {
+    const isSuspiciousRefPath = (obj) => {
+      if (!obj || typeof obj !== "object") return false;
+      if (obj.file_path || obj.url) return true;
+      if (obj.path !== undefined) {
+        return typeof obj.path !== "string" || !obj.path.startsWith("/mnt/user-data/uploads/");
+      }
+      return false;
+    };
+    const pushUuidRef = (ref) => {
+      if (isSuspiciousRefPath(ref)) return;
       const uuid = typeof ref === "string"
         ? ref
         : (typeof ref?.file_uuid === "string" ? ref.file_uuid : (typeof ref?.uuid === "string" ? ref.uuid : ""));
-      if (!isUuid(uuid) || seen.has(uuid)) continue;
+      if (!isUuid(uuid) || seen.has(uuid)) return;
       seen.add(uuid);
       const file = findStoredFile(uuid);
-      if (!file) continue;
+      if (!file) return;
+      if (convUuid && file.conversation_uuid && file.conversation_uuid !== convUuid) return;
       if (file.file_kind === "image" || file.mime === "application/pdf") {
         const data = blobs.get(file.file_uuid);
-        if (!data) continue;
+        if (!data) return;
         const source = { type: "base64", media_type: file.mime, data: data.toString("base64") };
         blocks.push(file.file_kind === "image"
           ? { type: "image", source }
@@ -1077,9 +1185,26 @@ export function createProjectApi({ projects, blobs, account, changed, conversati
           });
         }
       }
+    };
+    if (Array.isArray(fileRefs)) {
+      for (const ref of fileRefs.slice(0, 20)) pushUuidRef(ref);
+    }
+    if (Array.isArray(inlineAttachments)) {
+      for (const item of inlineAttachments.slice(0, 20)) {
+        if (!item || typeof item !== "object") continue;
+        if (item.file_uuid || item.uuid) {
+          pushUuidRef(item);
+        } else if (!item.path && !item.file_path && !item.url && typeof item.extracted_content === "string" && item.extracted_content && !item.extracted_content.includes("\0")) {
+          const name = String(item.file_name || "attachment.txt").replace(/[\x00-\x1f\x7f]/g, "").slice(0, 255) || "attachment.txt";
+          blocks.push({
+            type: "text",
+            text: `<attachment name="${escapeXml(name)}">\n${item.extracted_content.slice(0, MAX_DOC_CHARS)}\n</attachment>`,
+          });
+        }
+      }
     }
     return blocks;
   }
 
-  return { handle, handleChannels, context, blocksForFiles, has: (uuid) => projects.has(uuid), remove: deleteProject };
+  return { handle, handleChannels, context, blocksForFiles, forgetConversation, has: (uuid) => projects.has(uuid), remove: deleteProject };
 }
