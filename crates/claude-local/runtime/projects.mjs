@@ -314,6 +314,9 @@ export function createProjectApi({ projects, blobs, account, changed, conversati
     "https://www.claude.com",
   ]);
   const sessionUploads = new Map();
+  // 仅在内存中按消息对象关联附件引用与内联文本，不写入 conversation-state.json 避免磁盘膨胀或残留裸 UUID。
+  const messageAttachments = new WeakMap();
+  const MAX_REQUEST_ATTACHMENT_BYTES = 32 * 1024 * 1024;
   let sessionUploadBytes = 0;
 
   function isAllowedUploadOrigin(req) {
@@ -525,7 +528,10 @@ export function createProjectApi({ projects, blobs, account, changed, conversati
   function deleteProject(project) {
     removeKnowledge(project, [...project.docs.map((doc) => doc.uuid), ...project.files.map((file) => file.file_uuid)]);
     for (const conv of conversations()) {
-      if (conv.project_uuid === project.uuid) removeConversation(conv.uuid);
+      if (conv.project_uuid === project.uuid) {
+        forgetConversation(conv.uuid);
+        removeConversation(conv.uuid);
+      }
     }
     projects.delete(project.uuid);
   }
@@ -1145,31 +1151,77 @@ export function createProjectApi({ projects, blobs, account, changed, conversati
     return { system: parts.length ? `Project: ${project.name}\n\n${parts.join("\n\n")}` : "", blocks };
   }
 
-  /** 将 REST /completion 携带的 file_uuid 与内联文本 attachments 转为 Anthropic 多模态内容块。 */
-  function blocksForFiles(fileRefs, inlineAttachments = [], convUuid = null) {
-    const blocks = [];
+  function cleanAttachmentName(rawName, fallback = "attachment.txt") {
+    const cleaned = path.posix.basename(String(rawName || "").replace(/\\/g, "/").replace(/[\x00-\x1f\x7f]/g, "")).slice(0, 255);
+    return (!cleaned || cleaned === "." || cleaned === "..") ? fallback : cleaned;
+  }
+
+  function isSuspiciousRefPath(obj) {
+    if (!obj || typeof obj !== "object") return false;
+    if (obj.file_path || obj.url) return true;
+    if (obj.path !== undefined) {
+      return typeof obj.path !== "string" || !obj.path.startsWith("/mnt/user-data/uploads/");
+    }
+    return false;
+  }
+
+  function collectAttachments(fileRefs, inlineAttachments = [], convUuid = null, { bindConversation = false } = {}) {
+    const fileUuids = [];
+    const inline = [];
     const seen = new Set();
-    const isSuspiciousRefPath = (obj) => {
-      if (!obj || typeof obj !== "object") return false;
-      if (obj.file_path || obj.url) return true;
-      if (obj.path !== undefined) {
-        return typeof obj.path !== "string" || !obj.path.startsWith("/mnt/user-data/uploads/");
-      }
-      return false;
-    };
-    const pushUuidRef = (ref) => {
-      if (isSuspiciousRefPath(ref)) return;
+    const acceptUuidRef = (ref) => {
+      if (fileUuids.length >= 20 || isSuspiciousRefPath(ref)) return;
       const uuid = typeof ref === "string"
         ? ref
         : (typeof ref?.file_uuid === "string" ? ref.file_uuid : (typeof ref?.uuid === "string" ? ref.uuid : ""));
       if (!isUuid(uuid) || seen.has(uuid)) return;
-      seen.add(uuid);
       const file = findStoredFile(uuid);
       if (!file) return;
       if (convUuid && file.conversation_uuid && file.conversation_uuid !== convUuid) return;
+      if (bindConversation && convUuid && sessionUploads.has(file.file_uuid) && !file.conversation_uuid) {
+        file.conversation_uuid = convUuid;
+      }
+      seen.add(uuid);
+      fileUuids.push(file.file_uuid);
+    };
+    if (Array.isArray(fileRefs)) {
+      for (const ref of fileRefs.slice(0, 20)) acceptUuidRef(ref);
+    }
+    if (Array.isArray(inlineAttachments)) {
+      for (const item of inlineAttachments.slice(0, 20)) {
+        if (!item || typeof item !== "object") continue;
+        if (item.file_uuid || item.uuid) {
+          acceptUuidRef(item);
+        } else if (inline.length < 20 && !item.path && !item.file_path && !item.url &&
+            typeof item.extracted_content === "string" && item.extracted_content && !item.extracted_content.includes("\0")) {
+          const extracted = item.extracted_content.slice(0, MAX_DOC_CHARS);
+          inline.push({
+            file_name: cleanAttachmentName(item.file_name, "attachment.txt"),
+            file_size: Buffer.byteLength(extracted, "utf8"),
+            file_type: typeof item.file_type === "string" && item.file_type.length <= 128 ? item.file_type : "text/plain",
+            extracted_content: extracted,
+          });
+        }
+      }
+    }
+    return { fileUuids, inline };
+  }
+
+  function blocksFromCollected({ fileUuids, inline }, convUuid = null, budget = null) {
+    const blocks = [];
+    const canConsume = (byteLen) => {
+      if (!budget) return true;
+      if (budget.bytes > 0 && budget.bytes + byteLen > budget.limit) return false;
+      budget.bytes += byteLen;
+      return true;
+    };
+    for (const uuid of fileUuids) {
+      const file = findStoredFile(uuid);
+      if (!file) continue;
+      if (convUuid && file.conversation_uuid && file.conversation_uuid !== convUuid) continue;
       if (file.file_kind === "image" || file.mime === "application/pdf") {
         const data = blobs.get(file.file_uuid);
-        if (!data) return;
+        if (!data || !canConsume(data.length)) continue;
         const source = { type: "base64", media_type: file.mime, data: data.toString("base64") };
         blocks.push(file.file_kind === "image"
           ? { type: "image", source }
@@ -1178,33 +1230,74 @@ export function createProjectApi({ projects, blobs, account, changed, conversati
         const text = typeof file.extracted_content === "string"
           ? file.extracted_content
           : (file.isTextDoc ? blobs.get(file.file_uuid)?.toString("utf8") : null);
-        if (text) {
+        if (text && canConsume(Buffer.byteLength(text, "utf8"))) {
           blocks.push({
             type: "text",
             text: `<attachment name="${escapeXml(file.file_name)}">\n${text}\n</attachment>`,
           });
         }
       }
-    };
-    if (Array.isArray(fileRefs)) {
-      for (const ref of fileRefs.slice(0, 20)) pushUuidRef(ref);
     }
-    if (Array.isArray(inlineAttachments)) {
-      for (const item of inlineAttachments.slice(0, 20)) {
-        if (!item || typeof item !== "object") continue;
-        if (item.file_uuid || item.uuid) {
-          pushUuidRef(item);
-        } else if (!item.path && !item.file_path && !item.url && typeof item.extracted_content === "string" && item.extracted_content && !item.extracted_content.includes("\0")) {
-          const name = String(item.file_name || "attachment.txt").replace(/[\x00-\x1f\x7f]/g, "").slice(0, 255) || "attachment.txt";
-          blocks.push({
-            type: "text",
-            text: `<attachment name="${escapeXml(name)}">\n${item.extracted_content.slice(0, MAX_DOC_CHARS)}\n</attachment>`,
-          });
-        }
-      }
+    for (const item of inline) {
+      if (!canConsume(item.file_size)) continue;
+      blocks.push({
+        type: "text",
+        text: `<attachment name="${escapeXml(item.file_name)}">\n${item.extracted_content}\n</attachment>`,
+      });
     }
     return blocks;
   }
 
-  return { handle, handleChannels, context, blocksForFiles, forgetConversation, has: (uuid) => projects.has(uuid), remove: deleteProject };
+  /** 将 REST /completion 首轮附件关联到内存消息对象，供多轮追问与重开会话读取（不落盘）。 */
+  function rememberMessageAttachments(message, fileRefs, inlineAttachments = [], convUuid = null) {
+    if (!message || typeof message !== "object" || messageAttachments.has(message)) return;
+    const collected = collectAttachments(fileRefs, inlineAttachments, convUuid, { bindConversation: true });
+    if (collected.fileUuids.length || collected.inline.length) {
+      messageAttachments.set(message, collected);
+    }
+  }
+
+  /** 为已记录的消息生成 Anthropic 多模态内容块（可选跨轮共享字节预算）。 */
+  function blocksForMessage(message, convUuid = null, budget = null) {
+    const entry = message && typeof message === "object" ? messageAttachments.get(message) : null;
+    if (!entry) return [];
+    return blocksFromCollected(entry, convUuid, budget);
+  }
+
+  /** 为 GET /chat_conversations/:id 展开标准文件与内联附件元数据，确保前端渲染缩略图且无裸字符串崩溃风险。 */
+  function describeMessageAttachments(message, orgUuid, convUuid = null) {
+    const entry = message && typeof message === "object" ? messageAttachments.get(message) : null;
+    if (!entry) return null;
+    const records = [];
+    for (const uuid of entry.fileUuids) {
+      const file = findStoredFile(uuid);
+      if (!file) continue;
+      if (convUuid && file.conversation_uuid && file.conversation_uuid !== convUuid) continue;
+      records.push(fileRecord(orgUuid, file));
+    }
+    return {
+      files: records,
+      files_v2: records,
+      attachments: entry.inline.map((item) => ({ ...item })),
+    };
+  }
+
+  /** 将 REST /completion 携带的 file_uuid 与内联文本 attachments 转为 Anthropic 多模态内容块。 */
+  function blocksForFiles(fileRefs, inlineAttachments = [], convUuid = null, budget = null) {
+    return blocksFromCollected(collectAttachments(fileRefs, inlineAttachments, convUuid), convUuid, budget);
+  }
+
+  return {
+    handle,
+    handleChannels,
+    context,
+    blocksForFiles,
+    rememberMessageAttachments,
+    blocksForMessage,
+    describeMessageAttachments,
+    createAttachmentBudget: () => ({ bytes: 0, limit: MAX_REQUEST_ATTACHMENT_BYTES }),
+    forgetConversation,
+    has: (uuid) => projects.has(uuid),
+    remove: deleteProject,
+  };
 }
