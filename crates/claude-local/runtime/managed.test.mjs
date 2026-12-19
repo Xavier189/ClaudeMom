@@ -4824,3 +4824,98 @@ test("Cowork/Wiggle upload routes enforce origin/path guards, conversation scopi
   });
   assert.equal(afterDel.status, 404, "deleting conversation should purge its uploaded files");
 });
+
+test("REST Chat preserves uploaded files and inline attachments across follow-up turns and expands file records on reopen", async () => {
+  const orgId = "e0e877d3-8475-44a1-a501-4fc431b085ab";
+  const pngBytes = Buffer.from(
+    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082",
+    "hex",
+  );
+  const boundary = "----ClaudeMomMultiTurnBoundary88";
+  const multipartBody = Buffer.concat([
+    Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="chart.png"\r\nContent-Type: image/png\r\n\r\n`),
+    pngBytes,
+    Buffer.from(`\r\n--${boundary}--\r\n`),
+  ]);
+
+  const uploadRes = await request(service, `/api/${orgId}/upload`, {
+    host: "claude.ai",
+    method: "POST",
+    body: multipartBody,
+    extraHeaders: { "content-type": `multipart/form-data; boundary=${boundary}` },
+  });
+  assert.equal(uploadRes.status, 200);
+  const fileUuid = uploadRes.json.file_uuid;
+
+  // 第 1 轮：携带上传图片 + 内联文本附件
+  const convId = crypto.randomUUID();
+  const turn1 = await request(service, `/api/organizations/${orgId}/chat_conversations/${convId}/completion`, {
+    host: "claude.ai",
+    body: {
+      prompt: "先看图和说明",
+      files: [fileUuid],
+      attachments: [{ file_name: "notes.txt", extracted_content: "第一轮附带的要点" }],
+      model: modelIds[0],
+    },
+  });
+  assert.equal(turn1.status, 200);
+
+  // 第 2 轮：纯文本追问不重传 files/attachments，网关仍应收到第 1 轮的图片和内联附件
+  const beforeTurn2 = received.length;
+  const turn2 = await request(service, `/api/organizations/${orgId}/chat_conversations/${convId}/completion`, {
+    host: "claude.ai",
+    body: { prompt: "刚才那张图右上角是什么？", model: modelIds[0] },
+  });
+  assert.equal(turn2.status, 200);
+  const gwTurn2 = received[beforeTurn2];
+  assert.ok(gwTurn2, "turn 2 should reach gateway");
+  assert.equal(gwTurn2.body.messages.length, 3, "turn 2 must carry user1 + assistant1 + user2");
+  const turn1Content = gwTurn2.body.messages[0].content;
+  assert.ok(Array.isArray(turn1Content), "turn 1 history message must retain multimodal blocks");
+  assert.equal(turn1Content[0].type, "image");
+  assert.equal(turn1Content[0].source.data, pngBytes.toString("base64"));
+  assert.match(turn1Content[1].text, /<attachment name="notes\.txt">\n第一轮附带的要点\n<\/attachment>/);
+  assert.equal(turn1Content[2].text, "先看图和说明");
+  assert.equal(gwTurn2.body.messages[2].content, "刚才那张图右上角是什么？");
+
+  // 重开会话：chat_messages[0].files / files_v2 展开为标准文件记录对象（含 file_name / preview_url），绝非裸 UUID 字符串
+  const reopened = await request(service, `/api/organizations/${orgId}/chat_conversations/${convId}`, {
+    host: "claude.ai",
+  });
+  assert.equal(reopened.status, 200);
+  const msg0 = reopened.json.chat_messages[0];
+  assert.equal(msg0.files.length, 1);
+  assert.equal(msg0.files_v2.length, 1);
+  assert.equal(msg0.files[0].file_uuid, fileUuid);
+  assert.equal(msg0.files[0].file_name, "chart.png");
+  assert.equal(msg0.files[0].file_kind, "image");
+  assert.equal(typeof msg0.files[0].file_name.trim(), "string");
+  assert.equal(msg0.attachments.length, 1);
+  assert.equal(msg0.attachments[0].file_name, "notes.txt");
+  assert.equal(msg0.attachments[0].extracted_content, "第一轮附带的要点");
+
+  const previewRes = await request(service, msg0.files[0].preview_url, { host: "claude.ai" });
+  assert.equal(previewRes.status, 200);
+  assert.deepEqual(previewRes.bytes, pngBytes);
+
+  // 已绑定到 convId 的上传文件不允许被其他会话跨会话引用
+  const otherConv = crypto.randomUUID();
+  const beforeOther = received.length;
+  const otherRes = await request(service, `/api/organizations/${orgId}/chat_conversations/${otherConv}/completion`, {
+    host: "claude.ai",
+    body: { prompt: "尝试偷读别的会话图片", files: [fileUuid], model: modelIds[0] },
+  });
+  assert.equal(otherRes.status, 200);
+  assert.equal(received[beforeOther].body.messages.at(-1).content, "尝试偷读别的会话图片");
+
+  // 删除原会话后，绑定在该会话上的上传文件被一并清理
+  const delRes = await request(service, `/api/organizations/${orgId}/chat_conversations/${convId}`, {
+    host: "claude.ai",
+    method: "DELETE",
+  });
+  assert.equal(delRes.status, 204);
+  const afterDel = await request(service, `/api/organizations/${orgId}/files/${fileUuid}/contents`, {
+    host: "claude.ai",
+  });
+  assert.equal(afterDel.status, 404);
+});

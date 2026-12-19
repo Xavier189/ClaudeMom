@@ -1776,14 +1776,20 @@ function restTime(value, fallback) {
  * 两边都要能读出来，否则从另一条路径建的会话打开就是空的。
  */
 function restMessages(c) {
-  // 旧版状态文件可能把数组字段缺省或显式置为 null；新版前端会直接对其调用 .some()/.map()。
-  const withArrays = (message) => ({
-    ...message,
-    files: Array.isArray(message?.files) ? message.files : [],
-    files_v2: Array.isArray(message?.files_v2) ? message.files_v2 : [],
-    attachments: Array.isArray(message?.attachments) ? message.attachments : [],
-    sync_sources: Array.isArray(message?.sync_sources) ? message.sync_sources : [],
-  });
+  // 旧版状态文件可能把数组字段缺省或显式置为 null；新版前端会直接对其调用 .some()/.map() 与 e.file_name.trim()。
+  const sanitizeRecords = (list) => (Array.isArray(list)
+    ? list.filter((entry) => entry && typeof entry === "object" && typeof entry.file_name === "string")
+    : []);
+  const withArrays = (message) => {
+    const described = projectApi?.describeMessageAttachments(message, ORG.uuid, c.uuid);
+    return {
+      ...message,
+      files: described ? described.files : sanitizeRecords(message?.files),
+      files_v2: described ? described.files_v2 : sanitizeRecords(message?.files_v2),
+      attachments: described ? described.attachments : sanitizeRecords(message?.attachments),
+      sync_sources: Array.isArray(message?.sync_sources) ? message.sync_sources : [],
+    };
+  };
   if (c.chat_messages?.length) return c.chat_messages.map(withArrays);
   const messages = [];
   for (const turn of c.turns || []) {
@@ -3193,20 +3199,22 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
         type: "message_start",
         message: { uuid: asst, parent_uuid: human, model: body.model || model, role: "assistant", content: [] },
       });
-      if (conv && !conv.chat_messages.some((m) => m.uuid === human)) {
-        pushMessage(conv, {
+      let humanMsg = conv?.chat_messages.find((m) => m.uuid === human) || null;
+      if (conv && !humanMsg) {
+        humanMsg = pushMessage(conv, {
           uuid: human,
           sender: "human",
           text: prompt,
           parent: body.parent_message_uuid,
-          ...(uploadedRefs.length ? { files: uploadedRefs } : {}),
-          ...(inlineAttachments.length ? { attachments: inlineAttachments } : {}),
         });
         if ((!conv.name || conv.name === "New conversation") && prompt.trim()) {
           const compact = prompt.replace(/\s+/g, " ").trim();
           conv.name = compact.length > 30 ? `${compact.slice(0, 30)}…` : compact;
           stateStore.changed();
         }
+      }
+      if (humanMsg && (uploadedRefs.length || inlineAttachments.length)) {
+        projectApi.rememberMessageAttachments(humanMsg, uploadedRefs, inlineAttachments, convUuid);
       }
       let acc = "";
       let settled = false;
@@ -3248,40 +3256,55 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
       const maxTokens = Number.isSafeInteger(requestedMax) && requestedMax >= 256 && requestedMax <= 65536
         ? requestedMax
         : runtime.chatMaxTokens;
-      const formatMessageContent = (text, fileRefs, attachmentsList) => {
-        const blocks = projectApi.blocksForFiles(fileRefs, attachmentsList, convUuid);
+      const attachmentBudget = projectApi.createAttachmentBudget();
+      const formatBlocks = (text, blocks) => {
         if (!blocks.length) return text;
         return [...blocks, ...(text ? [{ type: "text", text }] : [])];
       };
       const builtMessages = [];
       if (conv) {
         const all = conv.chat_messages;
+        const selected = [];
         for (let i = 0; i < all.length; i += 1) {
           const msg = all[i];
           const isCurrent = msg.uuid === human || i === all.length - 1;
           if (msg.sender === "human") {
             if (isCurrent) {
-              builtMessages.push({
-                role: "user",
-                content: formatMessageContent(
-                  msg.text,
-                  msg.files?.length ? msg.files : uploadedRefs,
-                  msg.attachments?.length ? msg.attachments : inlineAttachments,
-                ),
-              });
+              selected.push({ role: "user", msg, isCurrent: true });
               break;
             }
             // 跳过此前失败/取消后未配对助手回复的用户消息，避免发送连续两条 role:"user" 触发 Anthropic 400。
             const next = all[i + 1];
             if (!next || next.sender !== "assistant" || !next.text) continue;
-            builtMessages.push({ role: "user", content: formatMessageContent(msg.text, msg.files, msg.attachments) });
-          } else if (msg.sender === "assistant" && msg.text && builtMessages.at(-1)?.role === "user") {
-            builtMessages.push({ role: "assistant", content: msg.text });
+            selected.push({ role: "user", msg, isCurrent: false });
+          } else if (msg.sender === "assistant" && msg.text && selected.at(-1)?.role === "user") {
+            selected.push({ role: "assistant", msg });
+          }
+        }
+        // 从当前轮向前分配附件字节预算，避免旧轮大文件挤掉本轮刚上传的附件。
+        const resolvedBlocks = new Map();
+        for (let i = selected.length - 1; i >= 0; i -= 1) {
+          const item = selected[i];
+          if (item.role !== "user") continue;
+          const blocks = projectApi.blocksForMessage(item.msg, convUuid, attachmentBudget);
+          resolvedBlocks.set(i, item.isCurrent && !blocks.length
+            ? projectApi.blocksForFiles(uploadedRefs, inlineAttachments, convUuid, attachmentBudget)
+            : blocks);
+        }
+        for (let i = 0; i < selected.length; i += 1) {
+          const item = selected[i];
+          if (item.role === "user") {
+            builtMessages.push({ role: "user", content: formatBlocks(item.msg.text, resolvedBlocks.get(i) || []) });
+          } else {
+            builtMessages.push({ role: "assistant", content: item.msg.text });
           }
         }
       }
       if (!builtMessages.length) {
-        builtMessages.push({ role: "user", content: formatMessageContent(prompt, uploadedRefs, inlineAttachments) });
+        builtMessages.push({
+          role: "user",
+          content: formatBlocks(prompt, projectApi.blocksForFiles(uploadedRefs, inlineAttachments, convUuid, attachmentBudget)),
+        });
       }
       const baseCompletionPayload = {
         model,
