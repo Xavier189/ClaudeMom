@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { SECRET_MASK, claudeState, compareVersions, configInputText, configValues, emptyProfile, extensionRuntimeNote, formatBytes, formatWindow, hostOf, localizedText, modelLabel, normalizeModels, parseConfigInput, profileProblem, reconcileStorageSelection, restartMessage, selectableStorageItems, setupSteps, templateLabel, type ClaudeStatus, type ExtensionConfigField, type ExtensionInfo, type StorageItem } from "./model.ts";
+import { SECRET_MASK, canRepairDictation, claudeState, compareVersions, configInputText, configValues, emptyProfile, extensionRuntimeNote, formatBytes, formatWindow, hostOf, localizedText, modelLabel, needsDictationDownload, normalizeModels, parseConfigInput, profileProblem, reconcileStorageSelection, restartMessage, selectableStorageItems, setupSteps, templateLabel, type ClaudeStatus, type ExtensionConfigField, type ExtensionInfo, type StorageItem } from "./model.ts";
 
 const status = (patch: Partial<ClaudeStatus> = {}): ClaudeStatus => ({
   supported: true, sourceApp: "", version: "1.0", claudeRunning: false, running: false, connected: false,
@@ -234,4 +234,21 @@ test("个人 Fork 禁用上游自动更新且所有版本声明保持一致", ()
   assert.doesNotMatch(JSON.stringify(tauriConf), /BigPizzaV3\/ClaudeMom\/releases/);
   assert.ok(!capabilities.permissions.includes("updater:default"));
   assert.doesNotMatch(libRs, /tauri_plugin_updater/);
+});
+
+test("dictation repair and download entries stay available after interrupted setup", () => {
+  const withVoice = (patch: Partial<ClaudeStatus> = {}) => status({
+    config: { ...status().config, voiceInput: true },
+    ...patch,
+  });
+  assert.equal(canRepairDictation(withVoice({ dictationCompatReady: false })), true);
+  assert.equal(canRepairDictation(withVoice({ dictationCompatReady: true })), false);
+  assert.equal(canRepairDictation(withVoice({ dictationCompatReady: false, config: { ...status().config, voiceInput: false } })), false);
+  assert.equal(needsDictationDownload(withVoice({ dictationReady: false })), true);
+  assert.equal(needsDictationDownload(withVoice({ dictationReady: true })), false);
+  for (const mode of [{ threePMode: true }, { enabled: false }]) {
+    const inactive = withVoice({ config: { ...status().config, voiceInput: true, ...mode }, dictationReady: false, dictationCompatReady: false });
+    assert.equal(canRepairDictation(inactive), false);
+    assert.equal(needsDictationDownload(inactive), false);
+  }
 });

@@ -1,5 +1,5 @@
 import { PassThrough, Writable } from "node:stream";
-import { createResponsesStreamTranslator, fromResponsesResponse, toResponsesRequest } from "./responses.mjs";
+import { createResponsesStreamTranslator, fromResponsesResponse, prepareResponsesRequest } from "./responses.mjs";
 
 const MAX_REQUEST_BYTES = 32 * 1024 * 1024;
 const MAX_JSON_BYTES = 32 * 1024 * 1024;
@@ -21,6 +21,7 @@ export function responsesRequest(config, options, callback, transport) {
   let bytes = 0;
   let timeout = options.timeout;
   const chunks = [];
+  const conversion = new AbortController();
   const redact = (value) => String(value || "Upstream request failed").split(config.key).join("[redacted]").slice(0, 1000);
   const errorBody = (message, type = "api_error") => ({ type: "error", error: { type, message: redact(message) } });
   const request = new Writable({
@@ -31,18 +32,23 @@ export function responsesRequest(config, options, callback, transport) {
       chunks.push(Buffer.from(chunk));
       next();
     },
-    final(next) {
+    async final(next) {
       let original;
       let payload;
+      let target;
       try {
         original = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-        payload = Buffer.from(JSON.stringify(toResponsesRequest(original)));
+        chunks.length = 0;
+        const mapped = await prepareResponsesRequest(original, conversion.signal);
+        if (request.destroyed) return next();
+        payload = Buffer.from(JSON.stringify(mapped));
+        if (payload.length > MAX_REQUEST_BYTES) throw new Error("OpenAI Responses: 转换后的请求超过 32 MiB，请减少图片或缩小尺寸。");
+        target = responsesTarget(config.gateway);
       } catch (error) {
-        respond(400, errorBody(error.message, "invalid_request_error"));
+        if (!request.destroyed) respond(400, errorBody(error.message, "invalid_request_error"));
         next();
         return;
       }
-      const target = responsesTarget(config.gateway);
       try {
         upstream = transport(target, {
           hostname: target.hostname,
@@ -73,6 +79,7 @@ export function responsesRequest(config, options, callback, transport) {
       }
     },
     destroy(error, next) {
+      conversion.abort();
       upstream?.destroy();
       incoming?.destroy();
       // The request emits failures; response consumers may only observe the readable close.

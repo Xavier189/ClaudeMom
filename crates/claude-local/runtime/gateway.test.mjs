@@ -112,6 +112,53 @@ test("unsupported request content is rejected before any network call", async ()
   assert.equal(JSON.parse(result.text).error.type, "invalid_request_error");
 });
 
+const screenshot = { type: "image", source: { type: "base64", media_type: "image/webp",
+  data: "UklGRh4AAABXRUJQVlA4TBEAAAAvAkAAAAfQmz70vP+BiOh/AAA=" } };
+
+test("a JPEG/PNG-only provider accepts the original screenshots, subsequent messages and compact", async (t) => {
+  const received = [];
+  const gateway = await fixture(t, (req, res, body) => {
+    const images = body.input.flatMap((item) => item.output ?? item.content).filter((part) => part?.type === "input_image");
+    received.push(images);
+    const accepted = images.every(({ image_url }) => /^data:image\/(?:png|jpeg);base64,/.test(image_url));
+    res.writeHead(accepted ? 200 : 400, { "content-type": "application/json" });
+    res.end(JSON.stringify(accepted ? completed : { error: { message: "The provider rejected this request" } }));
+  });
+  const messages = [
+    { role: "assistant", content: [{ type: "tool_use", id: "a", name: "capture", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "a", content: [screenshot] }, screenshot] },
+  ];
+  for (const text of ["", "继续", "/compact"]) {
+    if (text) messages.push({ role: "assistant", content: "OK" }, { role: "user", content: text });
+    const result = await call(gateway, { ...request, messages, stream: text === "继续" });
+    assert.equal(result.status, 200, result.text);
+    assert.match(result.text, /Hello 中文/);
+    const images = received.at(-1);
+    assert.equal(images.length, 2);
+    for (const image of images) assert.match(image.image_url, /^data:image\/jpeg;base64,\/9j\//);
+  }
+  assert.equal(received.length, 3);
+});
+
+test("bad WebP fails locally and a cancelled conversion never reaches the provider", async (t) => {
+  let sent = 0;
+  const gateway = await fixture(t, (_req, res) => { sent++; res.end(JSON.stringify(completed)); });
+  const body = (image) => ({ ...request, messages: [{ role: "user", content: [image] }] });
+  const rejected = await call(gateway, body({ ...screenshot, source: { ...screenshot.source, data: "YWJj" } }));
+  assert.equal(rejected.status, 400);
+  assert.equal(JSON.parse(rejected.text).error.type, "invalid_request_error");
+  assert.match(rejected.text, /WebP/);
+  assert.doesNotMatch(rejected.text, /YWJj|test-provider-key/);
+  const req = responsesRequest({ gateway, key: "test-provider-key" }, {}, () => assert.fail("response after cancel"),
+    (_url, options, callback) => http.request(options, callback));
+  req.end(JSON.stringify(body(screenshot)));
+  req.destroy();
+  await once(req, "close");
+  // A fresh conversion waits for the previous job to settle and must still work.
+  assert.equal((await call(gateway, body(screenshot))).status, 200);
+  assert.equal(sent, 1);
+});
+
 test("cancelling a completed POST body closes the still-generating upstream", async (t) => {
   let closed;
   const upstreamClosed = new Promise((resolve) => { closed = resolve; });

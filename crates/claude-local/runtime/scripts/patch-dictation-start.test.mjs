@@ -389,6 +389,7 @@ test("missing Electron cache assets download, validate, patch, and retain revers
       const { bodyPath, backupPath, meta } = pathsForTest(cacheDir, asset);
       assert.equal(meta.contentType, "text/javascript; charset=utf-8");
       const body = fs.readFileSync(bodyPath);
+      assert.equal(JSON.parse(fs.readFileSync(`${bodyPath}.json`)).headers["content-length"], String(body.length));
       assert.equal(body.includes(Buffer.from("codex-local-dictation-start-v1")), true);
       assert.deepEqual(fs.readFileSync(backupPath), Buffer.from(fixtures[index]));
       assert.equal(isPatchedStartupAsset(asset.pathname, body), true);
@@ -420,6 +421,107 @@ function pathsForTest(cacheDir, asset) {
     },
   };
 }
+
+test("incomplete, corrupt, and backup-less startup caches recover without blocking startup", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "claude-startup-recover-"));
+  try {
+    const cacheDir = path.join(root, "proxy");
+    const electronCacheDir = path.join(root, "electron");
+    fs.mkdirSync(electronCacheDir);
+    const fixtures = [recorderFixture, facadeFixture];
+    for (const [index, asset] of startupAssets.entries()) {
+      fs.writeFileSync(path.join(electronCacheDir, `${index}_0`), electronEntry(asset.url, fixtures[index]));
+    }
+    await applyStartupPatches({ cacheDir, electronCacheDir });
+    const paths = startupAssets.map((asset) => pathsForTest(cacheDir, asset));
+
+    // Metadata file missing after an interrupted write.
+    fs.rmSync(`${paths[0].bodyPath}.json`);
+    assert.deepEqual((await applyStartupPatches({ cacheDir, electronCacheDir })).map(({ status }) => status), ["already-patched", "already-patched"]);
+    assert.equal(fs.existsSync(`${paths[0].bodyPath}.json`), true);
+
+    // Truncated/corrupt current body falls back to the reversible backup.
+    fs.writeFileSync(paths[1].bodyPath, Buffer.from("truncated"));
+    assert.deepEqual((await applyStartupPatches({ cacheDir, electronCacheDir })).map(({ status }) => status), ["already-patched", "patched"]);
+    assert.equal(isPatchedStartupAsset(startupAssets[1].pathname, fs.readFileSync(paths[1].bodyPath)), true);
+
+    // Backup metadata missing but backup body intact.
+    fs.rmSync(`${paths[0].backupPath}.json`);
+    assert.deepEqual((await applyStartupPatches({ cacheDir, electronCacheDir })).map(({ status }) => status), ["already-patched", "already-patched"]);
+    assert.equal(fs.existsSync(`${paths[0].backupPath}.json`), true);
+    assert.equal(restoreStartupPatches({ cacheDir }), "restored");
+    for (const [index, asset] of startupAssets.entries()) {
+      const key = asset.url.replace(/^https:\/\//, "");
+      const name = crypto.createHash("sha1").update(key).digest("hex");
+      assert.equal(fs.readFileSync(path.join(cacheDir, name), "utf8"), fixtures[index]);
+    }
+
+    // Patched cache body without any backup can still start offline.
+    await applyStartupPatches({ cacheDir, electronCacheDir });
+    fs.rmSync(path.join(cacheDir, ".dictation-start-backup"), { recursive: true, force: true });
+    const offline = await applyStartupPatches({
+      cacheDir,
+      electronCacheDir: path.join(root, "missing"),
+      fetchAsset: async () => { throw new Error("offline"); },
+    });
+    assert.deepEqual(offline.map(({ status }) => status), ["already-patched", "already-patched"]);
+    assert.equal(isPatchedStartupAsset(startupAssets[0].pathname, fs.readFileSync(paths[0].bodyPath)), true);
+    assert.equal(fs.existsSync(paths[0].backupPath), true, "offline recovery rebuilds the reversible backup");
+    assert.equal(restoreStartupPatches({ cacheDir }), "restored");
+
+    // The same cache may contain active writes from another process.
+    for (const directory of [cacheDir, path.join(cacheDir, ".dictation-start-backup")]) {
+      if (!fs.existsSync(directory)) continue;
+      assert.equal(fs.readdirSync(directory).some((name) => name.includes(".tmp-")), false);
+      const stale = path.join(directory, `${path.basename(paths[1].bodyPath)}.json.tmp-1234-abcdef12`);
+      const unrelated = path.join(directory, "unrelated.tmp-1234-abcdef12");
+      const recent = path.join(directory, `${path.basename(paths[0].bodyPath)}.tmp-1234-abcdef12`);
+      for (const file of [stale, unrelated, recent]) fs.writeFileSync(file, "test");
+      for (const file of [stale, unrelated]) fs.utimesSync(file, 1, 1);
+      await applyStartupPatches({ cacheDir, electronCacheDir });
+      assert.equal(fs.existsSync(stale), false);
+      assert.equal(fs.existsSync(recent), true);
+      assert.equal(fs.existsSync(unrelated), true);
+    }
+  } finally {
+    removeFixtureTree(root);
+  }
+});
+
+test("a partially written Electron cache entry is skipped for download fallback", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "claude-startup-electron-corrupt-"));
+  try {
+    const cacheDir = path.join(root, "proxy");
+    const electronCacheDir = path.join(root, "electron");
+    fs.mkdirSync(electronCacheDir);
+    const fixtures = [recorderFixture, facadeFixture];
+    for (const [index, asset] of startupAssets.entries()) {
+      const key = Buffer.from(`1/0/${asset.url}`);
+      const header = Buffer.alloc(24);
+      Buffer.from("305c72a71b6dfbfc", "hex").copy(header);
+      header.writeUInt32LE(5, 8);
+      header.writeUInt32LE(key.length, 12);
+      // Matching URL header but no footer / metadata: partial cache entry.
+      fs.writeFileSync(path.join(electronCacheDir, `${index}_0`), Buffer.concat([header, key, Buffer.from("truncated")]));
+    }
+    const fetched = [];
+    const fetchAsset = async (url) => {
+      fetched.push(url);
+      const index = startupAssets.findIndex((asset) => asset.url === url);
+      return new Response(fixtures[index], {
+        status: 200,
+        headers: { "content-type": "text/javascript; charset=utf-8" },
+      });
+    };
+    assert.deepEqual(
+      (await applyStartupPatches({ cacheDir, electronCacheDir, fetchAsset })).map(({ status }) => status),
+      ["patched", "patched"],
+    );
+    assert.equal(fetched.length, startupAssets.length);
+  } finally {
+    removeFixtureTree(root);
+  }
+});
 
 test("an unsupported second asset is refused before writing any local patched asset", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "claude-startup-refused-"));

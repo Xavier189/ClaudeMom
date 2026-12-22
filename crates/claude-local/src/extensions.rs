@@ -817,11 +817,21 @@ pub const BACKEND_RUNNER_JS: &str = include_str!("../runtime/ext-backend-runner.
 pub fn open_folder() -> Result<()> {
     let dir = crate::backend::root_dir().join(USER_DIR);
     crate::private_dir(&dir)?;
-    Command::new(if cfg!(windows) { "explorer" } else { "/usr/bin/open" })
-        .arg(&dir)
-        .spawn()
-        .context("无法打开扩展文件夹")?;
-    Ok(())
+    open_path(&dir).context("无法打开扩展文件夹")
+}
+
+/// 在访达 / 资源管理器里打开指定目录或文件。
+pub fn open_path(path: impl AsRef<std::ffi::OsStr>) -> std::io::Result<()> {
+    Command::new(if cfg!(windows) {
+        "explorer"
+    } else if cfg!(target_os = "linux") {
+        "xdg-open"
+    } else {
+        "/usr/bin/open"
+    })
+    .arg(path)
+    .spawn()
+    .map(|_| ())
 }
 
 #[cfg(test)]

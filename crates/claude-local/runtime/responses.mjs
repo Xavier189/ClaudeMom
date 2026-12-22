@@ -1,6 +1,7 @@
 // OpenAI Responses ↔ Anthropic Messages. Transport and credentials stay with the caller.
 import crypto from "node:crypto";
 import { StringDecoder } from "node:string_decoder";
+import { convertWebpInWorker, convertWebpUrls } from "./webp.mjs";
 
 const REASONING_SIGNATURE = "claudemom-responses-v1:";
 const MAX_BUFFER = 32 * 1024 * 1024;
@@ -139,8 +140,7 @@ function toInput(messages) {
   return input;
 }
 
-/** Convert one complete Anthropic request; throws before network I/O on unsupported input. */
-export function toResponsesRequest(body) {
+function mapResponsesRequest(body) {
   if (!record(body)) throw invalid("Expected an Anthropic request object");
   if (!Array.isArray(body.messages)) throw invalid("messages must be an array");
   if (body.stop_sequences?.length) throw invalid("stop_sequences are not supported by the Responses API");
@@ -196,6 +196,33 @@ export function toResponsesRequest(body) {
   if (format !== undefined) {
     if (format?.type !== "json_schema" || !record(format.schema)) throw invalid("Unsupported output format");
     result.text = { format: { type: "json_schema", name: "claudemom_response", schema: format.schema, strict: false } };
+  }
+  // Include replayed turns and function_call_output. URL sources stay remote.
+  const images = [];
+  for (const item of result.input) {
+    const parts = item.type === "function_call_output" ? item.output : item.content;
+    if (!Array.isArray(parts)) continue;
+    for (const part of parts) {
+      if (part.type === "input_image" && /^data:image\/webp;base64,/i.test(part.image_url)) images.push(part);
+    }
+  }
+  return { result, images };
+}
+
+/** Convert a complete Anthropic request without mutating the source transcript. */
+export function toResponsesRequest(body) {
+  const { result, images } = mapResponsesRequest(body);
+  const urls = convertWebpUrls(images.map((image) => image.image_url));
+  images.forEach((image, i) => { image.image_url = urls[i]; });
+  return result;
+}
+
+/** Gateway path: offload only WebP decoding and encoding, before any upstream I/O. */
+export async function prepareResponsesRequest(body, signal) {
+  const { result, images } = mapResponsesRequest(body);
+  if (images.length) {
+    const urls = await convertWebpInWorker(images.map((image) => image.image_url), signal);
+    images.forEach((image, i) => { image.image_url = urls[i]; });
   }
   return result;
 }

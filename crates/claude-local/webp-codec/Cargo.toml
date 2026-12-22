@@ -1,0 +1,23 @@
+[package]
+name = "webp-codec"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "AGPL-3.0-only"
+
+# Built separately for the standalone Node runtime, never linked into the host.
+[workspace]
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+image-webp = "0.2.5"
+jpeg-encoder = "0.7.1"
+
+[profile.release]
+opt-level = 3
+strip = true
+lto = true
+codegen-units = 1
+panic = "abort"

@@ -82,6 +82,57 @@ test("images and PDF files remain real multimodal inputs including within tool r
   assert.equal(mapped.input[1].output[1].type, "input_file");
 });
 
+// Solid-colour libwebp fixtures: 3×2 VP8L, 5×4 VP8, 2×1 with transparency.
+const webpSamples = [
+  ["UklGRh4AAABXRUJQVlA4TBEAAAAvAkAAAAfQmz70vP+BiOh/AAA=", 3, 2],
+  ["UklGRjwAAABXRUJQVlA4IDAAAADQAQCdASoFAAQAAUAmJaACdLoB+AADsAD+9uYH/wJ34E78Cd/4E7/5BaVy3dgAAAA=", 5, 4],
+  ["UklGRhwAAABXRUJQVlA4TA8AAAAvAQAAEAcQ/Y8CBiKi/wEA", 2, 1],
+];
+const webp = (data, media_type = "image/webp") => ({ type: "image", source: { type: "base64", media_type, data } });
+
+function assertJpeg(part, width, height) {
+  assert.equal(part.type, "input_image");
+  assert.match(part.image_url, /^data:image\/jpeg;base64,/);
+  const bytes = Buffer.from(part.image_url.split(",")[1], "base64");
+  assert.equal(bytes.readUInt16BE(0), 0xffd8);
+  assert.equal(bytes.readUInt16BE(bytes.length - 2), 0xffd9);
+  const frame = bytes.indexOf(Buffer.from([0xff, 0xc0]));
+  assert.ok(frame > 0);
+  assert.equal(bytes.readUInt16BE(frame + 5), height);
+  assert.equal(bytes.readUInt16BE(frame + 7), width);
+}
+
+test("Responses converts WebP screenshots in history, tool output and the latest turn without editing the transcript", () => {
+  const body = request({ messages: [
+    { role: "user", content: [webp(webpSamples[0][0]), { type: "text", text: "before" }] },
+    { role: "assistant", content: [{ type: "tool_use", id: "s", name: "screenshot", input: {} }] },
+    { role: "user", content: [
+      { type: "tool_result", tool_use_id: "s", content: [webp(webpSamples[1][0], "image/WebP")] },
+      webp(webpSamples[2][0]), webp("YWJj", "image/jpeg"),
+      { type: "image", source: { type: "url", url: "https://example.test/screenshot.webp" } },
+      { type: "text", text: "/compact" },
+    ] },
+  ] });
+  const before = structuredClone(body);
+  const { input } = toResponsesRequest(body);
+  assertJpeg(input[0].content[0], 3, 2);
+  assertJpeg(input[2].output[0], 5, 4);
+  assertJpeg(input[3].content[0], 2, 1);
+  assert.equal(input[3].content[1].image_url, "data:image/jpeg;base64,YWJj");
+  assert.equal(input[3].content[2].image_url, "https://example.test/screenshot.webp");
+  assert.equal(input[3].content[3].text, "/compact");
+  assert.deepEqual(body, before);
+});
+
+test("Responses rejects corrupt or oversized WebP before sending image data upstream", () => {
+  const large = Buffer.from(webpSamples[0][0], "base64");
+  large.writeUInt32LE(0x0fffffff, 21); // VP8L header claims 16384 × 16384.
+  for (const data of ["not-an-image", "cHJpdmF0ZQ==", webpSamples[1][0].slice(0, 44), large.toString("base64")]) {
+    assert.throws(() => toResponsesRequest(request({ messages: [{ role: "user", content: [webp(data)] }] })),
+      (error) => /WebP/.test(error.message) && !error.message.includes(data));
+  }
+});
+
 test("custom function schemas retain optional fields and tool choice", () => {
   const schema = { type: "object", properties: { required: { type: "string" }, optional: { type: "number" } }, required: ["required"] };
   const mapped = toResponsesRequest(request({ tools: [{ name: "lookup", description: "Find a record", input_schema: schema }],

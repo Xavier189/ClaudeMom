@@ -51,6 +51,8 @@ Claude 安装包。代理、证书、缓存和会话数据由 Codex++ 放在独�
 
 `responses.mjs` 转换 Anthropic 文本、图片、PDF、函数调用及工具结果，处理 JSON / SSE 回复；`gateway.mjs` 统一接入聊天、Code 和标题生成的请求路径。Responses 请求使用 `store:false`。上游错误和未正常结束的流会返回错误，不作为成功回复处理。
 
+内嵌的 WebP 图片在发往 Responses 上游前由 `webp.mjs` 在本地工作线程中转为 JPEG。原始附件、历史和 HTTP(S) 图片地址保持不变。转换器包含在网关与完整模式中，无需额外的 Node 包或系统程序。源码、限制和重建命令见 [webp-codec](../webp-codec/README.md)。
+
 Responses 适配不支持 Anthropic 托管工具、`tool_reference` 内容块和非空 `stop_sequences`；这些输入会在发送前报错。OpenAI Chat Completions 和 Gemini 协议尚未实现。
 
 这两组测试仅使用本机 HTTP fixture，不需要 Claude、API Key 或测试证书，可在 macOS / Windows 上运行（在本目录执行）：

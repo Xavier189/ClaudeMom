@@ -226,6 +226,17 @@ pub async fn claude_local_configure(config: claude_local::ClaudeLocalSettings) -
 }
 
 #[tauri::command]
+pub fn claude_mom_open_log_folder() -> CommandResult<Value> {
+    let state = crate::host::state_dir();
+    let proxy_dir = state.join("claude-local");
+    let dir = if proxy_dir.is_dir() { proxy_dir } else { state };
+    match claude_local::extensions::open_path(&dir) {
+        Ok(()) => ok("已打开日志目录", json!({})),
+        Err(error) => failed(&format!("无法打开 {}：{error}", dir.display()), json!({})),
+    }
+}
+
+#[tauri::command]
 pub async fn claude_local_action(action: String) -> CommandResult<Value> {
     if action == "stop" {
         crate::takeover::pause_after_manual_stop();

@@ -45,6 +45,7 @@ import { createSkillService } from "./skills.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const runtime = runtimeConfig();
+if (runtime.managed) console.log(`[${new Date().toISOString()}] claude-local: Node ${process.version} ${process.platform}/${process.arch}, initializing`);
 const officialAssets = runtime.managed
   ? createOfficialAssets(process.env.CLAUDE_LOCAL_DESKTOP_RESOURCES)
   : null;
@@ -374,9 +375,11 @@ if (!runtime.cowork) {
 }
 
 // 读取录制到的真实 bootstrap 作为模板（capture.mjs 产出）
-// 托管模式已带 POC_MOCK/bootstrap.json 时跳过扫描 .cache 全部文件，消除启动期数千次同步读盘。
+// 内嵌模板自带 bootstrap 和词表，.cache 是持续增长的网页资源缓存，启动时跳过枚举；
+// 只有显式录制目录或非托管模式才从 .cache 还原接口和翻译。
+const useRecordedCache = !dataManaged && (!runtime.managed || Boolean(runtime.recordedDir));
 function loadRecordedBootstrap() {
-  if (dataManaged) return null;
+  if (!useRecordedCache) return null;
   if (fs.existsSync(path.join(POC_MOCK, "bootstrap.json"))) return null;
   try {
     for (const f of fs.readdirSync(READ_CACHE)) {
@@ -428,7 +431,7 @@ function coworkSystemPrompts() {
 // 无外部录制目录的托管模式直接使用内嵌 catalogs/，跳过扫描 .cache 下数千个静态资源文件。
 const i18nMap = (() => {
   const m = new Map(); // pathname -> abs body file
-  if (dataManaged || (runtime.managed && !runtime.recordedDir)) return m;
+  if (!useRecordedCache) return m;
   try {
     for (const f of fs.readdirSync(READ_CACHE)) {
       if (!f.endsWith(".json")) continue;
@@ -584,29 +587,38 @@ function health() {
 }
 
 let readyWriteTimer;
-function writeReady() {
+let readyPublished = false;
+function scheduleReadyWrite(delay, attempt) {
+  readyWriteTimer = setTimeout(() => {
+    readyWriteTimer = undefined;
+    writeReady(attempt);
+  }, delay);
+  readyWriteTimer.unref();
+}
+
+function writeReady(attempt = 0) {
   if (!READY_FILE) return;
   const temporary = `${READY_FILE}.${process.pid}.tmp`;
   try {
     fs.mkdirSync(path.dirname(READY_FILE), { recursive: true, mode: 0o700 });
     fs.writeFileSync(temporary, `${JSON.stringify(health())}\n`, { mode: 0o600 });
+    fs.chmodSync(temporary, 0o600);
     fs.renameSync(temporary, READY_FILE);
-    fs.chmodSync(READY_FILE, 0o600);
-  } catch {
-    console.error("Claude local readiness could not be saved");
+    readyPublished = true;
+  } catch (error) {
+    // 文件短暂占用会导致原子替换失败；首次回执发出前宿主不会启动客户端，因此主动指数退避重试。
+    const retry = attempt < 7 && ["EBUSY", "EACCES", "EPERM"].includes(error.code);
+    console.error(`Claude local readiness write failed: ${error.code} (${error.syscall ?? "write"}, attempt ${attempt + 1})`);
+    if (retry) return scheduleReadyWrite(Math.min(100 * 2 ** attempt, 1000), attempt + 1);
+    try { fs.unlinkSync(temporary); } catch {}
+    if (!readyPublished && runtime.managed) throw error;
   }
 }
 
 function noteClient() {
   lastClientAt = now();
   lastClientMs = Date.now();
-  if (!readyWriteTimer) {
-    readyWriteTimer = setTimeout(() => {
-      readyWriteTimer = undefined;
-      writeReady();
-    }, 2_000);
-    readyWriteTimer.unref();
-  }
+  if (!readyWriteTimer) scheduleReadyWrite(2_000, 0);
 }
 
 const CONV_STATE = new Map();
@@ -6126,7 +6138,7 @@ diskCacheEvictInterval?.unref?.();
 outer.listen(PORT, "127.0.0.1", () => {
   listeningPort = outer.address().port;
   writeReady();
-  console.log(`claude-local proxy: 127.0.0.1:${listeningPort}  mode=${MODE}`);
+  console.log(`[${now()}] claude-local proxy: 127.0.0.1:${listeningPort}  mode=${MODE}`);
 });
 
 const clientSockets = new Set();
