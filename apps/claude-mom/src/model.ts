@@ -296,6 +296,8 @@ export type ClaudeStatus = {
   templates?: Array<{ build: string; builtAt: number | null }>;
   nodeAvailable: boolean;
   dictationReady: boolean;
+  /** 听写兼容资源（页面脚本补丁）是否已准备完成。 */
+  dictationCompatReady?: boolean;
   config: ClaudeConfig;
   models: string[];
   contextWindow?: number | null;
@@ -380,6 +382,20 @@ export function restartMessage(status: ClaudeStatus | null): string | null {
     if (!status.running) return "本地服务未响应，请重新检测。若持续异常，请停止后重新启动 Claude。";
   }
   return "连接配置已变更，请完全退出 Claude 后重新启动生效。";
+}
+
+function dictationEnabled(status: ClaudeStatus | null): status is ClaudeStatus {
+  return Boolean(status && status.config.enabled && status.config.voiceInput && !status.config.threePMode);
+}
+
+/** 听写兼容资源准备失败/下载中断时，界面应重新提供「重新准备」入口。 */
+export function canRepairDictation(status: ClaudeStatus | null): boolean {
+  return dictationEnabled(status) && status.dictationCompatReady === false;
+}
+
+/** 模型缺失且开关已打开时，提示去语音设置里下载/重试。 */
+export function needsDictationDownload(status: ClaudeStatus | null): boolean {
+  return dictationEnabled(status) && !status.dictationReady;
 }
 
 /** 启动前还差什么：按顺序列出，界面逐条给按钮。 */

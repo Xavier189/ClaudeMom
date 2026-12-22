@@ -21,7 +21,8 @@ use crate::settings::ClaudeLocalSettings;
 const HEALTH_PATH: &str = "/__codex_claude_local/health";
 const REMOTE_INFO_PATH: &str = "/__codex_claude_local/remote";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
-const START_TIMEOUT: Duration = Duration::from_secs(12);
+// Windows 首次加载运行时和桌面资源时，文件扫描可能拉长冷启动时间。
+const START_TIMEOUT: Duration = Duration::from_secs(if cfg!(windows) { 30 } else { 12 });
 const DICTATION_PREPARE_TIMEOUT: Duration = Duration::from_secs(90);
 static OPERATION: Mutex<()> = Mutex::new(());
 
@@ -63,6 +64,14 @@ const ASSETS: &[(&str, &[u8])] = &[
     (
         "proxy.mjs",
         include_bytes!("../runtime/proxy.mjs"),
+    ),
+    (
+        "webp.mjs",
+        include_bytes!("../runtime/webp.mjs"),
+    ),
+    (
+        "webp-codec.wasm",
+        include_bytes!("../runtime/webp-codec.wasm"),
     ),
     (
         "page-shim.js",
@@ -153,6 +162,10 @@ const ASSETS: &[(&str, &[u8])] = &[
         include_bytes!("../runtime/demo/index.html"),
     ),
     (
+        "scripts/dictation-cache.mjs",
+        include_bytes!("../runtime/scripts/dictation-cache.mjs"),
+    ),
+    (
         "scripts/patch-dictation-start.mjs",
         include_bytes!("../runtime/scripts/patch-dictation-start.mjs"),
     ),
@@ -194,6 +207,8 @@ pub struct ClaudeLocalStatus {
     pub templates: Vec<TemplateVersion>,
     pub node_available: bool,
     pub dictation_ready: bool,
+    /// 听写兼容资源（页面脚本补丁）是否已准备完成；与 SenseVoice 模型是否就绪分开报告。
+    pub dictation_compat_ready: bool,
     pub config: ClaudeLocalSettings,
     pub models: Vec<String>,
     /// 当前默认模型实际下发的窗口（供应商声明值）；`None` 表示未声明，Claude 按 200k 处理。
@@ -531,11 +546,16 @@ fn inferred_behaves_as(model: &str) -> Option<&'static str> {
             || bare.starts_with("claude-sonnet-")
             || bare.starts_with("claude-haiku-")
             || bare.starts_with("claude-fable-")
+            || bare.starts_with("claude-mythos-")
             || bare.starts_with("claude-3-"))
     {
         return None;
     }
-    if bare.contains("opus") || bare.contains("fable") {
+    if bare.contains("opus-4-8") || bare.contains("opus-4.8") {
+        Some("claude-opus-4-8")
+    } else if bare.contains("opus-4-7") || bare.contains("opus-4.7") {
+        Some("claude-opus-4-7")
+    } else if bare.contains("opus") || bare.contains("fable") || bare.contains("mythos") {
         Some("claude-opus-4-6")
     } else if bare.contains("haiku") {
         Some("claude-haiku-4-5")
@@ -2162,18 +2182,27 @@ pub fn resume_attached_proxy() -> Result<Option<u16>> {
     ) else {
         return Ok(None);
     };
+    resume_backend_on_port(&root, &config, port).map(Some)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn resume_backend_on_port(
+    root: &Path,
+    config: &ClaudeLocalSettings,
+    port: u16,
+) -> Result<u16> {
     let node = node_runtime().context("未找到支持 fetch 和 WebSocket 的 Node.js")?;
     // 程序升级后恢复的代理也要用新版脚本，不能沿用状态目录里的旧副本。
-    install_assets(&root)?;
-    let upstream = host().prepare_upstream(&config)?;
-    if let Err(error) = sync_host_code_settings(&root, &config) {
+    install_assets(root)?;
+    let upstream = host().prepare_upstream(config)?;
+    if let Err(error) = sync_host_code_settings(root, config) {
         crate::host::diagnostic(
             "claude_local.sync_host_code_settings_failed",
             json!({ "message": format!("{error:#}") }),
         );
     }
-    sync_model_compact_windows(&root, &config, &upstream);
-    start_backend(&root, &node, &config, &upstream, Some(port)).map(Some)
+    sync_model_compact_windows(root, config, &upstream);
+    start_backend(root, &node, config, &upstream, Some(port))
 }
 
 /// `ready.json` 里记的端口：代理进程已经没了也还能用来认出「还挂着旧代理的 Claude」。
@@ -2393,6 +2422,15 @@ pub fn status() -> Result<ClaudeLocalStatus> {
     #[cfg(not(windows))]
     let machine_trusted = false;
     let dictation_ready = host().dictation_ready(&config);
+    let dictation_enabled = config.enabled && !config.three_p_mode && config.voice_input;
+    let compatibility_warning = dictation_enabled
+        .then(|| {
+            fs::read_to_string(root.join("compatibility-warning.txt"))
+                .ok()
+                .filter(|text| !text.is_empty())
+        })
+        .flatten();
+    let dictation_compat_ready = compatibility_warning.is_none();
     let warning = if recovery_error.is_some() {
         recovery_error
     } else if let Some(warning) = runtime
@@ -2406,12 +2444,10 @@ pub fn status() -> Result<ClaudeLocalStatus> {
         Some(problem)
     } else if config.enabled && !trusted {
         Some("首次使用需要准备并信任本地证书".into())
-    } else if config.enabled && config.voice_input && !dictation_ready {
+    } else if dictation_enabled && !dictation_ready {
         Some("本地听写尚未就绪，请在语音设置中启用 SenseVoice 并准备模型".into())
     } else {
-        fs::read_to_string(root.join("compatibility-warning.txt"))
-            .ok()
-            .filter(|text| !text.is_empty())
+        compatibility_warning
     };
     Ok(ClaudeLocalStatus {
         supported: source_supported(&source),
@@ -2429,6 +2465,7 @@ pub fn status() -> Result<ClaudeLocalStatus> {
         templates: template_versions(),
         node_available: node_runtime().is_some(),
         dictation_ready,
+        dictation_compat_ready,
         config,
         models,
         context_window,
@@ -2447,6 +2484,23 @@ pub fn configure(config: ClaudeLocalSettings) -> Result<ClaudeLocalStatus> {
     status()
 }
 
+fn check_backend_ready(
+    ready_file: &Path,
+    instance: &str,
+    pid: u32,
+) -> Result<u16> {
+    let bytes = fs::read(ready_file).context("未能读取就绪文件 ready.json")?;
+    let receipt = serde_json::from_slice(&bytes).context("就绪文件 ready.json 格式异常")?;
+    let port = parse_ready(&receipt, instance, pid)
+        .context("尚未收到本次启动的就绪信息")?;
+    let health = read_health(port).with_context(|| format!("127.0.0.1:{port} 健康检查失败"))?;
+    ensure!(
+        parse_ready(&health, instance, pid) == Some(port),
+        "127.0.0.1:{port} 健康检查返回的服务身份不匹配"
+    );
+    Ok(port)
+}
+
 fn wait_backend_ready(
     child: &mut Child,
     ready_file: &Path,
@@ -2455,20 +2509,16 @@ fn wait_backend_ready(
 ) -> Result<u16> {
     let deadline = Instant::now() + timeout;
     loop {
-        ensure!(
-            child.try_wait()?.is_none(),
-            "Claude 本地服务提前退出，请查看本地服务日志"
-        );
-        if let Ok(bytes) = fs::read(ready_file)
-            && let Ok(value) = serde_json::from_slice::<Value>(&bytes)
-            && let Some(port) = parse_ready(&value, instance, child.id())
-            && read_health(port)
-                .is_ok_and(|health| parse_ready(&health, instance, child.id()) == Some(port))
-        {
-            return Ok(port);
+        if let Some(status) = child.try_wait()? {
+            bail!("Claude 本地服务提前退出（{status}）");
         }
-        ensure!(Instant::now() < deadline, "Claude 本地服务启动超时");
-        std::thread::sleep(Duration::from_millis(50));
+        match check_backend_ready(ready_file, instance, child.id()) {
+            Ok(port) => return Ok(port),
+            Err(error) if Instant::now() >= deadline => {
+                bail!("Claude 本地服务启动超时（{:.1} 秒）：{error:#}", timeout.as_secs_f32());
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
     }
 }
 
@@ -2693,7 +2743,8 @@ fn start_backend(
     let log_path = root.join("proxy.log");
     // 保留上一进程的退出现场，后续启动会截断当前日志。
     let _ = fs::copy(&log_path, root.join("proxy.previous.log"));
-    let log = private_file(&log_path)?;
+    let mut log = private_file(&log_path)
+        .with_context(|| format!("无法写入本地服务日志 {}", log_path.display()))?;
     let mut command = hidden_command(node);
     command
         .arg(root.join("proxy.mjs"))
@@ -2783,8 +2834,13 @@ fn start_backend(
     command
         .stdin(Stdio::piped())
         .stdout(log.try_clone()?)
-        .stderr(log);
-    let mut child = command.spawn().context("无法启动 Claude 本地兼容服务")?;
+        .stderr(log.try_clone()?);
+    let started_at = Instant::now();
+    let _ = writeln!(log, "claude-local: starting proxy (timeout {}s)", START_TIMEOUT.as_secs());
+    let mut child = command.spawn().map_err(|error| {
+        let _ = writeln!(log, "claude-local: spawn failed: {error}");
+        anyhow::anyhow!("无法启动 Claude 本地兼容服务：{error}。日志：{}", log_path.display())
+    })?;
     let stdin = child.stdin.take();
     let started = wait_backend_ready(&mut child, &ready_file, &instance, START_TIMEOUT);
     match started {
@@ -2807,7 +2863,8 @@ fn start_backend(
             drop(stdin);
             let _ = child.kill();
             let _ = child.wait();
-            Err(error)
+            let _ = writeln!(log, "claude-local: startup failed after {:?}: {error:#}", started_at.elapsed());
+            Err(anyhow::anyhow!("{error:#}。日志：{}", log_path.display()))
         }
     }
 }
@@ -5657,6 +5714,18 @@ mod tests {
     }
 
     #[test]
+    fn readiness_errors_distinguish_missing_invalid_and_stale_receipts() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("ready.json");
+        let error = || check_backend_ready(&file, "current", 42).unwrap_err().to_string();
+        assert!(error().contains("未能读取"));
+        fs::write(&file, "{").unwrap();
+        assert!(error().contains("格式异常"));
+        fs::write(&file, r#"{"instanceId":"previous"}"#).unwrap();
+        assert!(error().contains("本次启动"));
+    }
+
+    #[test]
     fn backend_readiness_checks_http_identity_and_timeout() {
         let Some(node) = crate::node::locate_node() else {
             return;
@@ -5944,6 +6013,13 @@ server.listen(0,'127.0.0.1',()=>{
         let cowork_off = gateway_config_entry(54321, &upstream, false, false);
         assert_eq!(cowork_off["desktopHome"], json!("simple"));
         assert_eq!(cowork_off["builtinBrowserEnabled"], json!(false));
+
+        // 19.39161.7 新模型裸名直通与带前缀的 Opus 4.7/4.8/Mythos 推断
+        assert_eq!(inferred_behaves_as("claude-opus-4-7"), None);
+        assert_eq!(inferred_behaves_as("claude-mythos-5-1"), None);
+        assert_eq!(inferred_behaves_as("relay/claude-opus-4-7"), Some("claude-opus-4-7"));
+        assert_eq!(inferred_behaves_as("relay/claude-opus-4-8"), Some("claude-opus-4-8"));
+        assert_eq!(inferred_behaves_as("relay/claude-mythos-5-1"), Some("claude-opus-4-6"));
     }
 
     #[test]
@@ -6132,6 +6208,80 @@ server.listen(0,'127.0.0.1',()=>{
         for version in versions {
             assert!(mock.join(&version.build).join("shell.html").is_file());
         }
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn crashed_proxy_recovers_on_original_port_once() -> Result<()> {
+        // Host 是进程级单例，单独运行，避免影响并行测试。
+        const CHILD: &str = "CLAUDE_LOCAL_RECOVERY_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // CI 机器没有安装 Claude Desktop。提供独立的最小网页资源，重启时仍使用同一份。
+            let resources = tempfile::tempdir()?;
+            let web = resources.path().join("ion-dist");
+            fs::create_dir(&web)?;
+            fs::write(web.join("index.html"), r#"<html data-build-id="recovery-test"><head></head><body></body></html>"#)?;
+            let status = Command::new(std::env::current_exe()?)
+                .args(["--exact", "backend::tests::crashed_proxy_recovers_on_original_port_once"])
+                .env("CLAUDE_LOCAL_TEST_DESKTOP_RESOURCES", resources.path())
+                .env(CHILD, "1")
+                .status()?;
+            assert!(status.success());
+            return Ok(());
+        }
+        let Some(node) = node_runtime() else { return Ok(()) };
+        struct TestHost(PathBuf);
+        impl crate::Host for TestHost {
+            fn state_dir(&self) -> PathBuf { self.0.clone() }
+            fn ca_name(&self) -> &str { "Recovery test" }
+            fn load_config(&self) -> Result<ClaudeLocalSettings> {
+                Ok(ClaudeLocalSettings {
+                    enabled: true, three_p_mode: false, voice_input: false, remote_control: false,
+                    ..Default::default()
+                })
+            }
+            fn save_config(&self, _: &ClaudeLocalSettings) -> Result<()> { unreachable!() }
+            fn preview_upstream(&self, _: &ClaudeLocalSettings) -> Result<Upstream> {
+                Ok(Upstream {
+                    root: "http://127.0.0.1:1".into(), token: "test-local-gateway-token".into(),
+                    default_model: "test".into(), models: vec!["test".into()], ..Default::default()
+                })
+            }
+            fn prepare_upstream(&self, config: &ClaudeLocalSettings) -> Result<Upstream> {
+                self.preview_upstream(config)
+            }
+            fn dictation_ready(&self, _: &ClaudeLocalSettings) -> bool { false }
+            fn prepare_dictation_service(&self) -> Result<()> { unreachable!() }
+        }
+        let temp = tempfile::tempdir()?;
+        assert!(crate::install_host(std::sync::Arc::new(TestHost(temp.path().into()))));
+        let root = root_dir();
+        let config = host().load_config()?;
+        install_assets(&root)?;
+        prepare_ca(&root)?;
+        let port = start_backend(
+            &root, &node, &config, &host().prepare_upstream(&config)?, None,
+        )?;
+        let first = runtime_status().unwrap().1;
+        let attached = format!("42 Claude {}", proxy_flag(port));
+        for attempt in 0..2 {
+            {
+                let mut slot = runtime_slot().lock().unwrap();
+                let runtime = slot.as_mut().unwrap();
+                runtime.child.kill()?;
+                runtime.child.wait()?;
+            }
+            assert!(runtime_status().is_none());
+            assert_eq!(remote_info()?["running"], false);
+            recover_exited_proxy(&root, &attached)?;
+            if attempt == 0 {
+                let (restarted, instance, _, _) = runtime_status().unwrap();
+                assert_eq!(restarted, port);
+                assert_ne!(instance, first);
+            }
+        }
+        assert!(runtime_slot().lock().unwrap().is_none(), "连续崩溃不应循环重启");
+        Ok(())
     }
 
     #[test]

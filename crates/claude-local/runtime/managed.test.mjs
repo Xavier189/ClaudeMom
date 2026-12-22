@@ -157,7 +157,7 @@ async function start(extra = {}, runtimeDir = path.join(root, "runtime")) {
   }
   child.kill("SIGTERM");
   await closed;
-  throw new Error("Managed fixture did not become ready");
+  throw new Error(`Managed fixture did not become ready: ${output}`);
 }
 
 async function stop(instance, signal = false) {
@@ -209,7 +209,7 @@ before(async () => {
     "audio/tone.mp3": Buffer.from([0x49, 0x44, 0x33]),
   });
   fs.mkdirSync(path.join(root, "runtime", "scripts"), { recursive: true });
-  for (const file of ["proxy.mjs", "conversation-service.mjs", "rpc.mjs", "runtime.mjs", "gateway.mjs", "responses.mjs", "official-assets.mjs", "extensions.mjs", "page-api.mjs", "ext-backend.mjs", "ext-backend-runner.mjs", "plugins.mjs", "connectors.mjs", "projects.mjs", "memory.mjs", "magpie-artifacts.mjs", "session-handoff.mjs", "skills.mjs", "artifacts.mjs", "remote-bridge.mjs", "remote-ui.html", "scripts/patch-dictation-start.mjs"]) {
+  for (const file of ["proxy.mjs", "conversation-service.mjs", "rpc.mjs", "runtime.mjs", "gateway.mjs", "responses.mjs", "webp.mjs", "webp-codec.wasm", "official-assets.mjs", "extensions.mjs", "page-api.mjs", "ext-backend.mjs", "ext-backend-runner.mjs", "plugins.mjs", "connectors.mjs", "projects.mjs", "memory.mjs", "magpie-artifacts.mjs", "session-handoff.mjs", "skills.mjs", "artifacts.mjs", "remote-bridge.mjs", "remote-ui.html", "scripts/dictation-cache.mjs", "scripts/patch-dictation-start.mjs"]) {
     fs.copyFileSync(path.join(here, file), path.join(root, "runtime", file));
   }
   fs.copyFileSync(
@@ -292,6 +292,63 @@ after(async () => {
   } finally {
     http.globalAgent.destroy();
     await closeServer(gateway);
+  }
+});
+
+test("managed startup retries a temporarily locked ready file before any client connects", async () => {
+  const hook = path.join(root, "lock-ready.cjs");
+  fs.writeFileSync(hook, `
+    const fs = require('node:fs');
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      if (to === process.env.CLAUDE_LOCAL_READY_FILE) {
+        fs.renameSync = rename;
+        throw Object.assign(new Error('sharing violation'), { code: 'EPERM' });
+      }
+      return rename(from, to);
+    };
+  `);
+  const instance = await start({ NODE_OPTIONS: `--require=${JSON.stringify(hook)}` });
+  try {
+    const health = await request(instance, "/__codex_claude_local/health");
+    assert.equal(health.json.instanceId, instance.instanceId);
+    assert.match(instance.output(), /EPERM/);
+    assert.doesNotMatch(instance.output(), /test-local-gateway-token/);
+  } finally {
+    await stop(instance);
+  }
+});
+
+test("installed templates skip cache enumeration while explicit recordings retain cached translations", async () => {
+  const runtimeDir = path.join(root, "cache-test-runtime");
+  fs.cpSync(path.join(root, "runtime"), runtimeDir, { recursive: true });
+  fs.writeFileSync(path.join(runtimeDir, "mock", ".codex-plus-template"), "");
+  const cache = path.join(runtimeDir, ".cache");
+  fs.mkdirSync(cache, { recursive: true });
+  fs.writeFileSync(path.join(cache, "locale.json"), JSON.stringify({ url: "claude.ai/i18n/s/zh-Hans.json?v=1", status: 200 }));
+  fs.writeFileSync(path.join(cache, "locale"), JSON.stringify({ message: "recorded" }));
+  const hook = path.join(root, "track-cache.cjs");
+  fs.writeFileSync(hook, `
+    const fs = require('node:fs');
+    const list = fs.readdirSync;
+    fs.readdirSync = (dir, ...args) => {
+      if (require('node:path').basename(dir) === '.cache') fs.writeFileSync(dir + '.scanned', '1');
+      return list(dir, ...args);
+    };
+  `);
+  for (const explicit of [false, true]) {
+    const instance = await start({
+      NODE_OPTIONS: `--require=${JSON.stringify(hook)}`,
+      CLAUDE_LOCAL_CACHE_DIR: cache,
+      CLAUDE_LOCAL_RECORDED_DIR: explicit ? runtimeDir : "",
+    }, runtimeDir);
+    try {
+      assert.equal(fs.existsSync(`${cache}.scanned`), explicit);
+      const catalog = await request(instance, "/i18n/s/zh-Hans.json", { host: "claude.ai" });
+      assert.equal(catalog.json.message, explicit ? "recorded" : "translated");
+    } finally {
+      await stop(instance);
+    }
   }
 });
 
@@ -968,6 +1025,24 @@ async function waitFor(check, message) {
   }
   assert.fail(message);
 }
+
+test("invalid CONNECT ports fail only that request and leave the managed proxy reachable", async () => {
+  const instance = await start();
+  try {
+    for (const target of ["localhost:65536", "localhost:bad", "localhost:0"]) {
+      const connect = http.request({ host: "127.0.0.1", port: instance.port, method: "CONNECT", path: target });
+      connect.end();
+      const [response, socket] = await once(connect, "connect");
+      socket.destroy();
+      assert.equal(response.statusCode, 400);
+    }
+    const invalid = await request(instance, "/", { host: "claude.ai", extraHeaders: { host: "claude.ai:bad" } });
+    assert.equal(invalid.status, 400);
+    assert.equal((await request(instance, "/__codex_claude_local/health")).status, 200);
+  } finally {
+    await stop(instance);
+  }
+});
 
 test("pass-through tunnels close both sides and never leave upstream sockets behind", async () => {
   // Claude 的非 claude 域名都经这里直通；之前 Claude 一侧 RST 断开时上游连接一直留着，越积越多。

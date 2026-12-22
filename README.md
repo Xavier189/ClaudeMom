@@ -53,6 +53,14 @@ ClaudeMom 是一种**新的接入方式**：在本机把你的 API Key **变成�
 3. 添加上游（或从 cc-switch 导入），选默认模型
 4. 点「启动 Claude」，进去就是登录版界面
 
+#### 本地服务启动超时或提前退出
+
+点报错旁的「打开日志目录」，查看 `proxy.log` 最后几行。每次启动本地服务都会重写这份日志，请在重试前保存需要的内容。
+
+- macOS 可在访达按 `⌘⇧G`，输入 `~/.claude-mom/claude-local`。
+- 如果设置过 `CLAUDE_MOM_STATE_DIR`，日志在该目录的 `claude-local` 子目录。宿主的启动和自动接管记录在上一级的 `claude-mom.log`。
+
+`readiness write failed` 表示写入就绪文件时遇到错误。短暂占用会自动重试，若仍失败，请检查目录写入权限及文件占用情况。若提示 `127.0.0.1` 健康检查失败，请检查安全软件是否拦截了 Node.js 的本机连接。反馈问题时请附上报错和最近几行启动日志，隐去用户名、密钥和私人路径，避免上传整个数据目录。
 ### 上游协议
 
 在上游的「接口协议」中选择对应格式；已有配置默认使用 Anthropic Messages。
@@ -63,6 +71,8 @@ ClaudeMom 是一种**新的接入方式**：在本机把你的 API Key **变成�
 | OpenAI Responses | `https://api.example.com` 或 `https://api.example.com/v1` | `https://api.example.com/v1/responses` |
 
 OpenAI Responses 在本机转换文本、图片、PDF、函数工具调用和流式回复，无需额外的协议转换代理。模型填写上游实际接受的模型 ID。导入 cc-switch 的 Claude Desktop Responses 配置时，会把 Claude 模型别名换成路由对应的实际模型；导入 Codex 配置时，读取当前供应商的地址、API Key 和模型。仅支持 API Key 配置，托管 OAuth 或官方账号登录条目会跳过。
+
+使用 Responses 时，消息和工具结果里的内嵌 WebP 截图会在本机转为 JPEG，兼容只接收 JPEG 或 PNG 的上游。已有会话重发历史消息或使用 `/compact` 时同样生效，无需改写历史文件。原图、预览和 Anthropic Messages 请求保持不变。
 
 Responses 适配暂不支持 Anthropic 托管工具、`tool_reference` 内容块或非空 `stop_sequences`，遇到这些请求会明确报错。OpenAI Chat Completions 和 Gemini 协议不在此次支持范围内。
 

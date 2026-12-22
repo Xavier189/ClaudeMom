@@ -69,6 +69,7 @@ pub fn run() {
             commands::claude_local_status,
             commands::claude_local_configure,
             commands::claude_local_action,
+            commands::claude_mom_open_log_folder,
             commands::claude_local_remote_info,
             commands::claude_local_extensions,
             commands::claude_local_extension_enable,

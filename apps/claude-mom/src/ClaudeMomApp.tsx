@@ -41,6 +41,7 @@ import {
   IMPORT_SOURCES,
   SOURCE_LABELS,
   WINDOW_PRESETS,
+  canRepairDictation,
   claudeState,
   compareVersions,
   configInputText,
@@ -53,6 +54,7 @@ import {
   isOk,
   localizedText,
   modelLabel,
+  needsDictationDownload,
   normalizeModels,
   profileProblem,
   reconcileStorageSelection,
@@ -79,7 +81,7 @@ import { qrSvgData } from "./qr";
 import { currentVersion } from "./updates";
 
 type Tab = "upstream" | "capabilities" | "extensions" | "settings";
-type Notice = { text: string; tone: "ok" | "error" } | null;
+type Notice = { text: string; tone: "ok" | "error"; launchFailed?: boolean } | null;
 type ClaudeAction = "launch" | "stop" | "trust" | "untrust" | "trust_machine" | "prepare" | "sync_sessions";
 
 const errorText = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause));
@@ -123,7 +125,7 @@ export function ClaudeMomApp() {
     setStatus(next);
   }, []);
   useEffect(() => {
-    if (!notice) return;
+    if (!notice || notice.launchFailed) return;
     const timer = setTimeout(() => setNotice(null), notice.tone === "error" ? 12000 : 5000);
     return () => clearTimeout(timer);
   }, [notice]);
@@ -264,8 +266,23 @@ export function ClaudeMomApp() {
     run(action, async () => {
       const result = await invoke<CommandResult<ClaudeStatus>>("claude_local_action", { action });
       if (isOk(result) || Boolean(result.config)) applyStatus(result);
-      say(result.message, isOk(result) ? "ok" : "error");
+      if (action === "launch" && !isOk(result)) {
+        setNotice({ text: result.message, tone: "error", launchFailed: true });
+      } else if (action === "prepare" && isOk(result) && canRepairDictation(result)) {
+        say("听写兼容资源仍未就绪，请检查网络后重新准备。", "error");
+      } else {
+        say(result.message, isOk(result) ? "ok" : "error");
+      }
     });
+
+  const openLogFolder = async () => {
+    try {
+      const result = await invoke<CommandResult<object>>("claude_mom_open_log_folder");
+      if (!isOk(result)) say(result.message, "error");
+    } catch (cause) {
+      say(errorText(cause), "error");
+    }
+  };
 
   const configure = async (patch: Partial<ClaudeConfig>): Promise<boolean> => {
     const ok = await run("configure", async () => {
@@ -554,6 +571,16 @@ export function ClaudeMomApp() {
             {status?.warning && !steps.length ? (
               <div className="cm-banner">
                 <span>{status.warning}</span>
+                {canRepairDictation(status) ? (
+                  <button className="cm-btn cm-btn-small" disabled={busy !== null} onClick={() => void claudeAction("prepare")} type="button">
+                    <RefreshCw className={busy === "prepare" ? "cm-spin" : undefined} />重新准备听写资源
+                  </button>
+                ) : null}
+                {needsDictationDownload(status) && !status.config.threePMode ? (
+                  <button className="cm-btn cm-btn-small" disabled={busy !== null} onClick={() => setTab("capabilities")} type="button">
+                    <Download />去下载语音模型
+                  </button>
+                ) : null}
               </div>
             ) : null}
           </div>
@@ -619,7 +646,7 @@ export function ClaudeMomApp() {
           </section>
         )}
 
-        <footer className="cm-status">
+        <footer className="cm-status" data-launch-error={notice?.launchFailed}>
           <span className="cm-status-port">
             <span className="cm-status-port-dot" data-on={Boolean(status?.port)} />
             {status?.port ? `本地服务 · 127.0.0.1:${status.port}` : "本地服务未运行"}
@@ -628,6 +655,7 @@ export function ClaudeMomApp() {
           {notice ? (
             <span className="cm-notice" data-tone={notice.tone} role={notice.tone === "error" ? "alert" : "status"}>
               <span>{notice.text}</span>
+              {notice.launchFailed ? <button type="button" onClick={openLogFolder}>打开日志目录</button> : null}
               <button aria-label="关闭提示" onClick={() => setNotice(null)} type="button"><X /></button>
             </span>
           ) : null}
@@ -1760,7 +1788,7 @@ function VoiceModel({ onReady }: { onReady: () => void }) {
   }, [downloading, refresh]);
   const download = async () => {
     setError(null);
-    setState((current) => ({ ...(current ?? { modelReady: false }), phase: "downloading", completedBytes: 0 }));
+    setState((current) => ({ ...(current ?? { modelReady: false }), phase: "downloading", completedBytes: 0, message: undefined }));
     try {
       const result = await invoke<CommandResult<ModelState>>("download_dictation_local_model");
       if (!isOk(result)) setError(result.message);
@@ -1771,15 +1799,17 @@ function VoiceModel({ onReady }: { onReady: () => void }) {
   };
   if (!state) return null;
   const percent = state.totalBytes ? Math.min(100, Math.round(((state.completedBytes ?? 0) / state.totalBytes) * 100)) : 0;
+  const failed = state.phase === "failed";
+  const message = error ?? state.message;
   return (
     <div className="cm-voice-model">
       <span className="cm-field-hint">
-        {state.modelReady ? "本地语音模型（SenseVoice）已就绪。" : downloading ? `正在下载 SenseVoice 模型… ${percent}%` : "需要先下载本地 SenseVoice 语音模型（约 230MB）。"}
-        {error ? ` ${error}` : ""}
+        {state.modelReady ? "本地语音模型（SenseVoice）已就绪。" : downloading ? `正在下载 SenseVoice 模型… ${percent}%` : "需要下载本地 SenseVoice 语音模型（约 230MB），中断后可重新下载。"}
+        {message ? ` ${message}` : ""}
       </span>
       {!state.modelReady && !downloading ? (
         <button className="cm-btn cm-btn-small cm-btn-primary" onClick={() => void download()} type="button">
-          <Download />下载模型
+          <Download />{failed ? "重试下载" : "下载模型"}
         </button>
       ) : null}
       {downloading ? <Loader2 className="cm-spin" /> : null}

@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { cacheMetadata, cleanupTemporaryFiles, readMeta, writeAsset } from "./dictation-cache.mjs";
 
 const here = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const assetUrl = "https://assets-proxy.anthropic.com/claude-ai/v2/assets/v1/c342ae4ef-ROR3Yba4.js";
@@ -27,20 +28,7 @@ function occurrences(text, value) {
 }
 
 export function patchDictationBundle(input) {
-  const source = Buffer.isBuffer(input) ? input.toString("utf8") : String(input);
-  validateTargetBundle(source);
-
-  const oldCount = occurrences(source, oldTimeout);
-  const previousCount = occurrences(source, previousMockTimeout);
-  const patchedCount = occurrences(source, mockTimeout);
-  if (oldCount === 1 && previousCount === 0 && patchedCount === 0) {
-    return Buffer.from(source.replace(oldTimeout, mockTimeout), "utf8");
-  }
-  if (oldCount === 0 && previousCount === 1 && patchedCount === 0) {
-    return Buffer.from(source.replace(previousMockTimeout, mockTimeout), "utf8");
-  }
-  if (oldCount === 0 && previousCount === 0 && patchedCount === 1) return Buffer.from(source, "utf8");
-  throw new Error("Cached dictation asset has an unexpected drain timeout");
+  return patchState(input).patched;
 }
 
 function validateTargetBundle(source) {
@@ -50,6 +38,22 @@ function validateTargetBundle(source) {
     && source.includes("A=6e4")
     && source.includes('i==="TranscriptEndpoint"');
   if (!isTarget) throw new Error("Cached dictation asset does not match the expected client contract");
+}
+
+function patchState(input) {
+  const source = Buffer.isBuffer(input) ? input.toString("utf8") : String(input);
+  validateTargetBundle(source);
+  const versions = [oldTimeout, previousMockTimeout, mockTimeout];
+  if (versions.reduce((sum, token) => sum + occurrences(source, token), 0) !== 1) {
+    throw new Error("Cached dictation asset has an unexpected drain timeout");
+  }
+  const token = versions.find((value) => source.includes(value));
+  return {
+    kind: token === oldTimeout ? "original" : token === previousMockTimeout ? "previous" : "patched",
+    body: Buffer.from(source),
+    original: Buffer.from(source.replace(token, oldTimeout)),
+    patched: Buffer.from(source.replace(token, mockTimeout)),
+  };
 }
 
 export function extractElectronCacheAsset(entry, expectedUrl = assetUrl) {
@@ -96,21 +100,6 @@ function cachePaths(cacheDir) {
   };
 }
 
-function readMeta(metaPath) {
-  try {
-    return JSON.parse(fs.readFileSync(metaPath, "utf8"));
-  } catch {
-    return null;
-  }
-}
-
-function validateMeta(meta) {
-  return meta?.status === 200
-    && meta.url === assetKey
-    && typeof meta.headers?.["content-type"] === "string"
-    && !meta.headers?.["content-encoding"];
-}
-
 function fileHeaderContainsUrl(filePath, urlBuf, probeBuf) {
   let fd;
   try {
@@ -129,16 +118,27 @@ function fileHeaderContainsUrl(filePath, urlBuf, probeBuf) {
 function locateElectronAsset(cacheDir, expectedUrl = assetUrl) {
   if (!fs.existsSync(cacheDir)) return null;
   const matches = [];
+  let entries;
+  try {
+    entries = fs.readdirSync(cacheDir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
   const urlBuf = Buffer.from(expectedUrl, "utf8");
   // Simple Cache 条目的 URL 键紧跟在 24 字节文件头之后：先探测头部再决定是否整文件读入，避免把数百 MB 缓存全读进内存。
   const probeBuf = Buffer.allocUnsafe(Math.max(1024, urlBuf.length + 256));
-  for (const entry of fs.readdirSync(cacheDir, { withFileTypes: true })) {
+  for (const entry of entries) {
     if (!entry.isFile() || !entry.name.endsWith("_0")) continue;
     const filePath = path.join(cacheDir, entry.name);
     if (!fileHeaderContainsUrl(filePath, urlBuf, probeBuf)) continue;
-    const bytes = fs.readFileSync(filePath);
-    if (!bytes.includes(urlBuf)) continue;
-    matches.push(extractElectronCacheAsset(bytes, expectedUrl));
+    try {
+      const bytes = fs.readFileSync(filePath);
+      if (!bytes.includes(urlBuf)) continue;
+      matches.push(extractElectronCacheAsset(bytes, expectedUrl));
+    } catch {
+      // A partially written or incompatible Electron cache entry should not block
+      // the download fallback; another valid entry or the network can supply it.
+    }
   }
   if (matches.length === 0) return null;
   const first = matches[0];
@@ -146,22 +146,6 @@ function locateElectronAsset(cacheDir, expectedUrl = assetUrl) {
     throw new Error("Multiple different versions of the dictation asset are cached");
   }
   return first;
-}
-
-function cacheMetadata(body) {
-  return {
-    status: 200,
-    headers: {
-      "content-type": "text/javascript; charset=utf-8",
-      "content-length": String(body.length),
-      "cache-control": "no-store",
-    },
-    url: assetKey,
-  };
-}
-
-function writeMetadata(filePath, metadata) {
-  fs.writeFileSync(filePath, `${JSON.stringify(metadata)}\n`, { mode: 0o600 });
 }
 
 async function downloadAsset(fetchAsset) {
@@ -208,100 +192,48 @@ async function downloadAsset(fetchAsset) {
   };
 }
 
+function readCachedAsset(bodyPath, metaPath, backup = false) {
+  let state;
+  try {
+    state = patchState(fs.readFileSync(bodyPath));
+  } catch {
+    return null;
+  }
+  if (backup && state.kind !== "original") return null;
+  const meta = readMeta(metaPath, assetKey, state.body);
+  return { ...state, meta: meta ?? cacheMetadata(assetKey, state.original), metaValid: Boolean(meta) };
+}
+
+async function loadOriginalAsset({ electronCacheDir, fetchAsset }) {
+  const cached = locateElectronAsset(electronCacheDir);
+  const source = cached ? { body: cached, meta: cacheMetadata(assetKey, cached) } : await downloadAsset(fetchAsset);
+  return { ...patchState(source.body), meta: source.meta };
+}
+
 export async function applyPatch({
   cacheDir = path.join(here, ".cache"),
   electronCacheDir = electronCacheDefault,
   fetchAsset = fetch,
 } = {}) {
   const paths = cachePaths(cacheDir);
-
-  let originalBody;
-  let originalMeta;
-  let upgradingPreviousPatch = false;
-  const existingMeta = readMeta(paths.metaPath);
-  if (fs.existsSync(paths.bodyPath) && existingMeta) {
-    if (!validateMeta(existingMeta)) throw new Error("Local asset cache metadata does not match the target URL");
-    const currentBody = fs.readFileSync(paths.bodyPath);
-    const currentText = currentBody.toString("utf8");
-    if (occurrences(currentText, mockTimeout) === 1 && occurrences(currentText, oldTimeout) === 0) {
-      if (!fs.existsSync(paths.backupBodyPath) || !fs.existsSync(paths.backupMetaPath)) {
-        throw new Error("Patched asset has no reversible original backup");
-      }
-      const savedBody = fs.readFileSync(paths.backupBodyPath);
-      const savedMeta = readMeta(paths.backupMetaPath);
-      if (!validateMeta(savedMeta) || occurrences(savedBody.toString("utf8"), oldTimeout) !== 1) {
-        throw new Error("Existing asset backup is invalid");
-      }
-      patchDictationBundle(savedBody);
-      return "already-patched";
-    }
-    if (occurrences(currentText, previousMockTimeout) === 1 && occurrences(currentText, oldTimeout) === 0) {
-      validateTargetBundle(currentText);
-      upgradingPreviousPatch = true;
-      if (fs.existsSync(paths.backupBodyPath) && fs.existsSync(paths.backupMetaPath)) {
-        originalBody = fs.readFileSync(paths.backupBodyPath);
-        originalMeta = readMeta(paths.backupMetaPath);
-        if (!validateMeta(originalMeta) || occurrences(originalBody.toString("utf8"), oldTimeout) !== 1) {
-          throw new Error("Existing asset backup is invalid");
-        }
-        patchDictationBundle(originalBody);
-      } else {
-        originalBody = Buffer.from(currentText.replace(previousMockTimeout, oldTimeout), "utf8");
-        originalMeta = existingMeta;
-      }
-    } else {
-      originalBody = currentBody;
-      originalMeta = existingMeta;
-    }
-  } else {
-    if (fs.existsSync(paths.bodyPath) || fs.existsSync(paths.metaPath)) {
-      throw new Error("Local asset cache is incomplete");
-    }
-    const cached = locateElectronAsset(electronCacheDir);
-    if (cached) {
-      originalBody = cached;
-      originalMeta = cacheMetadata(originalBody);
-    } else {
-      ({ body: originalBody, meta: originalMeta } = await downloadAsset(fetchAsset));
-    }
+  const local = readCachedAsset(paths.bodyPath, paths.metaPath);
+  const backup = readCachedAsset(paths.backupBodyPath, paths.backupMetaPath, true);
+  const { original, patched, meta } = backup ?? local ?? await loadOriginalAsset({ electronCacheDir, fetchAsset });
+  cleanupTemporaryFiles(paths.bodyPath);
+  cleanupTemporaryFiles(paths.backupBodyPath);
+  if (!backup?.metaValid) writeAsset(paths.backupBodyPath, paths.backupMetaPath, { body: original, meta });
+  if (!local?.metaValid || !local.body.equals(patched)) {
+    writeAsset(paths.bodyPath, paths.metaPath, { body: patched, meta });
   }
-
-  const patchedBody = patchDictationBundle(originalBody);
-  fs.mkdirSync(cacheDir, { recursive: true });
-  fs.mkdirSync(paths.backupDir, { recursive: true, mode: 0o700 });
-  if (fs.existsSync(paths.backupBodyPath) || fs.existsSync(paths.backupMetaPath)) {
-    if (!fs.existsSync(paths.backupBodyPath) || !fs.existsSync(paths.backupMetaPath)) {
-      throw new Error("Local asset backup is incomplete");
-    }
-    const savedBody = fs.readFileSync(paths.backupBodyPath);
-    const savedMeta = readMeta(paths.backupMetaPath);
-    if (!savedBody.equals(originalBody) || !validateMeta(savedMeta)) {
-      throw new Error("Existing asset backup does not match the original cache entry");
-    }
-  } else {
-    fs.writeFileSync(paths.backupBodyPath, originalBody, { mode: 0o600 });
-    writeMetadata(paths.backupMetaPath, originalMeta);
-  }
-
-  fs.writeFileSync(paths.bodyPath, patchedBody, { mode: 0o600 });
-  writeMetadata(paths.metaPath, originalMeta);
-  return upgradingPreviousPatch ? "updated" : "patched";
+  if (local?.kind === "previous") return "updated";
+  return local?.body.equals(patched) ? "already-patched" : "patched";
 }
 
 export function restorePatch({ cacheDir = path.join(here, ".cache") } = {}) {
   const paths = cachePaths(cacheDir);
-  if (!fs.existsSync(paths.backupBodyPath) || !fs.existsSync(paths.backupMetaPath)) {
-    throw new Error("No reversible dictation asset backup exists");
-  }
-  const body = fs.readFileSync(paths.backupBodyPath);
-  const meta = readMeta(paths.backupMetaPath);
-  if (!validateMeta(meta)) throw new Error("Saved asset backup metadata does not match the target URL");
-  patchDictationBundle(body);
-  if (occurrences(body.toString("utf8"), oldTimeout) !== 1) {
-    throw new Error("Saved asset backup is not the expected unpatched version");
-  }
-  fs.writeFileSync(paths.bodyPath, body, { mode: 0o600 });
-  writeMetadata(paths.metaPath, meta);
+  const backup = readCachedAsset(paths.backupBodyPath, paths.backupMetaPath, true);
+  if (!backup) throw new Error("No reversible dictation asset backup exists");
+  writeAsset(paths.bodyPath, paths.metaPath, backup);
   return "restored";
 }
 
