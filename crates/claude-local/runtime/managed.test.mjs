@@ -3920,8 +3920,9 @@ test("managed proxy serves Design System endpoints, org code_artifacts, and /v1/
 
   const instances = await request(service, `/api/frame/types/${DS_SLUG}/instances?org=local`, { host: "claude.ai" });
   assert.equal(instances.status, 200);
-  assert.equal(instances.json.default, dsId);
-  assert.ok(instances.json.instances.some((row) => row.slug === dsId && row.is_default === true));
+  assert.equal(instances.json.default.effective, dsId);
+  assert.equal(instances.json.default.scope, "org");
+  assert.ok(instances.json.instances.some((row) => row.slug === dsId && row.default === "org" && row.is_default === true));
 
   // 2. 管理页 /api/organizations/:org/code_artifacts 返回设计系统并支持删除
   const codeArtifacts = await request(service, `/api/organizations/local/code_artifacts?type=${DS_SLUG}`, { host: "claude.ai" });

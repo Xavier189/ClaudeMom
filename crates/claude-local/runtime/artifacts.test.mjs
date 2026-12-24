@@ -194,11 +194,15 @@ test("createFrameAssets loads runtime, manifest fallback, type app, and shell di
     const { id } = svc.artifacts.createArtifact("design", "Asar Design");
     svc.artifacts.publishVersion(id, [{ path: "project/index.html", content: "<h1>Hi</h1>" }]);
 
-    // frameDocument 在没有录制 frame-runtime/ 目录时也能直接装配完整文档
+    // frameDocument 在没有录制 frame-runtime/ 目录时也能直接装配完整文档，且 ver 与最新版本 v2 对齐
     const doc = svc.artifacts.frameDocument(id);
     assert.equal(doc.kind, "authed");
-    assert.equal(doc.ver, "local-design");
+    assert.equal(doc.ver, "v2");
     assert.equal(doc.contract, "0.2.47");
+    assert.equal(doc.type.slug, "bcd2878f-a88d-4094-a616-8e39d8a5fd8a");
+    assert.equal(doc.type.current, "local-design");
+    assert.equal(doc.readback.contract, "0.2.47");
+    assert.equal(doc.readback.type.current, "local-design");
     assert.ok(doc.files.some((f) => f.path === "index.html"));
     assert.ok(doc.files.some((f) => f.path === "project/index.html"));
 
@@ -353,13 +357,19 @@ test("Design System lifecycle: create, instances, org/user defaults, pins, viewe
   assert.equal(defaultsRes.json.defaults[0].artifact.tagged_id, `cart_${ds1}`);
   assert.equal(defaultsRes.json.pins.length, 1);
 
-  // /api/frame/types/<ds>/instances 默认项排在首位且带完整状态
+  // /api/frame/types/<ds>/instances 默认项排在首位且符合官方 default 对象与行级 default 协议
   const inst1 = await callApi("GET", `/api/frame/types/${DS_SLUG}/instances?org=local`);
   assert.equal(inst1.status, 200);
   assert.equal(inst1.json.instances.length, 2);
-  assert.equal(inst1.json.default, ds1);
+  assert.equal(inst1.json.default.effective, ds1);
+  assert.equal(inst1.json.default.scope, "org");
+  assert.equal(inst1.json.default.org, ds1);
+  assert.equal(inst1.json.default.user, null);
+  assert.equal(inst1.json.default.user_none, false);
   assert.equal(inst1.json.org_default, ds1);
   assert.equal(inst1.json.instances[0].slug, ds1);
+  assert.equal(inst1.json.instances[0].default, "org");
+  assert.equal(inst1.json.instances[0].pinned, true);
   assert.equal(inst1.json.instances[0].is_default, true);
   assert.equal(inst1.json.instances[0].is_org_default, true);
 
@@ -367,8 +377,10 @@ test("Design System lifecycle: create, instances, org/user defaults, pins, viewe
   const setUser = await callApi("PUT", `/api/frame/types/${DS_SLUG}/default/user?org=local`, { artifact_slug: ds2 });
   assert.equal(setUser.status, 200);
   const inst2 = await callApi("GET", `/api/frame/types/${DS_SLUG}/instances?org=local`);
-  assert.equal(inst2.json.default, ds2);
+  assert.equal(inst2.json.default.effective, ds2);
+  assert.equal(inst2.json.default.scope, "user");
   assert.equal(inst2.json.instances[0].slug, ds2);
+  assert.equal(inst2.json.instances[0].default, "user");
   assert.equal(inst2.json.instances[0].is_user_default, true);
 
   // 用户显式选择 "none" 关闭组织默认：MCP list_design_systems 应返回 note 且无默认项
@@ -795,10 +807,87 @@ test("frameDocument mints assetToken + capability tokens, injects __FRAME_PREAMB
   assert.ok(opts.json.menu.items.some((i) => i.title === "Design" && i.on_open?.create_artifact?.type));
   const typeDetail = await callApi("GET", "/api/frame/types/bcd2878f-a88d-4094-a616-8e39d8a5fd8a");
   assert.equal(typeDetail.status, 200);
+  assert.deepEqual(typeDetail.json.listings, [{ scope: "anthropic", tier: "core" }]);
+  assert.equal(typeDetail.json.release.version, "local-design");
   assert.match(typeDetail.json.instructions, /Design Guide/);
   const typeSkill = await callApi("GET", "/api/frame/types/bcd2878f-a88d-4094-a616-8e39d8a5fd8a/files/SKILL.md");
   assert.equal(typeSkill.status, 200);
-  assert.match(typeSkill.text, /Design Guide/);
+  assert.equal(typeSkill.json.path, "SKILL.md");
+  assert.match(typeSkill.json.text, /Design Guide/);
+  assert.equal(typeSkill.json.truncated, false);
+
+  // 1b) GET /api/frame/types carries anthropic/core listings & supports ?scopes= and ?q=
+  const typesFiltered = await callApi("GET", "/api/frame/types?scopes=anthropic&q=design");
+  assert.equal(typesFiltered.status, 200);
+  assert.ok(typesFiltered.json.types.length >= 2);
+  assert.ok(typesFiltered.json.types.every((t) => t.listings?.[0]?.scope === "anthropic" && t.listings?.[0]?.tier === "core"));
+
+  // 1c) POST /api/frame/types/:slug/create returns full typeLock + manifest + idempotency replay
+  const createdDesign = await callApi("POST", "/api/frame/types/bcd2878f-a88d-4094-a616-8e39d8a5fd8a/create?idempotency_key=idem-1", {
+    target_type_version: null,
+    title: "Created From Code",
+    session_id: "sess-design-1",
+  });
+  assert.equal(createdDesign.status, 200);
+  assert.equal(createdDesign.json.version, "v1");
+  assert.equal(createdDesign.json.contract, "0.2.47");
+  assert.equal(createdDesign.json.type.slug, "bcd2878f-a88d-4094-a616-8e39d8a5fd8a");
+  assert.equal(createdDesign.json.type.current, "local-design");
+  assert.equal(createdDesign.json.type.latest, "local-design");
+  assert.ok(createdDesign.json.manifest["SKILL.md"]?.src?.slug);
+  const replayedDesign = await callApi("POST", "/api/frame/types/bcd2878f-a88d-4094-a616-8e39d8a5fd8a/create?idempotency_key=idem-1", {
+    target_type_version: null,
+    title: "Created From Code",
+  });
+  assert.equal(replayedDesign.status, 200);
+  assert.equal(replayedDesign.json.slug, createdDesign.json.slug);
+  assert.equal(replayedDesign.json.replayed, true);
+
+  // GET /api/frame/read/:id on typed artifact includes contract, capabilities, and typeLock (`type.current`)
+  const typedReadBack = await callApi("GET", `/api/frame/read/${createdDesign.json.slug}`);
+  assert.equal(typedReadBack.status, 200);
+  assert.equal(typedReadBack.json.contract, "0.2.47");
+  assert.equal(typedReadBack.json.typeInstance, true);
+  assert.equal(typedReadBack.json.type.slug, "bcd2878f-a88d-4094-a616-8e39d8a5fd8a");
+  assert.equal(typedReadBack.json.type.current, "local-design");
+
+  // Blank Design artifact: Claude Code (`?__frame_t=`) sees NO phantom project/ files (prevents first-publish unread conflict),
+  // while browser viewer (cookie auth, no query token) still receives deterministic blank canvas fallback.
+  const blankCodeFiles = await askHost(`${createdDesign.json.slug}.frame.claudeusercontent.com`, "/_f/v1/_files.json?__frame_t=tok123");
+  assert.equal(blankCodeFiles.status, 200);
+  assert.equal(blankCodeFiles.json.files["project/canvas.json"], undefined);
+  const blankBrowser1 = await askHost(`${createdDesign.json.slug}.claudeusercontent.com`, "/_f/v1/_files.json");
+  const blankBrowser2 = await askHost(`${createdDesign.json.slug}.claudeusercontent.com`, "/_f/v1/_files.json");
+  assert.equal(blankBrowser1.status, 200);
+  assert.ok(blankBrowser1.json.files["project/canvas.json"]);
+  assert.equal(
+    blankBrowser1.json.files["project/canvas.json"].sha256,
+    blankBrowser2.json.files["project/canvas.json"].sha256,
+    "blankCanvas sha256 must be deterministic across reads",
+  );
+
+  // Publish JSON + binary PNG (implicit base64 without encoding field) to typed artifact
+  const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const typedDeploy = await callApi("POST", "/api/frame/deploy/direct", {
+    slug: createdDesign.json.slug,
+    mode: "patch",
+    manifest: {
+      "project/canvas.json": { content: '{"v":3}', contentType: "application/json" },
+      "project/logo.png": { content: pngBytes.toString("base64"), contentType: "image/png" },
+    },
+  });
+  assert.equal(typedDeploy.status, 200);
+  assert.equal(typedDeploy.json.version, "v2");
+  assert.equal(typedDeploy.json.typeInstance, true);
+  assert.equal(typedDeploy.json.seq, 2);
+  const typedFiles = await askHost(`${createdDesign.json.slug}.frame.claudeusercontent.com`, "/_f/v2/_files.json");
+  assert.equal(typedFiles.status, 200);
+  assert.equal(typedFiles.json.ver, "v2");
+  assert.equal(typedFiles.json.files["project/logo.png"].size, pngBytes.length);
+  assert.equal(typedFiles.json.files["project/logo.png"].contentType, "image/png");
+  const typedSrcCanvas = await askHost(`${createdDesign.json.slug}.frame.claudeusercontent.com`, "/_f/v2/_src/project/canvas.json");
+  assert.equal(typedSrcCanvas.status, 200);
+  assert.equal(typedSrcCanvas.text, '{"v":3}');
 
   // 2) Built-in type slug readable via GET /api/frame/:typeSlug & frame host (for Claude Code `read` on type_url)
   const typeDoc = await callApi("GET", "/api/frame/bcd2878f-a88d-4094-a616-8e39d8a5fd8a");
@@ -876,7 +965,13 @@ test("frameDocument mints assetToken + capability tokens, injects __FRAME_PREAMB
   const readBack = await callApi("GET", `/api/frame/read/${appId}`);
   assert.equal(readBack.status, 200);
   assert.equal(readBack.json.typeInstance, false);
+  assert.equal(readBack.json.contract, "0.2.47");
+  assert.equal(readBack.json.type, null);
   assert.match(readBack.json.content, /From Code/);
+  const appSrcHtml = await askHost(`${appId}.frame.claudeusercontent.com`, `/_f/${deployed.json.ver}/_src/index.html`);
+  assert.equal(appSrcHtml.status, 200);
+  assert.doesNotMatch(appSrcHtml.text, /__FRAME_PREAMBLE/);
+  assert.match(appSrcHtml.text, /From Code/);
   const appCss = await askHost(`${appId}.frame.claudeusercontent.com`, `/_f/${deployed.json.ver}/theme.css`);
   assert.equal(appCss.status, 200);
   assert.equal(appCss.text, "body{background:#111}");
@@ -904,9 +999,11 @@ test("frameDocument mints assetToken + capability tokens, injects __FRAME_PREAMB
   const blobServed = await askHost(designHost, `/_blob/${blobUp.json.opaque_id}`);
   assert.equal(blobServed.status, 200);
   assert.equal(blobServed.text, "fake-png-bytes");
-  const blobList = await callApi("POST", `/api/frame/blob/${designId}/list`, {});
+  const blobList = await callApi("POST", `/api/frame/blob/${designId}/agent-list`, {});
   assert.equal(blobList.json.assets.length, 1);
-  const blobDel = await callApi("POST", `/api/frame/blob/${designId}/${blobUp.json.opaque_id}/delete`, {});
+  assert.equal(blobList.json.assets[0].opaque_id, blobUp.json.opaque_id);
+  assert.equal(blobList.json.usage.files, 1);
+  const blobDel = await callApi("POST", `/api/frame/blob/${designId}/${blobUp.json.opaque_id}/agent-delete`, {});
   assert.equal(blobDel.json.deleted, true);
 
   const commentPost = await callApi("POST", `/api/frame/comments/${designId}`, { body: "Looks great" });

@@ -237,17 +237,42 @@ function sha256(buffer) {
   return crypto.createHash("sha256").update(buffer).digest("hex");
 }
 
+function bareMime(ct) {
+  const raw = String(ct || "application/octet-stream").split(";")[0].trim().toLowerCase();
+  return /^[a-z0-9]{1,24}\/[a-z0-9.+-]{1,80}$/.test(raw) ? raw : "application/octet-stream";
+}
+
+function isTextContentType(ct) {
+  const base = bareMime(ct);
+  return (
+    base.startsWith("text/") ||
+    base === "application/json" ||
+    base === "application/javascript" ||
+    base === "application/xml" ||
+    base === "image/svg+xml" ||
+    base.endsWith("+json") ||
+    base.endsWith("+xml")
+  );
+}
+
+function resolveUploadEncoding(explicitEncoding, contentType, hasBytesField = false) {
+  if (explicitEncoding === "base64" || hasBytesField) return "base64";
+  if (explicitEncoding === "utf8" || explicitEncoding === "utf-8") return "utf8";
+  if (contentType && !isTextContentType(contentType)) return "base64";
+  return "utf8";
+}
+
 function blankBoardHtml() {
   return '<!doctype html>\n<html>\n<head><meta charset="utf-8"></head>\n<body>\n<x-dc>\n  <helmet><style>html, body { margin: 0; height: 100%; } body { background: #ffffff; }</style></helmet>\n  <section class="stage" style="width:100%;height:100vh"></section>\n</x-dc>\n</body>\n</html>\n';
 }
 
-function blankCanvas(title) {
+function blankCanvas(title, createdAt) {
   const board = "Artboard-1.dc.html";
   return {
     v: 3,
     attachments: {},
     boards: { [board]: { h: 600, title: "Artboard 1", w: 800, x: 0, y: 0 } },
-    createdOnFiles: { at: new Date().toISOString(), v: 1 },
+    createdOnFiles: { at: createdAt || "2026-01-01T00:00:00.000Z", v: 1 },
     designSystems: [],
     launch: {},
     notes: {},
@@ -724,7 +749,7 @@ export function createArtifactService({
   }
 
   /** 新建一个空作品，返回 uuid。 */
-  function createArtifact(typeSlug, title = "") {
+  function createArtifact(typeSlug, title = "", extraMeta = {}) {
     const type = typeBySlug(typeSlug);
     const id = crypto.randomUUID();
     const dir = dirOf(id);
@@ -735,6 +760,7 @@ export function createArtifactService({
       title: String(title || typeOf(type).title),
       createdTitle: String(title || typeOf(type).title),
       createdBySessionId: "",
+      ...extraMeta,
     });
     writeJson(path.join(dir, "artifact.json"), {
       format: 1,
@@ -1033,11 +1059,19 @@ export function createArtifactService({
     return { ok: true, pin_removed: pinRemoved, default_cleared: defaultCleared };
   }
 
-  /** 某类型的全部实例及默认项/置顶状态（用于底部设计系统选择器与 list_design_systems）。 */
+  /** 某类型的全部实例及默认项/置顶状态（用于底部设计系统选择器、Claude Code list(type) 与 list_design_systems）。 */
   function listTypeInstances(typeSlugOrName, { limit = 200, search = "" } = {}) {
     const typeName = typeBySlug(typeSlugOrName, null);
     if (!typeName) {
-      return { instances: [], default: null, org_default: null, user_default: null, defaults: null, pins: [], user_declined_default: false };
+      return {
+        instances: [],
+        default: { effective: null, scope: null, org: null, user: null, user_none: false },
+        org_default: null,
+        user_default: null,
+        defaults: null,
+        pins: [],
+        user_declined_default: false,
+      };
     }
     const type = typeOf(typeName);
     const state = readTypeDefaultsState();
@@ -1053,33 +1087,49 @@ export function createArtifactService({
         .filter(Boolean),
     );
     const effectiveDefaultId = userDefaultId || (!userDeclined ? orgDefaultId : null);
+    const effectiveScope = userDefaultId ? "user" : (!userDeclined && orgDefaultId ? "org" : null);
     const needle = String(search || "").trim().toLowerCase();
     let rows = listArtifacts().filter((row) => row.type_slug.toLowerCase() === type.slug.toLowerCase());
     if (needle) rows = rows.filter((row) => String(row.title || "").toLowerCase().includes(needle));
-    const instances = rows.map((row) => ({
-      ...row,
-      slug: row.id,
-      name: row.title,
-      url: row.open_url,
-      owner: { kind: "account", account_uuid: LOCAL_ACCOUNT.uuid, email_address: LOCAL_ACCOUNT.email },
-      read_mode: "org",
-      is_default: row.id === effectiveDefaultId,
-      is_org_default: row.id === orgDefaultId,
-      is_user_default: row.id === userDefaultId,
-      is_org_default_off: row.id === orgDefaultId && userDeclined,
-      pinned: pinSet.has(row.id),
-    }));
+    const instances = rows.map((row) => {
+      const isUserDefault = row.id === userDefaultId;
+      const isOrgDefault = row.id === orgDefaultId;
+      const isEffectiveDefault = row.id === effectiveDefaultId;
+      const rowDefaultScope = isUserDefault ? "user" : (isOrgDefault && !userDeclined ? "org" : undefined);
+      const isPinned = pinSet.has(row.id);
+      return {
+        ...row,
+        slug: row.id,
+        name: row.title,
+        url: row.open_url,
+        owner: { kind: "account", account_uuid: LOCAL_ACCOUNT.uuid, email_address: LOCAL_ACCOUNT.email },
+        audience: "owner",
+        read_mode: "org",
+        ...(rowDefaultScope ? { default: rowDefaultScope } : {}),
+        is_default: isEffectiveDefault,
+        is_org_default: isOrgDefault,
+        is_user_default: isUserDefault,
+        is_org_default_off: isOrgDefault && userDeclined,
+        ...(isPinned ? { pinned: true } : {}),
+      };
+    });
     instances.sort(
       (a, b) =>
         Number(b.is_default) - Number(a.is_default) ||
         Number(b.is_org_default) - Number(a.is_org_default) ||
-        Number(b.pinned) - Number(a.pinned) ||
+        Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) ||
         String(b.sort_time || "").localeCompare(String(a.sort_time || "")),
     );
     const capped = instances.slice(0, Math.min(Math.max(Number(limit) || 200, 1), 500));
     return {
       instances: capped,
-      default: effectiveDefaultId,
+      default: {
+        effective: effectiveDefaultId,
+        scope: effectiveScope,
+        org: orgDefaultId,
+        user: userDefaultId,
+        user_none: userDeclined,
+      },
       org_default: orgDefaultId,
       user_default: userDefaultId,
       defaults: { org: orgDefaultId, user: userDefaultId },
@@ -1172,8 +1222,7 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
     return { contract: null, version: null };
   }
 
-  function frameManifest(ver, id) {
-    const bareMime = (ct) => String(ct || "application/octet-stream").split(";")[0].trim() || "application/octet-stream";
+  function frameManifest(ver, id, { includeSyntheticBlank = true } = {}) {
     const meta = metaOf(id);
     if (meta.type === "html") {
       const { latest } = latestOf(id);
@@ -1182,11 +1231,13 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
         const { sha256: digest, size } = statBlob(id, entry);
         files[entry[0]] = { sha256: digest, size, contentType: bareMime(entry[2] || mimeOf(entry[0])) };
       }
-      return { ver: latest?.ver || ver, files };
+      return { ver: ver || latest?.ver || "v1", files };
     }
-    const diskFile = safeDiskPath(frameRoot, `runtime/${ver}/_files.json`);
-    let manifest = diskFile ? readJson(diskFile, null) : null;
     const typeName = normalizedTypeName(meta);
+    const runtimeVer = runtimeVersion(typeName);
+    const diskFile = safeDiskPath(frameRoot, `runtime/${runtimeVer}/_files.json`) ||
+      safeDiskPath(frameRoot, `runtime/${ver}/_files.json`);
+    let manifest = diskFile ? readJson(diskFile, null) : null;
     if (!manifest || typeof manifest !== "object") {
       const asarFiles = frameAssets?.listTypeFiles?.(typeName) || [];
       if (asarFiles.length) {
@@ -1207,17 +1258,21 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
           },
         };
       } else {
-        return null;
+        manifest = { ver, files: {} };
       }
     }
-    if (!manifest.ver) manifest.ver = ver;
+    manifest.ver = ver || manifest.ver || runtimeVer;
     if (!manifest.files || typeof manifest.files !== "object") manifest.files = {};
-    for (const key of Object.keys(manifest.files)) {
-      if (key.startsWith("project/")) delete manifest.files[key];
+    for (const [k, entry] of Object.entries(manifest.files)) {
+      if (k.startsWith("project/")) {
+        delete manifest.files[k];
+      } else if (entry && typeof entry === "object" && entry.contentType) {
+        entry.contentType = bareMime(entry.contentType);
+      }
     }
-    const { latest } = latestOf(id);
-    const project = ((latest?.files) || []).filter((entry) => String(entry[0]).startsWith("project/"));
-    for (const entry of project) {
+    const { latest, first } = latestOf(id);
+    const ownEntries = latest?.files || [];
+    for (const entry of ownEntries) {
       const { sha256: digest, size } = statBlob(id, entry);
       manifest.files[entry[0]] = {
         sha256: digest,
@@ -1225,10 +1280,12 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
         contentType: bareMime(entry[2] || mimeOf(entry[0])),
       };
     }
-    // 空白 design：提供最小画布，避免查看器白屏。
-    if (!project.length && (!meta.type || meta.type === "design")) {
+    const project = ownEntries.filter((entry) => String(entry[0]).startsWith("project/"));
+    // 空白 design / design_system：仅对浏览器查看器注入确定性占位文件，避免查看器白屏；
+    // Claude Code（带 ?__frame_t= 令牌）读取真实已发布文件列表，防止首轮发布误报未读文件冲突。
+    if (includeSyntheticBlank && !project.length && (!meta.type || meta.type === "design")) {
       for (const [name, buffer] of [
-        ["project/canvas.json", Buffer.from(JSON.stringify(blankCanvas(meta.title)), "utf8")],
+        ["project/canvas.json", Buffer.from(JSON.stringify(blankCanvas(meta.title, first?.createdAt)), "utf8")],
         ["project/Artboard-1.dc.html", Buffer.from(blankBoardHtml(), "utf8")],
       ]) {
         manifest.files[name] = {
@@ -1238,8 +1295,7 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
         };
       }
     }
-    // 空白 design_system：提供最小 tokens/metadata 文件。
-    if (!project.length && typeName === "design_system") {
+    if (includeSyntheticBlank && !project.length && typeName === "design_system") {
       for (const [name, buffer] of [
         ["project/design-system.json", Buffer.from(JSON.stringify(blankDesignSystemJson(meta.title)), "utf8")],
         ["project/tokens.json", Buffer.from(JSON.stringify(blankDesignSystemTokens(meta.title)), "utf8")],
@@ -1284,7 +1340,9 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
         contract,
         runtime: { contract, changes: [] },
         capabilities,
-        perm: { role: "owner", mode: "org", users: [], version: 1 },
+        readback: { contract, capabilities: rawCaps },
+        outsideWriter: false,
+        perm: { role: "owner", mode: "owner", users: [], version: 1 },
         author: { account_uuid: LOCAL_ACCOUNT.uuid, email: LOCAL_ACCOUNT.email },
         viewer: {
           id: viewerToken,
@@ -1322,29 +1380,33 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
     }
     const typeName = normalizedTypeName(meta);
     const type = typeOf(typeName);
+    const typeRelVer = runtimeVersion(typeName);
     const template = templateFor(typeName);
     const asarManifest = frameAssets?.readTypeManifest?.(typeName) || null;
     const asarBaseFiles = (frameAssets?.listTypeFiles?.(typeName) || []).map((f) => ({
       path: f.path,
       size: f.size,
-      contentType: f.contentType,
+      contentType: bareMime(f.contentType),
+      src: { slug: type.slug, ver: typeRelVer },
     }));
     const fallbackFiles =
       !template && !asarBaseFiles.length && typeName === "design_system"
-        ? [{ path: "index.html", size: Buffer.byteLength(designSystemViewerHtml(id), "utf8"), contentType: "text/html; charset=utf-8" }]
+        ? [{ path: "index.html", size: Buffer.byteLength(designSystemViewerHtml(id), "utf8"), contentType: "text/html", src: { slug: type.slug, ver: typeRelVer } }]
         : asarBaseFiles;
     const baseFiles = template?.files ? [...template.files] : fallbackFiles;
     const contract = template?.contract || template?.runtime?.contract || asarManifest?.contract || latestContract().version || "0.2.47";
     const rawCaps = template?.capabilities || asarManifest?.capabilities || {};
     const capabilities = normalizeCapabilities(id, rawCaps);
+    const activeVer = latest?.ver || template?.ver || typeRelVer;
+    const typeLock = { slug: type.slug, target: null, current: typeRelVer, latest: typeRelVer };
     const doc = template
       ? { ...template }
       : {
           kind: "authed",
-          ver: runtimeVersion(typeName),
+          ver: activeVer,
           typeInstance: true,
           contract,
-          perm: { role: "owner", mode: "org", users: [], version: 1 },
+          perm: { role: "owner", mode: "owner", users: [], version: 1 },
           files: baseFiles,
         };
     const projectFiles = ((latest?.files) || []).map((entry) => {
@@ -1352,18 +1414,20 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
       return {
         path: entry[0],
         size,
-        contentType: entry[2] || mimeOf(entry[0]),
+        contentType: bareMime(entry[2] || mimeOf(entry[0])),
         sha256: digest,
       };
     });
     if (!doc.kind) doc.kind = "authed";
-    if (!doc.ver) doc.ver = runtimeVersion(typeName);
-    if (!doc.assetToken) doc.assetToken = mintAssetToken(id, doc.ver);
+    doc.ver = activeVer;
+    doc.assetToken = mintAssetToken(id, doc.ver);
     const hasWriteCap = Boolean((capabilities.artifact ?? capabilities.self)?.token);
     doc.contract = contract;
     doc.runtime = doc.runtime || { contract, changes: [] };
     doc.capabilities = capabilities;
-    doc.perm = { role: "owner", mode: "org", users: [], version: 1, ...(doc.perm || {}) };
+    doc.readback = { contract, capabilities: rawCaps, type: typeLock };
+    doc.outsideWriter = false;
+    doc.perm = { role: "owner", mode: "owner", users: [], version: 1, ...(doc.perm || {}) };
     doc.author = doc.author || { account_uuid: LOCAL_ACCOUNT.uuid, email: LOCAL_ACCOUNT.email };
     doc.viewer = {
       id: viewerToken,
@@ -1382,7 +1446,8 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
     doc.tint = type.tint;
     doc.typeTitle = type.title;
     doc.typeSlug = type.slug;
-    doc.type = { ...(doc.type || {}), slug: type.slug };
+    doc.type = { ...(doc.type || {}), ...typeLock };
+    doc.typeInstance = true;
     doc.viewerPath = `/artifact/${frameShortId(id)}`;
     doc.id = id;
     doc.live = doc.ver;
@@ -1404,7 +1469,8 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
     }
     if ("downloads" in capabilities) doc.downloadsExtendedTypes = true;
     if (!doc.consentToken) doc.consentToken = mintConsentToken(id);
-    doc.files = (doc.files || []).filter((file) => !String(file.path).startsWith("project/")).concat(projectFiles);
+    const ownPathSet = new Set(projectFiles.map((f) => f.path));
+    doc.files = (doc.files || []).filter((file) => !String(file.path).startsWith("project/") && !ownPathSet.has(file.path)).concat(projectFiles);
     doc.created_at = first?.createdAt || doc.created_at || null;
     doc.updated_at = latest?.createdAt || doc.updated_at || null;
     return doc;
@@ -1660,13 +1726,17 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
   function uploadRecordToJson(blobId, entry) {
     return {
       id: blobId,
+      opaque_id: blobId,
       url: `/_blob/${blobId}`,
-      content_type: entry.contentType || "application/octet-stream",
+      content_type: bareMime(entry.contentType || "application/octet-stream"),
       size_bytes: entry.size || 0,
       sha256: entry.sha256 || "",
       created_at: entry.createdAt || new Date().toISOString(),
     };
   }
+
+  const createIdempotencyCache = new Map();
+  const MAX_IDEMPOTENCY_CACHE = 256;
 
   // ── HTTP 小工具 ─────────────────────────────────────────────
   function send(res, status, type, body, extra = {}) {
@@ -1756,21 +1826,37 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
       return true;
     }
     if (method === "GET" && p === "/api/frame/types") {
-      json(res, {
-        types: Object.entries(TYPES).map(([name, type], order) => ({
-          slug: type.slug,
-          title: type.title,
-          favicon: type.favicon,
-          icon: type.icon,
-          tint: type.tint,
-          icon_key: type.icon_key,
-          description: type.description,
-          show_in_create_menus: true,
-          connector_domains_withheld: [],
-          new_menu: { order, above_more: true },
-          name,
-        })),
-      });
+      const scopesRaw = String(q.get("scopes") || "").trim();
+      const scopeSet = scopesRaw
+        ? new Set(scopesRaw.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean))
+        : null;
+      const needle = String(q.get("q") || "").trim().toLowerCase();
+      let rows = Object.entries(TYPES).map(([name, type], order) => ({
+        slug: type.slug,
+        title: type.title,
+        favicon: type.favicon,
+        icon: type.icon,
+        tint: type.tint,
+        icon_key: type.icon_key,
+        description: type.description,
+        listings: [{ scope: "anthropic", tier: "core" }],
+        release: { version: runtimeVersion(name) },
+        show_in_create_menus: true,
+        connector_domains_withheld: [],
+        new_menu: { order, above_more: true },
+        name,
+      }));
+      if (scopeSet) {
+        rows = rows.filter((row) => row.listings.some((l) => scopeSet.has(String(l.scope).toLowerCase())));
+      }
+      if (needle) {
+        rows = rows.filter((row) =>
+          String(row.title || "").toLowerCase().includes(needle) ||
+          String(row.description || "").toLowerCase().includes(needle) ||
+          String(row.name || "").toLowerCase().includes(needle),
+        );
+      }
+      json(res, { types: rows });
       return true;
     }
     if (method === "GET" && p === "/api/frame/types/defaults") {
@@ -1795,8 +1881,12 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
       if (!typeName) return json(res, { error: { type: "not_found_error" } }, 404), true;
       const type = typeOf(typeName);
       const asarManifest = frameAssets?.readTypeManifest?.(typeName) || null;
+      const asarFiles = frameAssets?.listTypeFiles?.(typeName) || [];
       const docFiles = listTypeDocFiles(typeName);
       const instructions = readTypeInstructions(typeName);
+      const fileEntries = asarFiles.length
+        ? asarFiles.map((f) => ({ path: f.path, size: f.size, content_type: bareMime(f.contentType) }))
+        : docFiles.map((f) => ({ path: f }));
       json(res, {
         slug: type.slug,
         name: typeName,
@@ -1805,11 +1895,13 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
         icon: type.icon,
         tint: type.tint,
         favicon: type.favicon,
+        listings: [{ scope: "anthropic", tier: "core" }],
+        release: { version: runtimeVersion(typeName) },
         contract: asarManifest?.contract || latestContract().version || "0.2.47",
         capabilities: asarManifest?.capabilities || {},
         creatable: true,
         content: { kept_in: "files", index: typeIndexPath(typeName) },
-        files: docFiles.map((f) => ({ path: f })),
+        files: fileEntries,
         file_paths: docFiles,
         has_instructions: Boolean(instructions),
         instructions,
@@ -1825,7 +1917,16 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
       if (!typeName || !cleanRel) return json(res, { error: { type: "not_found_error" } }, 404), true;
       const item = frameAssets?.readTypeFile?.(typeName, cleanRel);
       if (!item) return json(res, { error: { type: "not_found_error" } }, 404), true;
-      send(res, 200, item.contentType, item.body);
+      if (!isTextContentType(item.contentType || mimeOf(cleanRel))) {
+        return json(res, { error: { type: "unsupported_media_type", message: "Not a text file" } }, 415), true;
+      }
+      const text = Buffer.isBuffer(item.body) ? item.body.toString("utf8") : String(item.body || "");
+      json(res, {
+        path: cleanRel,
+        text,
+        chars: text.length,
+        truncated: false,
+      });
       return true;
     }
     if (method === "GET" && /^\/api\/frame\/types\/[^/]+\/instances$/.test(p)) {
@@ -1839,33 +1940,75 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
     if (method === "POST" && /^\/api\/frame\/types\/[^/]+\/create$/.test(p)) {
       const slug = safeDecode(p.split("/")[4]);
       if (slug === null) return json(res, { error: { type: "invalid_request_error" } }, 400), true;
+      const idempotencyKey = String(q.get("idempotency_key") || "").trim();
       withBody(req, res, (raw) => {
         let title = "";
+        let sessionId = "";
         try {
           const parsed = JSON.parse(raw);
           if (parsed && typeof parsed.title === "string") title = parsed.title;
+          if (parsed && typeof parsed.session_id === "string") sessionId = parsed.session_id;
         } catch {}
         const typeName = typeBySlug(slug);
         const type = typeOf(typeName);
-        const { id } = createArtifact(typeName, title);
+        const cacheKey = idempotencyKey ? `${typeName}:${idempotencyKey}` : "";
+        if (cacheKey && createIdempotencyCache.has(cacheKey)) {
+          const cached = createIdempotencyCache.get(cacheKey);
+          if (cached && fs.existsSync(dirOf(cached.id))) {
+            return json(res, { ...cached.payload, replayed: true });
+          }
+          createIdempotencyCache.delete(cacheKey);
+        }
+        const { id } = createArtifact(typeName, title, sessionId ? { createdBySessionId: sessionId } : {});
+        const typeRelVer = runtimeVersion(typeName);
+        const asarManifest = frameAssets?.readTypeManifest?.(typeName) || null;
+        const asarFiles = frameAssets?.listTypeFiles?.(typeName) || [];
         const docFiles = listTypeDocFiles(typeName);
         const instructions = readTypeInstructions(typeName);
-        json(res, {
+        const contract = asarManifest?.contract || latestContract().version || "0.2.47";
+        const manifest = {};
+        if (asarFiles.length) {
+          for (const f of asarFiles) {
+            manifest[f.path] = { src: { slug: type.slug } };
+          }
+        } else {
+          manifest["index.html"] = { src: { slug: type.slug } };
+        }
+        const payload = {
           slug: id,
           id,
           uuid: id,
           ver: "v1",
           version: "v1",
           live: "v1",
-          type_version: runtimeVersion(typeName),
+          type_version: typeRelVer,
           title: title || type.title,
+          favicon: type.favicon,
+          contract,
           url: `${origin}/code/artifact/${id}`,
-          type: typeName,
+          type: {
+            slug: type.slug,
+            target: null,
+            current: typeRelVer,
+            latest: typeRelVer,
+          },
+          type_name: typeName,
           type_slug: type.slug,
+          manifest,
+          read: "owner",
+          shared: "",
           content: { kept_in: "files", index: typeIndexPath(typeName) },
           files: docFiles,
           instructions,
-        });
+        };
+        if (cacheKey) {
+          if (createIdempotencyCache.size >= MAX_IDEMPOTENCY_CACHE) {
+            const oldest = createIdempotencyCache.keys().next().value;
+            if (oldest !== undefined) createIdempotencyCache.delete(oldest);
+          }
+          createIdempotencyCache.set(cacheKey, { id, payload });
+        }
+        json(res, payload);
       });
       return true;
     }
@@ -1878,9 +2021,12 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
         let id = existingSlug ? resolveId(names(), normalizeIdCandidate(existingSlug)) : null;
         if (existingSlug && !id) return json(res, { error: { type: "not_found_error" } }, 404);
         if (!id) {
-          id = createStandaloneArtifact(typeof body.title === "string" ? body.title : "").id;
+          const extra = typeof body.session_id === "string" && body.session_id ? { createdBySessionId: body.session_id } : {};
+          id = createStandaloneArtifact(typeof body.title === "string" ? body.title : "", extra).id;
         }
         const { latest } = latestOf(id);
+        const shas = Array.isArray(body.shas) ? body.shas.filter((s) => typeof s === "string") : [];
+        const missing = shas.filter((sha) => !readStagedBlob(id, sha));
         json(res, {
           slug: id,
           id,
@@ -1888,6 +2034,7 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
           version: latest?.ver || "v1",
           ver: latest?.ver || "v1",
           url: `${origin}/code/artifact/${id}`,
+          missing,
         });
       });
       return true;
@@ -1899,7 +2046,8 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
         const existingSlug = body.slug || body.id || "";
         let id = existingSlug ? resolveId(names(), normalizeIdCandidate(existingSlug)) : null;
         if (!id) {
-          id = createStandaloneArtifact(typeof body.title === "string" ? body.title : "").id;
+          const extra = typeof body.session_id === "string" && body.session_id ? { createdBySessionId: body.session_id } : {};
+          id = createStandaloneArtifact(typeof body.title === "string" ? body.title : "", extra).id;
         }
         const metaPatch = {};
         if (typeof body.title === "string" && body.title.trim()) metaPatch.title = body.title.trim();
@@ -1932,7 +2080,7 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
             if (entry && typeof entry === "object") {
               const ct = entry.contentType || entry.content_type || mimeOf(clean);
               if (typeof entry.content === "string" || typeof entry.text === "string" || typeof entry.body === "string") {
-                const encoding = entry.encoding === "base64" ? "base64" : "utf8";
+                const encoding = resolveUploadEncoding(entry.encoding, ct, false);
                 const rawContent = typeof entry.content === "string"
                   ? entry.content
                   : (typeof entry.text === "string" ? entry.text : entry.body);
@@ -1959,13 +2107,28 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
               mode: body.mode === "replace" ? "replace" : "patch",
             })
           : { ver: latestOf(id).latest?.ver || "v1", files: (latestOf(id).latest?.files || []).length };
+        const meta = metaOf(id);
+        const { versions } = latestOf(id);
+        const isStandalone = meta.type === "html";
+        const typeName = isStandalone ? null : normalizedTypeName(meta);
+        const asarManifest = typeName ? (frameAssets?.readTypeManifest?.(typeName) || null) : null;
+        const contract = meta.contract || asarManifest?.contract || latestContract().version || "0.2.47";
+        const capabilities = meta.capabilities && typeof meta.capabilities === "object"
+          ? meta.capabilities
+          : (asarManifest?.capabilities || {});
         json(res, {
           slug: id,
           id,
           uuid: id,
           version: result.ver,
           ver: result.ver,
+          seq: versions.length || 1,
           url: `${origin}/code/artifact/${id}`,
+          typeInstance: !isStandalone,
+          contract,
+          capabilities,
+          read: "owner",
+          shared: "",
           owned: true,
         });
       });
@@ -1978,16 +2141,42 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
         const targetSlug = body.slug || body.id || "";
         const id = targetSlug ? resolveId(names(), normalizeIdCandidate(targetSlug)) : null;
         if (Array.isArray(body.files)) {
+          const existingNames = names();
           const outFiles = [];
           for (const item of body.files) {
             if (!item || typeof item !== "object") continue;
-            const encoding = item.encoding === "base64" || typeof item.bytes === "string" ? "base64" : "utf8";
+            if (item.from && typeof item.from === "object") {
+              const srcSlug = resolveId(existingNames, normalizeIdCandidate(item.from.slug || item.from.artifact || ""));
+              const srcPath = sanitizeRelPath(item.from.path || "");
+              if (!srcSlug || !srcPath) {
+                return json(res, { error: { type: "not_found_error", message: `source file not found: ${item.from.path || ""}` } }, 404);
+              }
+              const copied = readFileOf(srcSlug, srcPath);
+              if (!copied) {
+                return json(res, { error: { type: "not_found_error", message: `source file not found: ${srcPath}` } }, 404);
+              }
+              const digest = stageBlob(id, copied);
+              outFiles.push({
+                path: item.path || srcPath,
+                sha256: digest,
+                size: copied.length,
+                contentType: bareMime(item.contentType || item.content_type || mimeOf(srcPath)),
+              });
+              continue;
+            }
+            const ct = item.contentType || item.content_type || (item.path ? mimeOf(item.path) : "application/octet-stream");
+            const encoding = resolveUploadEncoding(item.encoding, ct, typeof item.bytes === "string");
             const rawStr = typeof item.content === "string"
               ? item.content
               : (typeof item.bytes === "string" ? item.bytes : (typeof item.text === "string" ? item.text : ""));
             const buf = Buffer.from(rawStr, encoding);
             const digest = stageBlob(id, buf);
-            outFiles.push({ sha256: digest, size: buf.length });
+            outFiles.push({
+              ...(item.path ? { path: item.path } : {}),
+              sha256: digest,
+              size: buf.length,
+              contentType: bareMime(ct),
+            });
           }
           return json(res, { ok: true, files: outFiles, staged: true });
         }
@@ -2022,11 +2211,18 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
       const meta = metaOf(id);
       const { latest } = latestOf(id);
       const isStandalone = meta.type === "html";
-      const type = isStandalone ? null : typeOf(meta.type);
+      const typeName = isStandalone ? null : normalizedTypeName(meta);
+      const type = typeName ? typeOf(typeName) : null;
+      const typeRelVer = typeName ? runtimeVersion(typeName) : null;
+      const asarManifest = typeName ? (frameAssets?.readTypeManifest?.(typeName) || null) : null;
+      const contract = meta.contract || asarManifest?.contract || latestContract().version || "0.2.47";
+      const capabilities = meta.capabilities && typeof meta.capabilities === "object"
+        ? meta.capabilities
+        : (asarManifest?.capabilities || {});
       const indexBuf = readFileOf(id, "index.html") || readFileOf(id, "project/index.html") || readFileOf(id, "project/canvas.json");
       const files = (latest?.files || []).map((entry) => {
         const st = statBlob(id, entry);
-        return { path: entry[0], sha256: st.sha256, size: st.size, contentType: entry[2] || mimeOf(entry[0]) };
+        return { path: entry[0], sha256: st.sha256, size: st.size, contentType: bareMime(entry[2] || mimeOf(entry[0])) };
       });
       json(res, {
         slug: id,
@@ -2034,7 +2230,9 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
         ver: latest?.ver || "v1",
         version: latest?.ver || "v1",
         title: meta.title || (type ? type.title : "Untitled"),
-        type: isStandalone ? null : (type ? { slug: type.slug, title: type.title } : null),
+        contract,
+        capabilities,
+        type: type ? { slug: type.slug, target: null, current: typeRelVer, latest: typeRelVer } : null,
         type_slug: type ? type.slug : null,
         typeInstance: !isStandalone,
         content: indexBuf ? indexBuf.toString("utf8") : "",
@@ -2225,8 +2423,8 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
         rows = rows.filter((row) => wanted.has(String(row.type_slug).toLowerCase()));
       }
       if (search) rows = rows.filter((row) => String(row.title || "").toLowerCase().includes(search));
-      rows = rows.slice(0, limit).map((row) => ({ ...row, slug: row.id }));
-      json(res, { frames: rows });
+      rows = rows.slice(0, limit).map((row) => ({ ...row, slug: row.id, plain_page: !row.type_slug }));
+      json(res, { frames: rows, starsEnabled: true });
       return true;
     }
     if (method === "GET" && p === "/api/frame/frames/external") {
@@ -2523,7 +2721,7 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
       });
       return true;
     }
-    const blobList = p.match(/^\/api\/frame\/blob\/([0-9A-Za-z_-]{8,64})\/list$/);
+    const blobList = p.match(/^\/api\/frame\/blob\/([0-9A-Za-z_-]{8,64})\/(?:list|agent-list)$/);
     if (blobList && (method === "GET" || method === "POST")) {
       const id = resolveId(names(), blobList[1]);
       if (!id) return notFound(), true;
@@ -2531,6 +2729,7 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
         const index = readUploadsIndex(id);
         const entries = Object.entries(index)
           .sort((a, b) => String(a[1]?.createdAt || "").localeCompare(String(b[1]?.createdAt || "")) || a[0].localeCompare(b[0]));
+        const totalBytes = entries.reduce((sum, [, e]) => sum + Number(e?.size || 0), 0);
         const limit = Math.min(Math.max(Number(body.limit || q.get("limit")) || 100, 1), 500);
         let start = 0;
         const after = typeof body.after === "string" ? body.after : (q.get("after") || "");
@@ -2540,7 +2739,11 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
         }
         const slice = entries.slice(start, start + limit);
         const nextAfter = start + limit < entries.length && slice.length ? slice.at(-1)[0] : null;
-        json(res, { assets: slice.map(([blobId, entry]) => uploadRecordToJson(blobId, entry)), next_after: nextAfter });
+        json(res, {
+          assets: slice.map(([blobId, entry]) => uploadRecordToJson(blobId, entry)),
+          next_after: nextAfter,
+          usage: { files: entries.length, bytes: totalBytes, max_files: 500, max_bytes: 500 * 1024 * 1024 },
+        });
       };
       if (method === "GET") {
         respondList();
@@ -2553,7 +2756,35 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
       }
       return true;
     }
-    const blobDelete = p.match(/^\/api\/frame\/blob\/([0-9A-Za-z_-]{8,64})\/([0-9a-f]{16,64})\/delete$/);
+    const blobCopy = p.match(/^\/api\/frame\/blob\/([0-9A-Za-z_-]{8,64})\/(?:copy|agent-copy)$/);
+    if (blobCopy && method === "POST") {
+      const id = resolveId(names(), blobCopy[1]);
+      if (!id) return notFound(), true;
+      withBody(req, res, (raw) => {
+        let body = {};
+        try { body = JSON.parse(raw || "{}") || {}; } catch {}
+        const srcId = resolveId(names(), normalizeIdCandidate(body.from || ""));
+        if (!srcId) return notFound();
+        const srcIndex = readUploadsIndex(srcId);
+        const dstIndex = readUploadsIndex(id);
+        const dstDir = uploadsDirOf(id);
+        fs.mkdirSync(dstDir, { recursive: true });
+        const copied = [];
+        for (const reqBlobId of Array.isArray(body.ids) ? body.ids : []) {
+          const entry = srcIndex[reqBlobId];
+          const srcFile = path.join(uploadsDirOf(srcId), String(reqBlobId));
+          if (!entry || !fs.existsSync(srcFile)) continue;
+          const newId = crypto.randomBytes(16).toString("hex");
+          fs.copyFileSync(srcFile, path.join(dstDir, newId));
+          dstIndex[newId] = { ...entry, createdAt: new Date().toISOString() };
+          copied.push({ from: reqBlobId, ...uploadRecordToJson(newId, dstIndex[newId]) });
+        }
+        writeUploadsIndex(id, dstIndex);
+        json(res, { ok: true, copied });
+      });
+      return true;
+    }
+    const blobDelete = p.match(/^\/api\/frame\/blob\/([0-9A-Za-z_-]{8,64})\/([0-9a-f]{16,64})\/(?:delete|agent-delete)$/);
     if (blobDelete && (method === "POST" || method === "DELETE")) {
       const id = resolveId(names(), blobDelete[1]);
       if (!id) return notFound(), true;
@@ -2595,7 +2826,8 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
                 files.push({ path: clean, content: entry });
                 changed.push({ path: clean, sha256: sha256(buf) });
               } else if (entry && typeof entry === "object") {
-                const encoding = entry.encoding === "base64" ? "base64" : "utf8";
+                const ct = entry.contentType || entry.content_type || mimeOf(clean);
+                const encoding = resolveUploadEncoding(entry.encoding, ct, false);
                 const rawContent = typeof entry.content === "string"
                   ? entry.content
                   : (typeof entry.text === "string" ? entry.text : (typeof entry.body === "string" ? entry.body : ""));
@@ -2604,7 +2836,7 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
                   path: clean,
                   content: rawContent,
                   encoding,
-                  content_type: entry.contentType || entry.content_type || mimeOf(clean),
+                  content_type: ct,
                 });
                 changed.push({ path: clean, sha256: sha256(buf) });
               }
@@ -2654,26 +2886,6 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
     const preview = p.match(/^\/__claude_local\/artifacts\/([0-9A-Za-z_-]{8,64})\/raw$/);
     if (preview && (req.method === "GET" || req.method === "HEAD")) {
       const id = resolveId(names(), preview[1]);
-      if (!id && builtinHostType) {
-        const typeName = builtinHostType.name;
-        const effective = runtimeVersion(typeName) || ver;
-        if (rest === "_files.json") {
-          const asarFiles = frameAssets?.listTypeFiles?.(typeName) || [];
-          const bareMime = (ct) => String(ct || "application/octet-stream").split(";")[0].trim() || "application/octet-stream";
-          const files = {};
-          for (const f of asarFiles) {
-            files[f.path] = {
-              sha256: f.sha256 || sha256(frameAssets?.readTypeFile?.(typeName, f.path)?.body || Buffer.alloc(0)),
-              size: f.size,
-              contentType: bareMime(f.contentType),
-            };
-          }
-          return json(res, { ver: effective, files }), true;
-        }
-        const typeFile = frameAssets?.readTypeFile?.(typeName, rest);
-        if (typeFile) return send(res, 200, typeFile.contentType, typeFile.body), true;
-        return json(res, { error: "not_found" }, 404), true;
-      }
       if (!id) return json(res, { error: "not_found" }, 404), true;
       const html = previewHtml(id);
       if (!html) return send(res, 404, "text/html; charset=utf-8", "<!doctype html><meta charset=utf-8><p>No preview for this artifact.</p>"), true;
@@ -2752,26 +2964,6 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
 
     const blobServe = /^\/_blob\/([0-9a-f]{16,64})$/.exec(p);
     if (blobServe && (req.method === "GET" || req.method === "HEAD")) {
-      if (!id && builtinHostType) {
-        const typeName = builtinHostType.name;
-        const effective = runtimeVersion(typeName) || ver;
-        if (rest === "_files.json") {
-          const asarFiles = frameAssets?.listTypeFiles?.(typeName) || [];
-          const bareMime = (ct) => String(ct || "application/octet-stream").split(";")[0].trim() || "application/octet-stream";
-          const files = {};
-          for (const f of asarFiles) {
-            files[f.path] = {
-              sha256: f.sha256 || sha256(frameAssets?.readTypeFile?.(typeName, f.path)?.body || Buffer.alloc(0)),
-              size: f.size,
-              contentType: bareMime(f.contentType),
-            };
-          }
-          return json(res, { ver: effective, files }), true;
-        }
-        const typeFile = frameAssets?.readTypeFile?.(typeName, rest);
-        if (typeFile) return send(res, 200, typeFile.contentType, typeFile.body), true;
-        return json(res, { error: "not_found" }, 404), true;
-      }
       if (!id) return json(res, { error: "not_found" }, 404), true;
       const blobId = blobServe[1];
       const index = readUploadsIndex(id);
@@ -2799,12 +2991,12 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
       } catch {
         return json(res, { error: "bad_request" }, 400), true;
       }
+      const isSourceRequest = rest.startsWith("_src/");
+      const targetRel = isSourceRequest ? rest.slice("_src/".length) : rest;
       if (!id && builtinHostType) {
         const typeName = builtinHostType.name;
-        const effective = runtimeVersion(typeName) || ver;
         if (rest === "_files.json") {
           const asarFiles = frameAssets?.listTypeFiles?.(typeName) || [];
-          const bareMime = (ct) => String(ct || "application/octet-stream").split(";")[0].trim() || "application/octet-stream";
           const files = {};
           for (const f of asarFiles) {
             files[f.path] = {
@@ -2813,9 +3005,9 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
               contentType: bareMime(f.contentType),
             };
           }
-          return json(res, { ver: effective, files }), true;
+          return json(res, { ver, files }), true;
         }
-        const typeFile = frameAssets?.readTypeFile?.(typeName, rest);
+        const typeFile = frameAssets?.readTypeFile?.(typeName, targetRel);
         if (typeFile) return send(res, 200, typeFile.contentType, typeFile.body), true;
         return json(res, { error: "not_found" }, 404), true;
       }
@@ -2835,31 +3027,32 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
       };
 
       if (rest === "_files.json") {
-        const manifest = frameManifest(effective, id);
+        const manifest = frameManifest(ver, id, { includeSyntheticBlank: !hasQueryToken });
         if (manifest) return json(res, manifest), true;
         if (frameRoot && sendSafeDiskFile(res, path.join(frameRoot, "runtime", effective), "_files.json")) return true;
-        return json(res, { files: {} }), true;
+        return json(res, { ver, files: {} }), true;
       }
       if (meta.type === "html") {
-        const cleanStandalone = sanitizeRelPath(rest);
+        const cleanStandalone = sanitizeRelPath(targetRel);
         if (!cleanStandalone) return json(res, { error: "not_found" }, 404), true;
         const ownBuf = readFileOf(id, cleanStandalone);
         if (!ownBuf) return json(res, { error: "not_found" }, 404), true;
         const ct = mimeOf(cleanStandalone);
-        const isHtml = /^text\/html\b/i.test(ct);
+        const isHtml = !isSourceRequest && /^text\/html\b/i.test(ct);
         const outBody = isHtml ? injectFrameRuntime(ownBuf, { contract: meta.contract || contract, cred }) : ownBuf;
         return send(res, 200, ct, outBody, isHtml ? htmlHeaders : {}), true;
       }
-      if (rest.startsWith("project/")) {
-        const clean = sanitizeRelPath(rest);
+      if (targetRel.startsWith("project/")) {
+        const clean = sanitizeRelPath(targetRel);
         if (!clean) return json(res, { error: "not_found" }, 404), true;
         const buffer = readFileOf(id, clean);
         if (buffer) return send(res, 200, mimeOf(clean), buffer), true;
-        const { latest } = latestOf(id);
+        if (hasQueryToken) return json(res, { error: "not_found" }, 404), true;
+        const { latest, first } = latestOf(id);
         const hasProject = ((latest?.files) || []).some((entry) => String(entry[0]).startsWith("project/"));
         if (!hasProject && typeName === "design") {
           if (clean === "project/canvas.json") {
-            return send(res, 200, "application/json; charset=utf-8", JSON.stringify(blankCanvas(meta.title))), true;
+            return send(res, 200, "application/json; charset=utf-8", JSON.stringify(blankCanvas(meta.title, first?.createdAt))), true;
           }
           if (clean === "project/Artboard-1.dc.html") {
             return send(res, 200, "text/html; charset=utf-8", blankBoardHtml()), true;
@@ -2875,40 +3068,42 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
         }
         return json(res, { error: "not_found" }, 404), true;
       }
+      const cleanOwn = sanitizeRelPath(targetRel);
+      if (cleanOwn) {
+        const ownBuf = readFileOf(id, cleanOwn);
+        if (ownBuf) {
+          const ct = mimeOf(cleanOwn);
+          const isHtml = !isSourceRequest && /^text\/html\b/i.test(ct);
+          const outBody = isHtml ? injectFrameRuntime(ownBuf, { contract, cred }) : ownBuf;
+          return send(res, 200, ct, outBody, isHtml ? htmlHeaders : {}), true;
+        }
+      }
       if (frameRoot) {
-        const diskFile = safeDiskPath(path.join(frameRoot, "runtime", effective), rest);
+        const diskFile = safeDiskPath(path.join(frameRoot, "runtime", effective), targetRel);
         if (diskFile) {
           try {
             const stat = fs.lstatSync(diskFile);
             if (stat.isFile() && !stat.isSymbolicLink()) {
               const ct = mimeOf(diskFile);
               const rawBody = fs.readFileSync(diskFile);
-              const outBody = /^text\/html\b/i.test(ct) ? injectFrameRuntime(rawBody, { contract, cred }) : rawBody;
-              send(res, 200, ct, outBody, /^text\/html\b/i.test(ct) ? htmlHeaders : {});
+              const isHtml = !isSourceRequest && /^text\/html\b/i.test(ct);
+              const outBody = isHtml ? injectFrameRuntime(rawBody, { contract, cred }) : rawBody;
+              send(res, 200, ct, outBody, isHtml ? htmlHeaders : {});
               return true;
             }
           } catch {}
         }
       }
-      const typeFile = frameAssets?.readTypeFile?.(typeName, rest);
+      const typeFile = frameAssets?.readTypeFile?.(typeName, targetRel);
       if (typeFile) {
-        const isHtml = /^text\/html\b/i.test(typeFile.contentType);
+        const isHtml = !isSourceRequest && /^text\/html\b/i.test(typeFile.contentType);
         const outBody = isHtml ? injectFrameRuntime(typeFile.body, { contract, cred }) : typeFile.body;
         return send(res, 200, typeFile.contentType, outBody, isHtml ? htmlHeaders : {}), true;
       }
-      const cleanRoot = sanitizeRelPath(rest);
-      if (cleanRoot) {
-        const ownBuf = readFileOf(id, cleanRoot);
-        if (ownBuf) {
-          const ct = mimeOf(cleanRoot);
-          const isHtml = /^text\/html\b/i.test(ct);
-          const outBody = isHtml ? injectFrameRuntime(ownBuf, { contract, cred }) : ownBuf;
-          return send(res, 200, ct, outBody, isHtml ? htmlHeaders : {}), true;
-        }
-      }
-      if (typeName === "design_system" && rest === "index.html") {
-        const outBody = injectFrameRuntime(designSystemViewerHtml(id), { contract, cred });
-        return send(res, 200, "text/html; charset=utf-8", outBody, htmlHeaders), true;
+      if (typeName === "design_system" && targetRel === "index.html") {
+        const rawHtml = designSystemViewerHtml(id);
+        const outBody = isSourceRequest ? rawHtml : injectFrameRuntime(rawHtml, { contract, cred });
+        return send(res, 200, "text/html; charset=utf-8", outBody, isSourceRequest ? {} : htmlHeaders), true;
       }
       return json(res, { error: "not_found" }, 404), true;
     }
@@ -2999,26 +3194,6 @@ a{display:inline-block;padding:9px 16px;border-radius:10px;background:#b4472e;co
     const match = /^\/__claude_local\/artifacts\/([0-9A-Za-z_-]{8,64})\/(meta)$/.exec(p);
     if (match) {
       const id = resolveId(names(), match[1]);
-      if (!id && builtinHostType) {
-        const typeName = builtinHostType.name;
-        const effective = runtimeVersion(typeName) || ver;
-        if (rest === "_files.json") {
-          const asarFiles = frameAssets?.listTypeFiles?.(typeName) || [];
-          const bareMime = (ct) => String(ct || "application/octet-stream").split(";")[0].trim() || "application/octet-stream";
-          const files = {};
-          for (const f of asarFiles) {
-            files[f.path] = {
-              sha256: f.sha256 || sha256(frameAssets?.readTypeFile?.(typeName, f.path)?.body || Buffer.alloc(0)),
-              size: f.size,
-              contentType: bareMime(f.contentType),
-            };
-          }
-          return json(res, { ver: effective, files }), true;
-        }
-        const typeFile = frameAssets?.readTypeFile?.(typeName, rest);
-        if (typeFile) return send(res, 200, typeFile.contentType, typeFile.body), true;
-        return json(res, { error: "not_found" }, 404), true;
-      }
       if (!id) return json(res, { error: "not_found" }, 404), true;
       json(res, rowOf(id) || { id });
       return true;
@@ -3249,7 +3424,7 @@ a{display:inline-block;padding:9px 16px;border-radius:10px;background:#b4472e;co
       ...(row.is_default ? { default: row.is_user_default ? "user" : "org" } : {}),
       is_org_default: row.is_org_default,
       is_user_default: row.is_user_default,
-      pinned: row.pinned,
+      pinned: Boolean(row.pinned),
     }));
     return {
       artifacts,
