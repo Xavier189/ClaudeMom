@@ -1163,7 +1163,12 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
 
   function latestContract() {
     const fromAsar = frameAssets?.readLatestContract?.();
-    if (fromAsar) return fromAsar;
+    if (fromAsar) {
+      const body = fromAsar.contract && typeof fromAsar.contract === "object" && !Array.isArray(fromAsar.contract)
+        ? fromAsar.contract
+        : {};
+      return { ...body, version: fromAsar.version, contract: fromAsar.contract };
+    }
     return { contract: null, version: null };
   }
 
