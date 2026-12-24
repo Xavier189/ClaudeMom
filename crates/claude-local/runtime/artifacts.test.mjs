@@ -759,7 +759,7 @@ test("frameDocument mints assetToken + capability tokens, injects __FRAME_PREAMB
       return null;
     },
     readLatestContract() {
-      return { contract: { version: "0.2.47" }, version: "0.2.47" };
+      return { contract: { version: "0.2.47", capabilities: ["artifact", "assets", "db", "comments", "user"] }, version: "0.2.47" };
     },
   };
 
@@ -784,7 +784,12 @@ test("frameDocument mints assetToken + capability tokens, injects __FRAME_PREAMB
     return done;
   };
 
-  // 1) create_options + types + type detail + type file
+  // 1) create_options + types + type detail + type file + contract/latest (flat capabilities + nested contract)
+  const contractRes = await callApi("GET", "/api/frame/contract/latest");
+  assert.equal(contractRes.status, 200);
+  assert.equal(contractRes.json.version, "0.2.47");
+  assert.ok(Array.isArray(contractRes.json.capabilities) && contractRes.json.capabilities.includes("assets"));
+  assert.equal(contractRes.json.contract.version, "0.2.47");
   const opts = await callApi("GET", "/api/frame/create_options");
   assert.equal(opts.status, 200);
   assert.ok(opts.json.menu.items.some((i) => i.title === "Design" && i.on_open?.create_artifact?.type));
