@@ -84,7 +84,7 @@ function testCertificates(directory) {
   );
   fs.writeFileSync(
     path.join(directory, "leaf.cnf"),
-    `[req]\ndistinguished_name = dn\n${common}[dn]\nCN = claude.ai\n[leaf]\nbasicConstraints = critical,CA:FALSE\nkeyUsage = critical,digitalSignature,keyEncipherment\nextendedKeyUsage = serverAuth\nauthorityKeyIdentifier = keyid,issuer\nsubjectAltName = DNS:claude.ai,DNS:*.claude.ai,DNS:claude.com,DNS:*.claude.com,DNS:anthropic.com,DNS:*.anthropic.com,DNS:claudeusercontent.com,DNS:*.claudeusercontent.com,DNS:claude.local,DNS:localhost,IP:127.0.0.1\n`,
+    `[req]\ndistinguished_name = dn\n${common}[dn]\nCN = claude.ai\n[leaf]\nbasicConstraints = critical,CA:FALSE\nkeyUsage = critical,digitalSignature,keyEncipherment\nextendedKeyUsage = serverAuth\nauthorityKeyIdentifier = keyid,issuer\nsubjectAltName = DNS:claude.ai,DNS:*.claude.ai,DNS:claude.com,DNS:*.claude.com,DNS:anthropic.com,DNS:*.anthropic.com,DNS:claudeusercontent.com,DNS:*.claudeusercontent.com,DNS:*.frame.claudeusercontent.com,DNS:claude.local,DNS:localhost,IP:127.0.0.1\n`,
     { mode: 0o600 },
   );
   const openssl = (argv) => execFileSync("/usr/bin/openssl", argv, { cwd: directory, stdio: ["ignore", "pipe", "pipe"] });

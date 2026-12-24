@@ -1791,14 +1791,96 @@ fn trust_ca_machine(root: &Path) -> Result<()> {
     Ok(())
 }
 
+fn server_cert_has_san(cert_path: &Path, expected_san: &str) -> bool {
+    use base64::Engine as _;
+    let Ok(pem) = fs::read_to_string(cert_path) else {
+        return false;
+    };
+    let b64: String = pem
+        .lines()
+        .filter(|line| !line.starts_with("-----"))
+        .map(str::trim)
+        .collect();
+    let Ok(der) = base64::engine::general_purpose::STANDARD.decode(b64) else {
+        return false;
+    };
+    let needle = expected_san.as_bytes();
+    der.windows(needle.len()).any(|w| w == needle)
+}
+
 fn prepare_ca(root: &Path) -> Result<()> {
+    let ca = root.join("ca");
     if ca_ready(root) {
+        // 兼容升级：旧版 server.crt 仅含 *.claudeusercontent.com（单级通配），
+        // 补签 *.frame.claudeusercontent.com（复用已有已信任的 ca.pem + ca.key，不触发系统重新授权弹窗）。
+        if !server_cert_has_san(&ca.join("server.crt"), "*.frame.claudeusercontent.com") {
+            let _ = refresh_server_cert_with_existing_ca(&ca, host().ca_name());
+        }
         return Ok(());
     }
     invalidate_ca_trust_cache();
-    let ca = root.join("ca");
     private_dir(&ca)?;
     generate_ca(&ca, host().ca_name())
+}
+
+fn build_server_cert_params(now: time::OffsetDateTime) -> Result<rcgen::CertificateParams> {
+    use rcgen::{
+        CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
+        KeyUsagePurpose, SerialNumber,
+    };
+    let mut bytes = *uuid::Uuid::new_v4().as_bytes();
+    bytes[0] &= 0x7f;
+    let mut dn = DistinguishedName::new();
+    dn.push(DnType::CommonName, "claude.ai");
+    let mut server_params = CertificateParams::new(vec![
+        "claude.ai".into(),
+        "*.claude.ai".into(),
+        "claude.com".into(),
+        "*.claude.com".into(),
+        "anthropic.com".into(),
+        "*.anthropic.com".into(),
+        "claudeusercontent.com".into(),
+        "*.claudeusercontent.com".into(),
+        "*.frame.claudeusercontent.com".into(),
+        "localhost".into(),
+        "127.0.0.1".into(),
+    ])
+    .context("本地服务证书参数无效")?;
+    server_params.distinguished_name = dn;
+    server_params.is_ca = IsCa::NoCa;
+    server_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    server_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    server_params.use_authority_key_identifier_extension = true;
+    server_params.serial_number = Some(SerialNumber::from_slice(&bytes));
+    server_params.not_before = now - time::Duration::days(1);
+    server_params.not_after = now + time::Duration::days(824);
+    Ok(server_params)
+}
+
+fn refresh_server_cert_with_existing_ca(ca: &Path, ca_name: &str) -> Result<()> {
+    use rcgen::{
+        BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
+        KeyUsagePurpose,
+    };
+    let ca_key_pem = fs::read_to_string(ca.join("ca.key")).context("读取现有 CA 私钥失败")?;
+    let ca_key = KeyPair::from_pem(&ca_key_pem).context("解析现有 CA 私钥失败")?;
+    let now = time::OffsetDateTime::now_utc();
+    let mut dn = DistinguishedName::new();
+    dn.push(DnType::CommonName, ca_name);
+    let mut ca_params = CertificateParams::default();
+    ca_params.distinguished_name = dn;
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    let issuer = Issuer::new(ca_params, &ca_key);
+    let server_key = KeyPair::generate().context("生成本地服务私钥失败")?;
+    let server_params = build_server_cert_params(now)?;
+    let server_cert = server_params
+        .signed_by(&server_key, &issuer)
+        .context("使用现有 CA 补签本地服务证书失败")?;
+    write_private(&ca.join("server.key"), server_key.serialize_pem().as_bytes())?;
+    write_private(&ca.join("server.crt"), server_cert.pem().as_bytes())?;
+    invalidate_ca_trust_cache();
+    Ok(())
 }
 
 /// 用 rcgen 在进程内生成整套本地 CA 材料，不再调用外部 openssl
@@ -1807,7 +1889,7 @@ fn prepare_ca(root: &Path) -> Result<()> {
 fn generate_ca(ca: &Path, ca_name: &str) -> Result<()> {
     use rcgen::{
         BasicConstraints, CertificateParams, DistinguishedName, DnType,
-        ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, SerialNumber,
+        IsCa, Issuer, KeyPair, KeyUsagePurpose, SerialNumber,
     };
     let now = time::OffsetDateTime::now_utc();
     // 随机序列号：uuid v4 的 16 字节，最高位清零避免被当成负数。
@@ -1835,31 +1917,11 @@ fn generate_ca(ca: &Path, ca_name: &str) -> Result<()> {
         .self_signed(&ca_key)
         .context("生成本地 CA 证书失败")?;
 
-    // 服务端证书：本地代理拦截 claude.ai 系 TLS 用。SAN 覆盖官方域名与 localhost；
+    // 服务端证书：本地代理拦截 claude.ai 系 TLS 用。SAN 覆盖官方域名（含 *.frame.claudeusercontent.com）与 localhost；
     // "127.0.0.1" 会被解析成 IpAddress 类型的 SAN（不是 DNS）。有效期不超过 825 天
     // （Apple 对 TLS 服务端证书的要求），取 824 天留一天余量。
     let server_key = KeyPair::generate().context("生成本地服务私钥失败")?;
-    let mut server_params = CertificateParams::new(vec![
-        "claude.ai".into(),
-        "*.claude.ai".into(),
-        "claude.com".into(),
-        "*.claude.com".into(),
-        "anthropic.com".into(),
-        "*.anthropic.com".into(),
-        "claudeusercontent.com".into(),
-        "*.claudeusercontent.com".into(),
-        "localhost".into(),
-        "127.0.0.1".into(),
-    ])
-    .context("本地服务证书参数无效")?;
-    server_params.distinguished_name = distinguished_name("claude.ai");
-    server_params.is_ca = IsCa::NoCa;
-    server_params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-    server_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    server_params.use_authority_key_identifier_extension = true;
-    server_params.serial_number = Some(serial());
-    server_params.not_before = now - time::Duration::days(1);
-    server_params.not_after = now + time::Duration::days(824);
+    let server_params = build_server_cert_params(now)?;
     let issuer = Issuer::new(ca_params, &ca_key);
     let server_cert = server_params
         .signed_by(&server_key, &issuer)
@@ -4169,7 +4231,9 @@ fn strip_inherited_proxy(command: &mut Command) {
 /// - 仅注入 `ANTHROPIC_AUTH_TOKEN` 并移除继承的 `ANTHROPIC_API_KEY`，避免内置 Claude Code CLI 报 Auth conflict 警告；
 /// - 注入 `DESKTOP_CODE_DEFAULT_PERF_ENV` 性能默认项（`codeShareHome = true` 共用模式同样生效，仍可由 `extra_env` 或 `~/.claude/settings.json` 覆盖）；
 /// - 显式补充本地 CA 证书让内置 Claude Code（ccd）通过 `https://api.anthropic.com` TLS 校验；
-/// - 当未启用 `magpie-artifacts` 扩展时置空 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` 使原生 `claude-artifacts` MCP 自动挂载。
+/// - 当未启用 `magpie-artifacts` 扩展时，注入 `_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL=1` 并置空
+///   `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` / `DISABLE_TELEMETRY`，使 Claude Code 2.1.355 将本地代理识别为
+///   1P 端点并自动启用官方内置 `Artifact` 工具与本地 `/api/eval` 门控（遥测由本地代理完全拦截不外发）。
 fn apply_one_p_launch_env(
     command: &mut Command,
     root: &Path,
@@ -4200,11 +4264,21 @@ fn apply_one_p_launch_env(
             command.env_remove(name);
         }
     }
-    let has_explicit_nonessential = extra_env
-        .iter()
-        .any(|(name, _)| name.eq_ignore_ascii_case("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"));
-    if native_code_artifacts && (!has_explicit_nonessential || remote_control) {
-        command.env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "");
+    let has_explicit = |target: &str| {
+        extra_env
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case(target))
+    };
+    if native_code_artifacts {
+        if !has_explicit("_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL") {
+            command.env("_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL", "1");
+        }
+        if !has_explicit("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC") || remote_control {
+            command.env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "");
+        }
+        if !has_explicit("DISABLE_TELEMETRY") || remote_control {
+            command.env("DISABLE_TELEMETRY", "");
+        }
     }
 }
 
@@ -7230,7 +7304,19 @@ RGvMS5OzZFvnFlekIHE6c+6QK9QtWD7P+PkIpRa1D01cb9SwsRHqGfs7o2UbaZxs\n\
         );
         assert_eq!(
             native_env
+                .get("_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL")
+                .and_then(|v| v.as_deref()),
+            Some("1")
+        );
+        assert_eq!(
+            native_env
                 .get("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")
+                .and_then(|v| v.as_deref()),
+            Some("")
+        );
+        assert_eq!(
+            native_env
+                .get("DISABLE_TELEMETRY")
                 .and_then(|v| v.as_deref()),
             Some("")
         );
@@ -7255,6 +7341,10 @@ RGvMS5OzZFvnFlekIHE6c+6QK9QtWD7P+PkIpRa1D01cb9SwsRHqGfs7o2UbaZxs\n\
                 .and_then(|v| v.as_deref()),
             Some("")
         );
+        assert_eq!(
+            rc_env.get("DISABLE_TELEMETRY").and_then(|v| v.as_deref()),
+            Some("")
+        );
 
         // 3) 非 remote_control 且 extra_env 显式指定时尊重用户显式覆盖
         let mut explicit_cmd = Command::new("claude");
@@ -7263,7 +7353,10 @@ RGvMS5OzZFvnFlekIHE6c+6QK9QtWD7P+PkIpRa1D01cb9SwsRHqGfs7o2UbaZxs\n\
             temp.path(),
             50088,
             "tok-1",
-            &[("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(), "1".into())],
+            &[
+                ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(), "1".into()),
+                ("DISABLE_TELEMETRY".into(), "1".into()),
+            ],
             false,
             true,
         );
@@ -7272,6 +7365,10 @@ RGvMS5OzZFvnFlekIHE6c+6QK9QtWD7P+PkIpRa1D01cb9SwsRHqGfs7o2UbaZxs\n\
             explicit_env
                 .get("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")
                 .and_then(|v| v.as_deref()),
+            Some("1")
+        );
+        assert_eq!(
+            explicit_env.get("DISABLE_TELEMETRY").and_then(|v| v.as_deref()),
             Some("1")
         );
 
@@ -7283,7 +7380,63 @@ RGvMS5OzZFvnFlekIHE6c+6QK9QtWD7P+PkIpRa1D01cb9SwsRHqGfs7o2UbaZxs\n\
             magpie_env.get("NODE_EXTRA_CA_CERTS").and_then(|v| v.as_deref()),
             Some(ca_pem.to_str().unwrap())
         );
+        assert!(!magpie_env.contains_key("_CLAUDE_CODE_ASSUME_FIRST_PARTY_BASE_URL"));
         assert!(!magpie_env.contains_key("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"));
+        assert!(!magpie_env.contains_key("DISABLE_TELEMETRY"));
+    }
+
+    #[test]
+    fn refresh_server_cert_upgrades_legacy_server_cert_with_frame_subdomain_san_keeping_ca_intact() {
+        let temp = tempfile::tempdir().unwrap();
+        let ca_dir = temp.path().join("ca");
+        fs::create_dir_all(&ca_dir).unwrap();
+        let ca_name = "Test Claude Local CA";
+        generate_ca(&ca_dir, ca_name).unwrap();
+        let original_ca_pem = fs::read_to_string(ca_dir.join("ca.pem")).unwrap();
+        assert!(server_cert_has_san(
+            &ca_dir.join("server.crt"),
+            "*.frame.claudeusercontent.com"
+        ));
+
+        // 模拟旧版仅含 *.claudeusercontent.com 的 server.crt
+        let legacy_key = rcgen::KeyPair::generate().unwrap();
+        let mut legacy_params = rcgen::CertificateParams::new(vec![
+            "claude.ai".into(),
+            "*.claudeusercontent.com".into(),
+        ])
+        .unwrap();
+        legacy_params.is_ca = rcgen::IsCa::NoCa;
+        let ca_key = rcgen::KeyPair::from_pem(&fs::read_to_string(ca_dir.join("ca.key")).unwrap()).unwrap();
+        let mut ca_dn = rcgen::DistinguishedName::new();
+        ca_dn.push(rcgen::DnType::CommonName, ca_name);
+        let mut ca_params = rcgen::CertificateParams::default();
+        ca_params.distinguished_name = ca_dn;
+        ca_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let issuer = rcgen::Issuer::new(ca_params, &ca_key);
+        let legacy_cert = legacy_params.signed_by(&legacy_key, &issuer).unwrap();
+        write_private(&ca_dir.join("server.crt"), legacy_cert.pem().as_bytes()).unwrap();
+        write_private(&ca_dir.join("server.key"), legacy_key.serialize_pem().as_bytes()).unwrap();
+        assert!(!server_cert_has_san(
+            &ca_dir.join("server.crt"),
+            "*.frame.claudeusercontent.com"
+        ));
+
+        refresh_server_cert_with_existing_ca(&ca_dir, ca_name).unwrap();
+        assert_eq!(fs::read_to_string(ca_dir.join("ca.pem")).unwrap(), original_ca_pem);
+        assert!(server_cert_has_san(
+            &ca_dir.join("server.crt"),
+            "*.frame.claudeusercontent.com"
+        ));
+        #[cfg(target_os = "macos")]
+        {
+            let status = Command::new("/usr/bin/openssl")
+                .args(["verify", "-CAfile"])
+                .arg(ca_dir.join("ca.pem"))
+                .arg(ca_dir.join("server.crt"))
+                .status()
+                .unwrap();
+            assert!(status.success(), "upgraded server.crt must verify against existing ca.pem");
+        }
     }
 
     #[test]

@@ -705,3 +705,215 @@ test("MCP aligns with Claude Code 2.1.345 native protocol: describe_type, create
   assert.equal(frameResult.status, 200);
   assert.equal(frameResult.text, "<h1>中文空格</h1>");
 });
+
+test("frameDocument mints assetToken + capability tokens, injects __FRAME_PREAMBLE + kernel on viewer HTML only, and supports Claude Code 2.1.355 deploy/upload/db/blob/self/comments/base58/type-read APIs", async () => {
+  const root = makeTempDir();
+  const mockFrameAssets = {
+    readRuntimeManifest() {
+      return {
+        contentType: "application/json",
+        body: Buffer.from(JSON.stringify({
+          contract: "0.2.47",
+          kernel: "kernel.mock.js",
+        })),
+      };
+    },
+    readRuntime(rel) {
+      if (rel === "_runtime/kernel.mock.js") {
+        return { contentType: "application/javascript", body: Buffer.from("window.__MOCK_KERNEL__=1;") };
+      }
+      return null;
+    },
+    readTypeManifest(typeName) {
+      if (typeName === "design") {
+        return {
+          contract: "0.2.47",
+          capabilities: {
+            artifact: {},
+            db: { rules: [{ path: "", write: "owner" }] },
+            comments: { composer_only: true },
+            room: {},
+            downloads: {},
+            user: { scopes: ["profile"] },
+          },
+        };
+      }
+      return null;
+    },
+    listTypeFiles(typeName) {
+      if (typeName === "design") {
+        return [
+          { path: "index.html", size: 42, contentType: "text/html; charset=utf-8" },
+          { path: "SKILL.md", size: 15, contentType: "text/markdown; charset=utf-8" },
+        ];
+      }
+      return [];
+    },
+    readTypeFile(typeName, rel) {
+      if (typeName === "design" && rel === "index.html") {
+        return { contentType: "text/html; charset=utf-8", body: Buffer.from("<!doctype html><html><head><title>Design</title></head><body><div id='app'></div></body></html>") };
+      }
+      if (typeName === "design" && rel === "SKILL.md") {
+        return { contentType: "text/markdown; charset=utf-8", body: Buffer.from("# Design Guide\n") };
+      }
+      return null;
+    },
+    readLatestContract() {
+      return { contract: { version: "0.2.47" }, version: "0.2.47" };
+    },
+  };
+
+  const svc = createArtifactService({
+    artifactRoot: root,
+    origin: "https://claude.ai",
+    frameAssets: mockFrameAssets,
+    localAccount: { uuid: "11111111-1111-4111-8111-111111111111", email: "local@claude.local", displayName: "Local" },
+    localOrg: { uuid: "22222222-2222-4222-8222-222222222222" },
+    log: () => {},
+  });
+
+  const callApi = async (method, urlPath, body, headers = {}) => {
+    const { res, done } = mockRes();
+    const handled = svc.handleFrameApi(method, new URL(`https://claude.ai${urlPath}`), mockReq(method, urlPath, { body, headers }), res);
+    assert.equal(handled, true, `${method} ${urlPath} should be handled`);
+    return done;
+  };
+  const askHost = async (host, pathname, method = "GET", body, headers = {}) => {
+    const { res, done } = mockRes();
+    svc.handleFrameHost(mockReq(method, pathname, { body, headers }), res, new URL(`https://${host}${pathname}`), host);
+    return done;
+  };
+
+  // 1) create_options + types + type detail + type file
+  const opts = await callApi("GET", "/api/frame/create_options");
+  assert.equal(opts.status, 200);
+  assert.ok(opts.json.menu.items.some((i) => i.title === "Design" && i.on_open?.create_artifact?.type));
+  const typeDetail = await callApi("GET", "/api/frame/types/bcd2878f-a88d-4094-a616-8e39d8a5fd8a");
+  assert.equal(typeDetail.status, 200);
+  assert.match(typeDetail.json.instructions, /Design Guide/);
+  const typeSkill = await callApi("GET", "/api/frame/types/bcd2878f-a88d-4094-a616-8e39d8a5fd8a/files/SKILL.md");
+  assert.equal(typeSkill.status, 200);
+  assert.match(typeSkill.text, /Design Guide/);
+
+  // 2) Built-in type slug readable via GET /api/frame/:typeSlug & frame host (for Claude Code `read` on type_url)
+  const typeDoc = await callApi("GET", "/api/frame/bcd2878f-a88d-4094-a616-8e39d8a5fd8a");
+  assert.equal(typeDoc.status, 200);
+  assert.equal(typeDoc.json.id, "bcd2878f-a88d-4094-a616-8e39d8a5fd8a");
+  assert.ok(typeDoc.json.assetToken);
+  const typeHostSkill = await askHost("bcd2878f-a88d-4094-a616-8e39d8a5fd8a.frame.claudeusercontent.com", `/_f/${typeDoc.json.ver}/SKILL.md`);
+  assert.equal(typeHostSkill.status, 200);
+  assert.match(typeHostSkill.text, /Design Guide/);
+
+  // 3) Design artifact: frameDocument carries assetToken + capability tokens; index.html gets __FRAME_PREAMBLE + kernel; project/*.dc.html stays raw
+  const { id: designId } = svc.artifacts.createArtifact("design", "Landing Page");
+  const docRes = await callApi("GET", `/api/frame/${designId}`);
+  assert.equal(docRes.status, 200);
+  assert.match(docRes.json.assetToken, /^[a-z0-9_-]{24}\.22222222-2222-4222-8222-222222222222\.11111111-1111-4111-8111-111111111111\.\d+$/i);
+  assert.ok(docRes.json.capabilities.artifact?.token);
+  assert.ok(docRes.json.capabilities.db?.token);
+  assert.equal(docRes.json.capabilities.db?.config?.stream, false);
+  assert.equal(docRes.json.capabilities.comments?.config?.composer_only, true);
+  assert.equal(docRes.json.capabilities.comments?.policy, "none");
+  assert.equal(docRes.json.capabilities.comments?.token, undefined);
+
+  const designHost = `${designId}.claudeusercontent.com`;
+  const designHtml = await askHost(designHost, `/_f/${docRes.json.ver}/index.html`);
+  assert.equal(designHtml.status, 200);
+  assert.match(designHtml.text, /window\.__FRAME_PREAMBLE=/);
+  assert.match(designHtml.text, /window\.__MOCK_KERNEL__=1/);
+  const boardHtml = await askHost(designHost, `/_f/${docRes.json.ver}/project/Artboard-1.dc.html`);
+  assert.equal(boardHtml.status, 200);
+  assert.doesNotMatch(boardHtml.text, /__FRAME_PREAMBLE/);
+
+  // _files.json carries top-level `ver` and bare contentType without `; charset=utf-8`
+  const manifestRes = await askHost(designHost, `/_f/${docRes.json.ver}/_files.json`);
+  assert.equal(manifestRes.status, 200);
+  assert.equal(manifestRes.json.ver, docRes.json.ver);
+  assert.equal(manifestRes.json.files["index.html"].contentType, "text/html");
+
+  // /_t sets __Host-frame-asset-<ver> cookie on GET and 204 on POST renew
+  const tokenGet = await askHost(designHost, `/_t?v=${docRes.json.ver}&__frame_t=tok123`, "GET");
+  assert.equal(tokenGet.status, 302);
+  assert.match(String(tokenGet.headers["set-cookie"]), /__Host-frame-asset-/);
+  const tokenPost = await askHost(designHost, `/_t?v=${docRes.json.ver}`, "POST", "__frame_t=tok456&__frame_renew=1", { origin: "https://claude.ai" });
+  assert.equal(tokenPost.status, 204);
+
+  // 4) Base58 short ID resolution (Claude Code 2.1.355 `/artifact/<base58>`)
+  const ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+  const encodeBase58Uuid = (uuid) => {
+    let n = BigInt("0x" + uuid.replace(/-/g, ""));
+    let out = "";
+    while (n > 0n) { out = ALPHABET[Number(n % 58n)] + out; n /= 58n; }
+    return out.padStart(22, "1");
+  };
+  const b58 = encodeBase58Uuid(designId);
+  assert.equal(resolveId([designId], b58), designId);
+
+  // 5) deploy/prepare + upload + deploy/direct (manifest inline + staged sha256) + read/:id + standalone HTML rendering
+  const prep = await callApi("POST", "/api/frame/deploy/prepare", { title: "Code App" });
+  assert.equal(prep.status, 200);
+  const appId = prep.json.slug;
+  const staged = await callApi("POST", "/api/frame/upload", {
+    slug: appId,
+    files: [{ content: "body{background:#111}", encoding: "utf8" }],
+  });
+  assert.equal(staged.status, 200);
+  const cssSha = staged.json.files[0].sha256;
+  const deployed = await callApi("POST", "/api/frame/deploy/direct", {
+    slug: appId,
+    title: "Code App v2",
+    manifest: {
+      "index.html": { content: "<!doctype html><html><body><h1>From Code</h1></body></html>", contentType: "text/html" },
+      "theme.css": { sha256: cssSha, contentType: "text/css" },
+    },
+  });
+  assert.equal(deployed.status, 200);
+  const readBack = await callApi("GET", `/api/frame/read/${appId}`);
+  assert.equal(readBack.status, 200);
+  assert.equal(readBack.json.typeInstance, false);
+  assert.match(readBack.json.content, /From Code/);
+  const appCss = await askHost(`${appId}.frame.claudeusercontent.com`, `/_f/${deployed.json.ver}/theme.css`);
+  assert.equal(appCss.status, 200);
+  assert.equal(appCss.text, "body{background:#111}");
+
+  // 6) self/:id patch save + db/call + db/agent + blob upload/agent-upload/list/delete + comments + by-session + mcp/servers
+  const selfRes = await callApi("POST", `/api/frame/self/${designId}`, {
+    baseVersion: docRes.json.ver,
+    mode: "patch",
+    manifest: { "project/canvas.json": JSON.stringify({ title: "Saved By Canvas" }) },
+  });
+  assert.equal(selfRes.status, 200);
+  assert.equal(selfRes.json.ok, true);
+  assert.ok(selfRes.json.manifest["project/canvas.json"]);
+
+  const dbSet = await callApi("POST", `/api/frame/db/${designId}/call`, { verb: "set", path: "items/a", data: { score: 42 } });
+  assert.equal(dbSet.status, 200);
+  const dbAgentGet = await callApi("POST", "/api/frame/db/agent", { slug: designId, verb: "get", args: { path: "items/a" } });
+  assert.equal(dbAgentGet.status, 200);
+  assert.equal(dbAgentGet.json.exists, true);
+  assert.equal(dbAgentGet.json.data.score, 42);
+
+  const blobUp = await callApi("POST", `/api/frame/blob/${designId}/agent-upload`, "fake-png-bytes", { "content-type": "image/png" });
+  assert.equal(blobUp.status, 200);
+  assert.ok(blobUp.json.opaque_id);
+  const blobServed = await askHost(designHost, `/_blob/${blobUp.json.opaque_id}`);
+  assert.equal(blobServed.status, 200);
+  assert.equal(blobServed.text, "fake-png-bytes");
+  const blobList = await callApi("POST", `/api/frame/blob/${designId}/list`, {});
+  assert.equal(blobList.json.assets.length, 1);
+  const blobDel = await callApi("POST", `/api/frame/blob/${designId}/${blobUp.json.opaque_id}/delete`, {});
+  assert.equal(blobDel.json.deleted, true);
+
+  const commentPost = await callApi("POST", `/api/frame/comments/${designId}`, { body: "Looks great" });
+  assert.equal(commentPost.status, 200);
+  const commentGet = await callApi("GET", `/api/frame/comments/${designId}`);
+  assert.equal(commentGet.json.comments.length, 1);
+  assert.equal(commentGet.json.comments[0].body, "Looks great");
+
+  const bySession = await callApi("POST", "/api/frame/artifacts/by-session", { limit: 10 });
+  assert.equal(bySession.status, 200);
+  assert.ok(Array.isArray(bySession.json.artifacts));
+  const mcpServers = await callApi("GET", "/api/frame/mcp/servers");
+  assert.equal(mcpServers.status, 200);
+  assert.deepEqual(mcpServers.json, { consentMode: "server", servers: [] });
+});

@@ -121,10 +121,17 @@ export const PERSONAL_INVARIANTS = [
   },
   {
     id: "INV-CUSTOM-07",
-    title: "1P 模板本地能力权限解锁、Cowork @文件热修与 v6 桌面/Web 门控（浏览器地址栏、策略放行、定时任务、原地热回退、性能优化等）",
+    title: "1P 模板本地能力权限解锁、Cowork @文件热修与 v6 桌面/Web 门控（浏览器地址栏、策略放行、定时任务、原地热回退、原生 Artifacts 侧栏与性能优化等）",
     file: "crates/claude-local/runtime/proxy.mjs",
-    mustContain: ["normalizeCurrentUserAccess(", "enableLocalWebFeatures(result, template)", "handleBrowserExtensionPolicyCheck", "patchCoworkLocalFilesAsset(", "COWORK_HOME_LOCAL_FILES_BUG_RE", "recordExperienceDismissal(", "/api/web/domain_info/browser_extension", "/api/web/url_hash_check/browser_extension", '"4112513247"', '"3460532425"', '"3353525254"', '"2227402241"', '"3444158716"', '"3094990371"', '"2506458905"', '"2085122811"', '"1763140627"', '"959099749"', '"3377630395"', '"17519066"', '"4293378213"', '"4219913589"', '"2812812313"'],
+    mustContain: ["normalizeCurrentUserAccess(", "enableLocalWebFeatures(result, template)", "handleBrowserExtensionPolicyCheck", "patchCoworkLocalFilesAsset(", "COWORK_HOME_LOCAL_FILES_BUG_RE", "recordExperienceDismissal(", "/api/web/domain_info/browser_extension", "/api/web/url_hash_check/browser_extension", '"4112513247"', '"3460532425"', '"3353525254"', '"2227402241"', '"3444158716"', '"3094990371"', '"2506458905"', '"373905672"', '"2115990222"', '"3618796552"', '"1763140627"', '"3377630395"', '"17519066"', '"4293378213"', '"4219913589"', '"2812812313"'],
     fix: "检查 crates/claude-local/runtime/proxy.mjs 与 runtime.mjs 的 normalizeCurrentUserAccess、enableLocalWebFeatures、handleBrowserExtensionPolicyCheck、patchCoworkLocalFilesAsset 及 /api/desktop/features。",
+  },
+  {
+    id: "INV-CUSTOM-07C",
+    title: "本地 Frame Artifacts 运行时 Preamble/Kernel 注入、assetToken 与第三方计费头前缀缓存修复",
+    file: "crates/claude-local/runtime/artifacts.mjs",
+    mustContain: ["function injectFrameRuntime(", "function mintAssetToken(", "/api/frame/create_options", "/api/frame/db/"],
+    fix: "检查 crates/claude-local/runtime/artifacts.mjs 的 injectFrameRuntime、mintAssetToken 及 /api/frame/* 完整路由。",
   },
   {
     id: "INV-CUSTOM-07B",

@@ -1181,8 +1181,20 @@ test("Desktop OAuth on the main site preserves redirect state and scope across h
       body: { grant_type: "authorization_code", code: auth.json.code },
     });
     assert.equal(token.status, 200);
-    assert.equal(token.json.scope, scope);
+    assert.equal(token.json.scope, `${scope} user:mcp_servers`);
     assert.ok(token.json.access_token && token.json.refresh_token);
+
+    // 签发的本地 OAuth access_token 同样可直接通过外层 127.0.0.1 代理鉴权（供 Code 子进程使用）
+    const outerModels = await request(service, "/v1/models", {
+      auth: false,
+      extraHeaders: { authorization: `Bearer ${token.json.access_token}` },
+    });
+    assert.equal(outerModels.status, 200);
+    const outerDenied = await request(service, "/v1/models", {
+      auth: false,
+      extraHeaders: { authorization: "Bearer claude-local-access-unissued" },
+    });
+    assert.equal(outerDenied.status, 403);
 
     const revoke = await request(service, "/v1/oauth/token/revoke", {
       host,
@@ -1190,6 +1202,11 @@ test("Desktop OAuth on the main site preserves redirect state and scope across h
     });
     assert.equal(revoke.status, 200);
     assert.deepEqual(revoke.json, {});
+    const afterRevoke = await request(service, "/v1/models", {
+      auth: false,
+      extraHeaders: { authorization: `Bearer ${token.json.access_token}` },
+    });
+    assert.equal(afterRevoke.status, 403);
   }
   const refresh = await request(service, "/v1/oauth/token", {
     host: "claude.ai",
@@ -1218,8 +1235,11 @@ test("clean managed runtime uses synthetic bootstrap and configured catalogs wit
       { feature: "cobalt_plinth_gorse", status: "available" },
       { feature: "cobalt_plinth_fescue", status: "available" },
       { feature: "cobalt_plinth_org_sharing", status: "available" },
+      { feature: "omelette", status: "available" },
       { feature: "wiggle", status: "available" },
       { feature: "mcp_artifacts", status: "available" },
+      { feature: "cowork_browser_pane", status: "available" },
+      { feature: "claude_browser_extension", status: "blocked_by_entitlement" },
     ]);
     assert.equal(result.json.activeOrganization.settings.cobalt_plinth_bramble_enabled, true);
     assert.equal(result.json.activeOrganization.settings.cobalt_plinth_gorse_enabled, true);
@@ -1423,7 +1443,7 @@ test("Code OAuth beta header is stripped for API keys and local sessionKey encod
     body: { grant_type: "authorization_code", code: auth.json.code },
   });
   assert.equal(exchanged.status, 200);
-  assert.equal(exchanged.json.scope, scope);
+  assert.equal(exchanged.json.scope, `${scope} user:mcp_servers`);
   assert.ok(exchanged.json.access_token.startsWith("local-access-"));
 
   const oauthProfile = await request(service, "/api/oauth/profile", { host: "api.anthropic.com" });
@@ -2736,22 +2756,23 @@ test("free-tier recorded templates unlock local user access features and v6 desk
     assert.deepEqual(bootstrap.org_growthbook.features["1044983804"], { defaultValue: false }, "cowork_upsell_banner=false");
     const desktop = (await request(defaultInstance, "/api/desktop/features", { host: "claude.ai" })).json.features;
     for (const id of [
-      "17519066", "1037176078", "2885273120", "3990395613", "2464731750", "1856403889", "3868149774", "4137635339", "2404871234", "2506458905", "2085122811",
+      "17519066", "1037176078", "2885273120", "3990395613", "2464731750", "1856403889", "3868149774", "4137635339", "2404871234", "2506458905", "373905672",
+      "2115990222", "3618796552",
       "2486083521", "36693946", "2461748452",
       "4219913589", "2812812313", "1463346175",
-      "3035426859", "3596818853", "34744562",
+      "3596818853", "34744562",
       "613003975", "510851244",
       "714014285", "66187241",
       "478602036", "1192160640", "2487484738",
       "2371478310", "857846362",
       "162211072", "2120747855",
-      "2751228931", "1018455323", "2787100454", "874605702", "2821875191",
+      "2751228931", "874605702",
       "859980972", "2694715967", "1986102547",
       "1992087837", "3419386423",
       "2537760906", "2094727775",
       "3946462706", "4113347374",
       "275616732", "2572195078", "45599298",
-      "3094990371", "2844393040", "959099749", "2238464035",
+      "3094990371", "2844393040", "2238464035",
       "123929380", "245679952", "286376943", "1696890383", "2940196192", "3444158716", "3377630395",
     ]) {
       assert.equal(desktop[id].on, true, id);
@@ -2767,10 +2788,13 @@ test("free-tier recorded templates unlock local user access features and v6 desk
     // 4293378213（shouldAnnounceBridgeComputerUse）依赖云端 wss://bridge.claudeusercontent.com，无账号托管模式必须关闭防 401 重连风暴
     assert.equal(desktop["4293378213"].on, false, "4293378213 cloud bridge disabled in managed mode");
     assert.equal(desktop["4293378213"].value, false, "4293378213 value false in managed mode");
-    assert.equal(desktop["2115990222"], undefined, "cloud Frame artifacts pane gate is not forced on");
-    // 严禁下发 pageCodeCacheOffLatched（1817273986）、反向 killswitch（574954405 / 2341459129）、自动更新门控、拒答改模型（1703762832）与 Spare（2543758118）
-    for (const forbidden of ["1817273986", "574954405", "2341459129", "3366735351", "3023518717", "3691521536", "1460276729", "476513332", "1131777852", "3721802999", "1703762832", "2543758118"]) {
-      assert.equal(desktop[forbidden], undefined, `forbidden gate ${forbidden} must stay omitted`);
+    // 严禁下发 pageCodeCacheOffLatched（1817273986）、反向 killswitch（574954405 / 2341459129 / 1919449147 / 3908142173 / 3630423708）、自动更新门控、拒答改模型（1703762832）与 19.56994.1 已退役门控
+    for (const forbidden of [
+      "1817273986", "574954405", "2341459129", "1919449147", "3908142173", "3630423708",
+      "3366735351", "3023518717", "3691521536", "1460276729", "476513332", "1131777852", "3721802999", "1703762832", "2543758118",
+      "1018455323", "1328180239", "2085122811", "2787100454", "2821875191", "3035426859", "3322959098", "3892734450", "939257113", "959099749",
+    ]) {
+      assert.equal(desktop[forbidden], undefined, `forbidden or retired gate ${forbidden} must stay omitted`);
     }
   } finally {
     await stop(defaultInstance);
@@ -2797,14 +2821,14 @@ test("free-tier recorded templates unlock local user access features and v6 desk
     }
     const desktop = (await request(disabledInstance, "/api/desktop/features", { host: "claude.ai" })).json.features;
     for (const id of [
-      "17519066", "1037176078", "2885273120", "3990395613", "2464731750", "1856403889", "3868149774", "4137635339", "2404871234", "2506458905", "2085122811", "1763140627",
+      "17519066", "1037176078", "2885273120", "3990395613", "2464731750", "1856403889", "3868149774", "4137635339", "2404871234", "2506458905", "373905672", "1763140627",
       "4293378213", "2486083521", "36693946", "2461748452",
       "123929380", "245679952", "286376943", "1696890383", "2940196192", "3444158716", "3377630395",
     ]) {
       assert.equal(desktop[id].on, false, id);
       assert.equal(desktop[id].value, false, id);
     }
-    for (const id of ["4219913589", "2812812313", "1463346175", "3035426859", "3596818853", "34744562", "2371478310", "3094990371", "2844393040", "959099749", "2238464035", "874605702", "859980972", "2694715967", "1986102547"]) {
+    for (const id of ["4219913589", "2812812313", "1463346175", "3596818853", "34744562", "2371478310", "3094990371", "2844393040", "2238464035", "874605702", "859980972", "2694715967", "1986102547", "2115990222", "3618796552"]) {
       assert.equal(desktop[id].on, true, `${id} stays on when cowork/computerUse=0`);
       assert.equal(desktop[id].value, true, `${id} stays true when cowork/computerUse=0`);
     }
@@ -3946,7 +3970,7 @@ test("Remote Control bridge enables opt-in mobile server, exposes pairing info, 
     const desktopFeats = await request(remoteInst, "/api/desktop/features", { host: "claude.ai" });
     assert.equal(desktopFeats.status, 200);
     assert.equal(desktopFeats.json.features["2216414644"]?.value, true);
-    assert.equal(desktopFeats.json.features["939257113"]?.value, true);
+    assert.equal(desktopFeats.json.features["939257113"], undefined);
 
     // /api/eval* 与遥测接口在 claude.ai、api.anthropic.com 与明文 127.0.0.1 三条路径上均本地拦截且返回 tengu_ccr_bridge
     const upstreamBefore = received.length;
@@ -4107,24 +4131,24 @@ test("managed desktop features unlock Quick Write, Watch Record, Simulator, Arti
     assert.equal(f["1366886390"], undefined);
     // Simulator (iOS + Android + logs/clipboard/editor/inspector/previews/grpc + build cache)
     for (const id of [
-      "3577536076", "1403324732", "3608536666", "2852146080", "1110694084", "3892734450",
-      "2784298314", "1328180239", "596004596", "705531665", "1304447983",
-      "2088149064", "3824145208", "2476640756", "2948282628", "3322959098", "1566248881",
+      "3577536076", "1403324732", "3608536666", "2852146080", "1110694084",
+      "2784298314", "596004596", "705531665", "1304447983",
+      "2088149064", "3824145208", "2476640756", "2948282628", "1566248881",
     ]) {
       assert.equal(f[id].value, true, `simulator flag ${id} should be on`);
     }
     assert.equal(f["596112014"].value, "packages", "iOS simulator build cache should default to packages");
     assert.equal(f["1129419822"], undefined, "retired gate 1129419822 stays omitted");
     assert.equal(f["510851244"].value, true, "async gitStatus.listNewFiles gate 510851244 stays on");
-    for (const retired of ["1412563253", "1606357865", "2036470228", "3050791174", "3531779070", "3613815716", "4209944320", "846970509", "950465585", "3935945585", "114137935", "3182074789"]) {
+    for (const retired of ["1412563253", "1606357865", "2036470228", "3050791174", "3531779070", "3613815716", "4209944320", "846970509", "950465585", "3935945585", "114137935", "3182074789", "1328180239", "3322959098", "3892734450"]) {
       assert.equal(f[retired], undefined, `retired gate ${retired} stays omitted`);
     }
     // ArtifactApps tiers 1-3
     for (const id of ["2701212339", "3983690295", "3574866070"]) {
       assert.equal(f[id].value, true, `artifactApps flag ${id} should be on`);
     }
-    // Built-in browser defaults on with 19.28495.1 official + fork local flags, excluding cloud-only 1951152674 and retired gates
-    for (const id of ["17519066", "82412199", "519660009", "1037176078", "1856403889", "2885273120", "3990395613", "3424452980", "2464731750", "3868149774", "4137635339", "2404871234", "2506458905", "2085122811"]) {
+    // Built-in browser defaults on with 19.56994.1 official + fork local flags, excluding cloud-only 1951152674 and retired gates
+    for (const id of ["17519066", "82412199", "519660009", "1037176078", "1856403889", "2885273120", "3990395613", "3424452980", "2464731750", "3868149774", "4137635339", "2404871234", "2506458905", "373905672"]) {
       assert.equal(f[id].value, true, `builtinBrowser flag ${id} should default on`);
     }
     assert.deepEqual(f["1763140627"].value, { glideMaxMs: 250, restMs: 50, hoverAndScrollWait: false, jumpAfterIdleS: 300 });
@@ -4148,7 +4172,7 @@ test("managed desktop features unlock Quick Write, Watch Record, Simulator, Arti
   });
   try {
     const f = (await request(optOut, "/api/desktop/features", { host: "claude.ai" })).json.features;
-    for (const id of ["17519066", "82412199", "519660009", "1037176078", "1856403889", "2885273120", "3990395613", "3424452980", "2464731750", "3868149774", "4137635339", "2404871234", "2506458905", "2085122811", "1763140627", "2371478310", "134538538", "857846362"]) {
+    for (const id of ["17519066", "82412199", "519660009", "1037176078", "1856403889", "2885273120", "3990395613", "3424452980", "2464731750", "3868149774", "4137635339", "2404871234", "2506458905", "373905672", "1763140627", "2371478310", "134538538", "857846362"]) {
       assert.equal(f[id].value, false, `flag ${id} should disable independently`);
       assert.equal(f[id].on, false, `flag ${id} on should be false`);
     }
@@ -4993,4 +5017,63 @@ test("REST Chat preserves uploaded files and inline attachments across follow-up
     host: "claude.ai",
   });
   assert.equal(afterDel.status, 404);
+});
+
+test("managed mode exposes Claude Code 2.1.355 native Artifact eval gates, MCP discovery, cowork browser_pane_enabled, and PR #73 billing header stripping", async () => {
+  // 1) /api/eval/* returns official Artifact gates even without remote control enabled
+  for (const opts of [{ host: "claude.ai" }, { host: "api.anthropic.com" }, {}]) {
+    const ev = await request(service, "/api/eval/sdk-native-art", { ...opts, body: { attributes: {} } });
+    assert.equal(ev.status, 200);
+    for (const flag of [
+      "tengu_cobalt_plinth_damson",
+      "tengu_cobalt_plinth_lovage",
+      "tengu_cobalt_plinth_dataviz",
+      "tengu_cobalt_plinth_burnet",
+      "tengu_cobalt_plinth_alder",
+      "tengu_cobalt_plinth_willow",
+    ]) {
+      assert.equal(ev.json.features?.[flag]?.defaultValue, true, `${flag} enabled`);
+    }
+  }
+
+  // 2) /v1/mcp_servers & /api/directory/server-urls & CCR artifacts MCP routes
+  const mcpList = await request(service, "/v1/mcp_servers", { host: "api.anthropic.com" });
+  assert.equal(mcpList.status, 200);
+  assert.ok(Array.isArray(mcpList.json.data));
+  const dirUrls = await request(service, "/api/directory/server-urls", { host: "api.anthropic.com" });
+  assert.equal(dirUrls.status, 200);
+  assert.ok(Array.isArray(dirUrls.json?.urls) && dirUrls.json.urls.includes("https://claude.ai/api/artifacts/mcp"));
+  const oauthProfile = await request(service, "/api/oauth/profile", { host: "api.anthropic.com" });
+  assert.equal(oauthProfile.status, 200);
+  assert.equal(oauthProfile.json?.account?.email, "local@claude.local");
+  const ccrGet = await request(service, "/v1/code/mcp/ccr-artifacts", { host: "api.anthropic.com" });
+  assert.equal(ccrGet.status, 405);
+
+  // 3) cowork_settings defaults browser_pane_enabled=true when cowork+builtinBrowser are enabled
+  const cwSettings = await request(service, "/api/organizations/e0e877d3-8475-44a1-a501-4fc431b085ab/cowork_settings", {
+    host: "claude.ai",
+  });
+  assert.equal(cwSettings.status, 200);
+  assert.equal(cwSettings.json.browser_pane_enabled, true);
+
+  // 4) PR #73: strip x-anthropic-billing-header from third-party gateway /v1/messages (including >32KB fast-path payloads!)
+  const beforeCount = received.length;
+  const bigPrompt = "A".repeat(40 * 1024);
+  const billingRes = await request(service, "/v1/messages", {
+    body: {
+      model: modelIds[0],
+      max_tokens: 64,
+      system: [
+        { type: "text", text: "x-anthropic-billing-header: cc_version=2.1.355; cch=9f8e7;" },
+        { type: "text", text: "Stable system prompt" },
+      ],
+      messages: [{ role: "user", content: bigPrompt }],
+    },
+  });
+  assert.equal(billingRes.status, 200);
+  const forwarded = received[beforeCount];
+  assert.ok(forwarded, "large /v1/messages should reach gateway");
+  assert.equal(forwarded.body.system.length, 1);
+  assert.equal(forwarded.body.system[0].text, "Stable system prompt");
+  assert.equal(JSON.stringify(forwarded.body.system).includes("anthropic-billing"), false);
 });

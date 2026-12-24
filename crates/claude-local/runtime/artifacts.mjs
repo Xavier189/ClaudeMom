@@ -90,19 +90,43 @@ export function frameShortId(uuid) {
   return String(uuid).replace(/-/g, "").slice(0, 22);
 }
 
+const BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+
+function decodeBase58Uuid(value) {
+  if (typeof value !== "string" || value.length < 16 || value.length > 24) return null;
+  let num = 0n;
+  for (const ch of value) {
+    const digit = BASE58_ALPHABET.indexOf(ch);
+    if (digit < 0) return null;
+    num = num * 58n + BigInt(digit);
+  }
+  const hex = num.toString(16).padStart(32, "0");
+  if (hex.length !== 32) return null;
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
 /**
- * 由 uuid / 短 id（忽略连字符、唯一前缀匹配）找回 store 里真实存在的目录名。
+ * 由 uuid / hex 短 id / Base58 短 id（Claude Code 2.1.355 `/artifact/<base58>`）找回 store 里真实存在的目录名。
  * 只返回 names 里的值或 null，绝不回传调用方输入；前缀命中多于 1 项时视为歧义返回 null，
  * 避免短前缀误删/误改其他作品。
  */
 export function resolveId(names, value) {
   const raw = String(value || "");
-  if (!raw || !/^[0-9a-f-]+$/i.test(raw)) return null;
+  if (!raw || /[\\/\x00-\x1f\x7f]/.test(raw) || raw.includes("..")) return null;
   if (names.includes(raw)) return raw;
-  const needle = raw.replace(/-/g, "").toLowerCase();
-  if (needle.length < 8) return null;
-  const matches = names.filter((name) => name.replace(/-/g, "").toLowerCase().startsWith(needle));
-  return matches.length === 1 ? matches[0] : null;
+  if (/^[0-9a-f-]+$/i.test(raw)) {
+    const needle = raw.replace(/-/g, "").toLowerCase();
+    if (needle.length < 8) return null;
+    const matches = names.filter((name) => name.replace(/-/g, "").toLowerCase().startsWith(needle));
+    return matches.length === 1 ? matches[0] : null;
+  }
+  const decoded = decodeBase58Uuid(raw);
+  if (decoded) {
+    const needle = decoded.toLowerCase();
+    const hit = names.find((name) => name.toLowerCase() === needle);
+    if (hit) return hit;
+  }
+  return null;
 }
 
 function typeIndexPath(typeName) {
@@ -313,6 +337,7 @@ export function createArtifactService({
   officialAssets = null,
   frameAssets = null,
   localAccount = null,
+  localOrg = null,
   log = () => {},
 }) {
   const LOCAL_ACCOUNT = {
@@ -320,6 +345,183 @@ export function createArtifactService({
     name: String(localAccount?.name || "You"),
     email: String(localAccount?.email || "you@local"),
   };
+  const LOCAL_ORG_UUID = String(localOrg?.uuid || "11111111-1111-4111-8111-111111111111");
+  const FRAME_ORIGINS = origin === "https://claude.ai" ? ["https://claude.ai", "https://claude.com"] : [origin];
+
+  // 官方 Frame 能力描述符（对齐 app.asar frameLocalWorker.js ul 映射）。
+  const CAPABILITY_DESCRIPTORS = {
+    self: { carriesToken: true, policy: "none" },
+    artifact: { carriesToken: true, policy: "none" },
+    user: { carriesToken: true, policy: "none" },
+    db: { carriesToken: true, policy: "none" },
+    room: { carriesToken: false, policy: "none" },
+    assets: { carriesToken: true, policy: "none" },
+    sample: { carriesToken: true, policy: "prompt-at-first-use" },
+    mcp: { carriesToken: true, policy: "prompt-at-first-use" },
+    downloads: { carriesToken: false, policy: "per-use-confirm" },
+    network: { carriesToken: false, policy: "none" },
+    comments: { carriesToken: true, policy: "prompt-at-first-use" },
+    embed: { carriesToken: false, policy: "none" },
+    paste: { carriesToken: false, policy: "per-use-confirm" },
+    dictation: { carriesToken: false, policy: "prompt-at-first-use" },
+    call: { carriesToken: false, policy: "prompt-at-first-use" },
+    tts: { carriesToken: false, policy: "none" },
+    flags: { carriesToken: false, policy: "none" },
+    ui: { carriesToken: false, policy: "none" },
+  };
+
+  function frameTokenMac(parts) {
+    return crypto.createHash("sha256").update(parts.join("|")).digest("base64url").slice(0, 24);
+  }
+
+  function mintAssetToken(id, ver) {
+    const exp = Math.floor(Date.now() / 1000) + 3600;
+    const mac = frameTokenMac(["asset", id, ver, LOCAL_ORG_UUID, LOCAL_ACCOUNT.uuid, String(exp)]);
+    return `${mac}.${LOCAL_ORG_UUID}.${LOCAL_ACCOUNT.uuid}.${exp}`;
+  }
+
+  function mintCapToken(id, cap) {
+    const exp = Math.floor(Date.now() / 1000) + 3600;
+    const mac = frameTokenMac(["c", "s", cap, id, LOCAL_ORG_UUID, LOCAL_ACCOUNT.uuid, String(exp)]);
+    return `s.${mac}.${exp}`;
+  }
+
+  function mintConsentToken(id) {
+    const exp = Math.floor(Date.now() / 1000) + 3600;
+    const mac = frameTokenMac(["c", "", "consent", id, LOCAL_ORG_UUID, LOCAL_ACCOUNT.uuid, String(exp)]);
+    return `${mac}.${exp}`;
+  }
+
+  function mintViewerToken(id) {
+    return frameTokenMac(["viewer", id, LOCAL_ORG_UUID, LOCAL_ACCOUNT.uuid]);
+  }
+
+  function normalizeCapabilities(id, rawCaps) {
+    const out = {};
+    if (!rawCaps || typeof rawCaps !== "object") return out;
+    for (const [name, rawVal] of Object.entries(rawCaps)) {
+      // 已经归一化过的模板条目直接补 token 后保留。
+      if (rawVal && typeof rawVal === "object" && "config" in rawVal && "policy" in rawVal) {
+        const desc = CAPABILITY_DESCRIPTORS[name];
+        const entry = { ...rawVal };
+        if (desc?.carriesToken && !entry.token && !entry.optional) {
+          entry.token = mintCapToken(id, name);
+        }
+        out[name] = entry;
+        continue;
+      }
+      const desc = CAPABILITY_DESCRIPTORS[name];
+      if (!desc) continue;
+      const cfg = rawVal === true || rawVal == null || typeof rawVal !== "object" ? {} : { ...rawVal };
+      let normalizedCfg = cfg;
+      if (name === "db") {
+        normalizedCfg = {
+          poll: { visibleMs: 30_000, hiddenMs: 1_800_000 },
+          limits: { maxStreams: 64, maxFilters: 10, maxLimit: 1000, maxDocuments: 10_000 },
+          stream: false,
+          offline: false,
+          ...(Array.isArray(cfg.rules) ? { rules: cfg.rules } : {}),
+        };
+      } else if (name === "room") {
+        normalizedCfg = {
+          limits: { maxBytes: 4096, presenceHz: 30, keepaliveMs: 20_000, silenceMs: 150_000, maxPeers: 256 },
+          ...(cfg.topics && typeof cfg.topics === "object" ? { topics: cfg.topics } : {}),
+        };
+      }
+      const isComposerOnlyComments = name === "comments" && cfg.composer_only === true;
+      const carriesToken = isComposerOnlyComments ? false : desc.carriesToken;
+      const policy = isComposerOnlyComments ? "none" : desc.policy;
+      out[name] = {
+        config: normalizedCfg,
+        policy,
+        ...(carriesToken ? { token: mintCapToken(id, name) } : {}),
+      };
+    }
+    return out;
+  }
+
+  let cachedRuntimeManifest = undefined;
+  function readParsedRuntimeManifest() {
+    if (cachedRuntimeManifest !== undefined) return cachedRuntimeManifest;
+    const raw = frameAssets?.readRuntimeManifest?.();
+    if (!raw?.body) {
+      cachedRuntimeManifest = null;
+      return null;
+    }
+    try {
+      cachedRuntimeManifest = JSON.parse(raw.body.toString("utf8"));
+    } catch {
+      cachedRuntimeManifest = null;
+    }
+    return cachedRuntimeManifest;
+  }
+
+  const cachedKernelScripts = new Map();
+  function readKernelScript(manifest, contract) {
+    if (!manifest || typeof manifest !== "object") return "";
+    const isLegacy01 = typeof contract === "string" && /^0\.1\./.test(contract);
+    const kernelFile = (isLegacy01 && typeof manifest["kernel-0.1.x"] === "string")
+      ? manifest["kernel-0.1.x"]
+      : manifest.kernel;
+    if (typeof kernelFile !== "string" || !/^[A-Za-z0-9._-]+\.js$/.test(kernelFile)) return "";
+    if (cachedKernelScripts.has(kernelFile)) return cachedKernelScripts.get(kernelFile);
+    const asset = frameAssets?.readRuntime?.(`_runtime/${kernelFile}`);
+    let script = "";
+    if (asset?.body?.length) {
+      const code = asset.body.toString("utf8").trim();
+      if (code && !/<\/script/i.test(code) && !code.includes("<!--")) {
+        script = `<script>${code}</script>`;
+      }
+    }
+    cachedKernelScripts.set(kernelFile, script);
+    return script;
+  }
+
+  function buildFramePreambleScript(manifest, { contract = "", cred = null } = {}) {
+    const payload = { v: 1 };
+    if (cred) payload.cred = cred;
+    if (typeof contract === "string" && /^\d+\.\d+\.\d+/.test(contract)) payload.contract = contract;
+    payload.origins = FRAME_ORIGINS;
+    if (manifest && typeof manifest === "object") {
+      if (manifest.capabilities) payload.capabilities = manifest.capabilities;
+      if (manifest.transforms) payload.transforms = manifest.transforms;
+      if (manifest.comments) payload.comments = manifest.comments;
+      if (manifest.translate) payload.translate = manifest.translate;
+    }
+    const serialized = JSON.stringify(payload)
+      .replace(/</g, "\\u003c")
+      .replace(/>/g, "\\u003e")
+      .replace(/&/g, "\\u0026");
+    if (!serialized || /<\/script/i.test(serialized) || serialized.includes("<!--")) {
+      return '<script>window.__FRAME_PREAMBLE={"v":1}</script>';
+    }
+    return `<script>window.__FRAME_PREAMBLE=${serialized}</script>`;
+  }
+
+  /**
+   * 为 /_f/<ver>/* 返回的类型 HTML（如 design/index.html、slides/index.html）注入
+   * window.__FRAME_PREAMBLE 与内联 Frame Runtime Kernel（对齐官方 frameLocalWorker.js），
+   * 使 window.claude.self / window.claude.hot 等能力在应用脚本执行前就绪。
+   */
+  function injectFrameRuntime(htmlBody, { contract = "", cred = "query" } = {}) {
+    const html = Buffer.isBuffer(htmlBody) ? htmlBody.toString("utf8") : String(htmlBody || "");
+    if (!html || html.includes("window.__FRAME_PREAMBLE")) return Buffer.from(html, "utf8");
+    const manifest = readParsedRuntimeManifest();
+    const preamble = buildFramePreambleScript(manifest, { contract, cred });
+    const kernel = readKernelScript(manifest, contract);
+    const injection = preamble + kernel;
+    const headMatch = /<head\b[^>]*>/i.exec(html);
+    if (headMatch) {
+      const idx = headMatch.index + headMatch[0].length;
+      return Buffer.from(html.slice(0, idx) + injection + html.slice(idx), "utf8");
+    }
+    const doctypeMatch = /<!doctype\b[^>]*>/i.exec(html);
+    if (doctypeMatch) {
+      const idx = doctypeMatch.index + doctypeMatch[0].length;
+      return Buffer.from(html.slice(0, idx) + injection + html.slice(idx), "utf8");
+    }
+    return Buffer.from(injection + html, "utf8");
+  }
 
   // ── 存储 ───────────────────────────────────────────────────
   function storeRoot() {
@@ -389,10 +591,11 @@ export function createArtifactService({
     try {
       const meta = metaOf(id);
       const { versions, latest, first } = latestOf(id);
-      const type = typeOf(meta.type);
+      const isStandalone = meta.type === "html";
+      const type = isStandalone ? null : typeOf(meta.type);
       const createdAt = first?.createdAt || null;
       const updatedAt = latest?.createdAt || createdAt;
-      const title = meta.title || type.title;
+      const title = meta.title || (type ? type.title : "Untitled");
       const slugSource = String(meta.slug || title || id).toLowerCase();
       const slug = slugSource.replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || id;
       const hasFiles = Array.isArray(latest?.files) && latest.files.length > 0;
@@ -405,12 +608,12 @@ export function createArtifactService({
         owner_account: null,
         role: null,
         label: null,
-        description: type.description,
-        icon: type.icon,
-        tint: type.tint,
-        type_slug: type.slug,
-        type_title: type.title,
-        typeSlug: type.slug,
+        description: meta.description || (type ? type.description : ""),
+        icon: meta.icon || (type ? type.icon : "FileCode"),
+        tint: meta.tint || (type ? type.tint : "blue"),
+        type_slug: type ? type.slug : null,
+        type_title: type ? type.title : null,
+        typeSlug: type ? type.slug : null,
         created_at: createdAt,
         updated_at: updatedAt,
         createdAt,
@@ -437,8 +640,8 @@ export function createArtifactService({
         artifact_label_defs: [],
         outside_organization: false,
         title,
-        favicon: type.favicon,
-        icon_key: type.icon_key,
+        favicon: meta.favicon || (type ? type.favicon : "\u{1F310}"),
+        icon_key: type ? type.icon_key : "file",
         open_url: `${origin}/code/artifact/${id}`,
         short_id: frameShortId(id),
         last_viewed_at: meta.last_viewed_at || updatedAt,
@@ -497,6 +700,27 @@ export function createArtifactService({
     writeJson(path.join(dest, "desktop.json"), meta);
     log(`artifact duplicated ${id} -> ${newId}`);
     return { id: newId, url: `${origin}/code/artifact/${newId}` };
+  }
+
+  /** 新建一个独立 HTML 页面作品（供 Claude Code 内置 Artifact 工具 publish 使用）。 */
+  function createStandaloneArtifact(title = "", extraMeta = {}) {
+    const id = crypto.randomUUID();
+    const dir = dirOf(id);
+    fs.mkdirSync(dir, { recursive: true });
+    writeJson(path.join(dir, "desktop.json"), {
+      format: 1,
+      type: "html",
+      title: String(title || "Untitled"),
+      createdTitle: String(title || "Untitled"),
+      createdBySessionId: "",
+      ...extraMeta,
+    });
+    writeJson(path.join(dir, "artifact.json"), {
+      format: 1,
+      versions: [{ ver: "v1", createdAt: new Date().toISOString(), entry: "publish", files: [] }],
+    });
+    log(`artifact created ${id} type=html`);
+    return { id, url: `${origin}/code/artifact/${id}` };
   }
 
   /** 新建一个空作品，返回 uuid。 */
@@ -944,31 +1168,44 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
   }
 
   function frameManifest(ver, id) {
+    const bareMime = (ct) => String(ct || "application/octet-stream").split(";")[0].trim() || "application/octet-stream";
+    const meta = metaOf(id);
+    if (meta.type === "html") {
+      const { latest } = latestOf(id);
+      const files = {};
+      for (const entry of latest?.files || []) {
+        const { sha256: digest, size } = statBlob(id, entry);
+        files[entry[0]] = { sha256: digest, size, contentType: bareMime(entry[2] || mimeOf(entry[0])) };
+      }
+      return { ver: latest?.ver || ver, files };
+    }
     const diskFile = safeDiskPath(frameRoot, `runtime/${ver}/_files.json`);
     let manifest = diskFile ? readJson(diskFile, null) : null;
-    const meta = metaOf(id);
     const typeName = normalizedTypeName(meta);
     if (!manifest || typeof manifest !== "object") {
       const asarFiles = frameAssets?.listTypeFiles?.(typeName) || [];
       if (asarFiles.length) {
-        manifest = { files: {} };
+        manifest = { ver, files: {} };
         for (const f of asarFiles) {
           manifest.files[f.path] = {
+            sha256: f.sha256 || sha256(frameAssets?.readTypeFile?.(typeName, f.path)?.body || Buffer.alloc(0)),
             size: f.size,
-            contentType: f.contentType,
+            contentType: bareMime(f.contentType),
           };
         }
       } else if (typeName === "design_system") {
         const viewerBuf = Buffer.from(designSystemViewerHtml(id), "utf8");
         manifest = {
+          ver,
           files: {
-            "index.html": { sha256: sha256(viewerBuf), size: viewerBuf.length, contentType: "text/html; charset=utf-8" },
+            "index.html": { sha256: sha256(viewerBuf), size: viewerBuf.length, contentType: "text/html" },
           },
         };
       } else {
         return null;
       }
     }
+    if (!manifest.ver) manifest.ver = ver;
     if (!manifest.files || typeof manifest.files !== "object") manifest.files = {};
     for (const key of Object.keys(manifest.files)) {
       if (key.startsWith("project/")) delete manifest.files[key];
@@ -980,7 +1217,7 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
       manifest.files[entry[0]] = {
         sha256: digest,
         size,
-        contentType: entry[2] || mimeOf(entry[0]),
+        contentType: bareMime(entry[2] || mimeOf(entry[0])),
       };
     }
     // 空白 design：提供最小画布，避免查看器白屏。
@@ -1012,9 +1249,72 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
     return manifest;
   }
 
-  /** 作品文档：优先模板覆写，缺省从本机 app.asar 类型清单装配，保证无录制文件也可直接运行。 */
+  /** 作品文档：优先模板覆写，缺省从本机 app.asar 类型清单装配，并补齐 assetToken 与能力令牌，防止 frame-shell 进入 tokenless 裁剪分支。 */
   function frameDocument(id) {
     const meta = metaOf(id);
+    const isStandalone = meta.type === "html";
+    const { latest, first, versions } = latestOf(id);
+    const viewerToken = mintViewerToken(id);
+    const comments = readJson(path.join(dirOf(id), "comments.json"), []);
+    if (isStandalone) {
+      const ver = latest?.ver || "v1";
+      const contract = meta.contract || latestContract().version || "0.2.47";
+      const rawCaps = meta.capabilities && typeof meta.capabilities === "object"
+        ? meta.capabilities
+        : { artifact: {}, db: {}, downloads: {}, user: { scopes: ["profile"] } };
+      const capabilities = normalizeCapabilities(id, rawCaps);
+      const files = (latest?.files || []).map((entry) => {
+        const { sha256: digest, size } = statBlob(id, entry);
+        return { path: entry[0], size, contentType: entry[2] || mimeOf(entry[0]), sha256: digest };
+      });
+      return {
+        kind: "authed",
+        id,
+        ver,
+        live: ver,
+        liveEntry: latest?.entry || "publish",
+        seq: versions.length || 1,
+        typeInstance: false,
+        assetToken: mintAssetToken(id, ver),
+        contract,
+        runtime: { contract, changes: [] },
+        capabilities,
+        perm: { role: "owner", mode: "org", users: [], version: 1 },
+        author: { account_uuid: LOCAL_ACCOUNT.uuid, email: LOCAL_ACCOUNT.email },
+        viewer: {
+          id: viewerToken,
+          owner: true,
+          can_edit: true,
+          account: LOCAL_ACCOUNT.uuid,
+          profile: true,
+          email: true,
+          peers: true,
+          token: viewerToken,
+        },
+        title: meta.title || "Untitled",
+        favicon: meta.favicon || "\u{1F310}",
+        icon: meta.icon || "FileCode",
+        tint: meta.tint || "blue",
+        viewerPath: `/artifact/${frameShortId(id)}`,
+        hot: true,
+        singleUser: true,
+        sameOrg: true,
+        permissionsEnabled: true,
+        copyPageLinkEnabled: true,
+        commentsEnabled: true,
+        commentsArtifactLevelEnabled: true,
+        commentSectionsEnabled: true,
+        commentRegionsEnabled: true,
+        ...(Array.isArray(comments) && comments.length > 0 ? {} : { commentsEmpty: true }),
+        artifactFilesEnabled: true,
+        publishPreconditions: true,
+        downloadsExtendedTypes: true,
+        consentToken: mintConsentToken(id),
+        files,
+        created_at: first?.createdAt || null,
+        updated_at: latest?.createdAt || null,
+      };
+    }
     const typeName = normalizedTypeName(meta);
     const type = typeOf(typeName);
     const template = templateFor(typeName);
@@ -1029,18 +1329,19 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
         ? [{ path: "index.html", size: Buffer.byteLength(designSystemViewerHtml(id), "utf8"), contentType: "text/html; charset=utf-8" }]
         : asarBaseFiles;
     const baseFiles = template?.files ? [...template.files] : fallbackFiles;
+    const contract = template?.contract || template?.runtime?.contract || asarManifest?.contract || latestContract().version || "0.2.47";
+    const rawCaps = template?.capabilities || asarManifest?.capabilities || {};
+    const capabilities = normalizeCapabilities(id, rawCaps);
     const doc = template
       ? { ...template }
       : {
           kind: "authed",
           ver: runtimeVersion(typeName),
           typeInstance: true,
-          contract: asarManifest?.contract || latestContract().version || "0.2.47",
-          capabilities: asarManifest?.capabilities || {},
-          perm: { role: "owner" },
+          contract,
+          perm: { role: "owner", mode: "org", users: [], version: 1 },
           files: baseFiles,
         };
-    const { latest, first } = latestOf(id);
     const projectFiles = ((latest?.files) || []).map((entry) => {
       const { sha256: digest, size } = statBlob(id, entry);
       return {
@@ -1052,6 +1353,24 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
     });
     if (!doc.kind) doc.kind = "authed";
     if (!doc.ver) doc.ver = runtimeVersion(typeName);
+    if (!doc.assetToken) doc.assetToken = mintAssetToken(id, doc.ver);
+    const hasWriteCap = Boolean((capabilities.artifact ?? capabilities.self)?.token);
+    doc.contract = contract;
+    doc.runtime = doc.runtime || { contract, changes: [] };
+    doc.capabilities = capabilities;
+    doc.perm = { role: "owner", mode: "org", users: [], version: 1, ...(doc.perm || {}) };
+    doc.author = doc.author || { account_uuid: LOCAL_ACCOUNT.uuid, email: LOCAL_ACCOUNT.email };
+    doc.viewer = {
+      id: viewerToken,
+      owner: true,
+      can_edit: true,
+      account: LOCAL_ACCOUNT.uuid,
+      profile: true,
+      email: true,
+      peers: true,
+      token: viewerToken,
+      ...(doc.viewer || {}),
+    };
     doc.title = meta.title || type.title;
     doc.favicon = type.favicon;
     doc.icon = type.icon;
@@ -1061,10 +1380,287 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
     doc.type = { ...(doc.type || {}), slug: type.slug };
     doc.viewerPath = `/artifact/${frameShortId(id)}`;
     doc.id = id;
+    doc.live = doc.ver;
+    doc.liveEntry = latest?.entry || "publish";
+    doc.seq = versions.length || 1;
+    doc.hot = true;
+    doc.singleUser = true;
+    doc.sameOrg = true;
+    doc.permissionsEnabled = true;
+    doc.copyPageLinkEnabled = true;
+    doc.commentsEnabled = true;
+    doc.commentsArtifactLevelEnabled = true;
+    doc.commentSectionsEnabled = true;
+    doc.commentRegionsEnabled = true;
+    if (!Array.isArray(comments) || comments.length === 0) doc.commentsEmpty = true;
+    if (hasWriteCap) {
+      doc.artifactFilesEnabled = true;
+      doc.publishPreconditions = true;
+    }
+    if ("downloads" in capabilities) doc.downloadsExtendedTypes = true;
+    if (!doc.consentToken) doc.consentToken = mintConsentToken(id);
     doc.files = (doc.files || []).filter((file) => !String(file.path).startsWith("project/")).concat(projectFiles);
     doc.created_at = first?.createdAt || doc.created_at || null;
     doc.updated_at = latest?.createdAt || doc.updated_at || null;
     return doc;
+  }
+
+  // ── 本地 db / blob / comments 持久化辅助 ────────────────────
+  function readRawBody(req) {
+    return new Promise((resolve) => {
+      const chunks = [];
+      let size = 0;
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        resolve(Buffer.concat(chunks));
+      };
+      req.on("data", (chunk) => {
+        if (size < MAX_BODY_BYTES) {
+          chunks.push(chunk);
+          size += chunk.length;
+        }
+      });
+      req.on("end", finish);
+      req.on("error", finish);
+    });
+  }
+
+  function dbFilePath(id) {
+    return path.join(dirOf(id), "db.json");
+  }
+
+  function readDbStore(id) {
+    const raw = readJson(dbFilePath(id), null);
+    return raw && typeof raw === "object" && raw.docs && typeof raw.docs === "object" ? raw : { docs: {} };
+  }
+
+  function writeDbStore(id, store) {
+    writeJson(dbFilePath(id), store);
+  }
+
+  function normalizeDbPath(rawPath) {
+    const clean = String(rawPath || "").replace(/^\/+|\/+$/g, "");
+    if (!clean || clean.includes("..") || /[\x00-\x1f\x7f\\]/.test(clean)) return null;
+    return clean;
+  }
+
+  function matchesWhereClause(data, clause) {
+    if (!clause || typeof clause !== "object") return true;
+    const field = String(clause.field || "");
+    if (!field) return true;
+    let val = data;
+    for (const seg of field.split(".")) {
+      if (val && typeof val === "object" && Object.hasOwn(val, seg)) val = val[seg];
+      else { val = undefined; break; }
+    }
+    const target = clause.value;
+    switch (clause.op) {
+      case "eq": case "==": return val === target;
+      case "ne": case "!=": return val !== target;
+      case "lt": case "<": return val != null && target != null && val < target;
+      case "lte": case "<=": return val != null && target != null && val <= target;
+      case "gt": case ">": return val != null && target != null && val > target;
+      case "gte": case ">=": return val != null && target != null && val >= target;
+      case "in": return Array.isArray(target) && target.includes(val);
+      case "array-contains": return Array.isArray(val) && val.includes(target);
+      default: return true;
+    }
+  }
+
+  function runDbVerb(id, reqBody) {
+    const store = readDbStore(id);
+    const docs = store.docs;
+    const verb = String(reqBody?.verb || "");
+    const nowIso = new Date().toISOString();
+
+    const applySingle = (op) => {
+      const v = String(op?.verb || op?.op || "");
+      const docPath = normalizeDbPath(op?.path);
+      if (v === "get") {
+        if (!docPath) return { exists: false };
+        const entry = docs[docPath];
+        return entry
+          ? { exists: true, path: docPath, data: entry.data, version: entry.version, updatedAt: entry.updatedAt }
+          : { exists: false, path: docPath };
+      }
+      if (v === "set" || v === "update") {
+        if (!docPath) throw new Error("invalid path");
+        const prev = docs[docPath];
+        if (v === "update" && !prev) return { exists: false, path: docPath };
+        const payload = op.data && typeof op.data === "object" && !Array.isArray(op.data) ? op.data : {};
+        const nextData = v === "set" && op.replace === true
+          ? payload
+          : { ...(prev?.data && typeof prev.data === "object" ? prev.data : {}), ...payload };
+        const nextVer = (Number(prev?.version) || 0) + 1;
+        docs[docPath] = { data: nextData, version: nextVer, updatedAt: nowIso };
+        return { exists: true, path: docPath, data: nextData, version: nextVer, updatedAt: nowIso };
+      }
+      if (v === "delete") {
+        if (!docPath) return { deleted: false };
+        const existed = Object.hasOwn(docs, docPath);
+        delete docs[docPath];
+        return { deleted: existed, path: docPath };
+      }
+      if (v === "acquire") {
+        if (!docPath) throw new Error("invalid path");
+        const nextData = op.data && typeof op.data === "object" ? op.data : {};
+        const nextVer = (Number(docs[docPath]?.version) || 0) + 1;
+        docs[docPath] = { data: { ...nextData, holder: op.holder || LOCAL_ACCOUNT.uuid }, version: nextVer, updatedAt: nowIso };
+        return { acquired: true, path: docPath, version: nextVer, updatedAt: nowIso };
+      }
+      if (v === "list" || v === "query") {
+        const col = normalizeDbPath(op.collection || "");
+        const prefix = col ? `${col}/` : "";
+        let rows = Object.entries(docs)
+          .filter(([k]) => !prefix || k.startsWith(prefix))
+          .map(([k, entry]) => ({ path: k, id: k.slice(prefix.length), data: entry.data, version: entry.version, updatedAt: entry.updatedAt }));
+        if (v === "query" && Array.isArray(op.where)) {
+          rows = rows.filter((row) => op.where.every((clause) => matchesWhereClause(row.data, clause)));
+        }
+        if (v === "query" && op.orderBy && typeof op.orderBy === "object" && op.orderBy.field) {
+          const field = String(op.orderBy.field);
+          const desc = String(op.orderBy.direction || "asc").toLowerCase() === "desc";
+          rows.sort((a, b) => {
+            const av = a.data?.[field];
+            const bv = b.data?.[field];
+            if (av === bv) return a.path.localeCompare(b.path);
+            if (av == null) return 1;
+            if (bv == null) return -1;
+            return (av < bv ? -1 : 1) * (desc ? -1 : 1);
+          });
+        } else {
+          rows.sort((a, b) => a.path.localeCompare(b.path));
+        }
+        const limit = Math.min(Math.max(Number(op.limit) || 100, 1), 1000);
+        let start = 0;
+        if (typeof op.cursor === "string" && op.cursor) {
+          const idx = rows.findIndex((row) => row.path > op.cursor);
+          start = idx >= 0 ? idx : rows.length;
+        }
+        const slice = rows.slice(start, start + limit);
+        const nextCursor = start + limit < rows.length && slice.length ? slice.at(-1).path : "";
+        return { docs: slice, nextCursor };
+      }
+      throw new Error(`unsupported db verb: ${v}`);
+    };
+
+    if (verb === "batch") {
+      const ops = Array.isArray(reqBody.ops) ? reqBody.ops : [];
+      const results = ops.map((op) => applySingle(op));
+      writeDbStore(id, store);
+      return { results };
+    }
+    const result = applySingle(reqBody);
+    if (["set", "update", "delete", "acquire"].includes(verb)) {
+      writeDbStore(id, store);
+    }
+    return result;
+  }
+
+  function stagedBlobsDir() {
+    return path.join(artifactRoot, "_staged_blobs");
+  }
+
+  function stageBlob(id, buf) {
+    const digest = sha256(buf);
+    if (id && fs.existsSync(dirOf(id))) {
+      fs.mkdirSync(path.join(dirOf(id), "blobs"), { recursive: true });
+      fs.writeFileSync(blobPath(id, digest), buf);
+    }
+    const dir = stagedBlobsDir();
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, digest), buf);
+    return digest;
+  }
+
+  function readStagedBlob(id, digest) {
+    const clean = String(digest || "").toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(clean)) return null;
+    if (id) {
+      const p1 = blobPath(id, clean);
+      if (fs.existsSync(p1)) {
+        try { return fs.readFileSync(p1); } catch {}
+      }
+    }
+    const p2 = path.join(stagedBlobsDir(), clean);
+    if (fs.existsSync(p2)) {
+      try { return fs.readFileSync(p2); } catch {}
+    }
+    return null;
+  }
+
+  function builtinTypeDocument(typeName) {
+    const type = typeOf(typeName);
+    const ver = runtimeVersion(typeName);
+    const asarManifest = frameAssets?.readTypeManifest?.(typeName) || null;
+    const contract = asarManifest?.contract || latestContract().version || "0.2.47";
+    const files = (frameAssets?.listTypeFiles?.(typeName) || []).map((f) => ({
+      path: f.path,
+      size: f.size,
+      contentType: f.contentType,
+    }));
+    const viewerToken = mintViewerToken(type.slug);
+    return {
+      kind: "authed",
+      id: type.slug,
+      ver,
+      live: ver,
+      liveEntry: "publish",
+      seq: 1,
+      typeInstance: false,
+      assetToken: mintAssetToken(type.slug, ver),
+      contract,
+      runtime: { contract, changes: [] },
+      capabilities: normalizeCapabilities(type.slug, asarManifest?.capabilities || {}),
+      perm: { role: "reader", mode: "org", users: [], version: 1 },
+      author: { account_uuid: LOCAL_ACCOUNT.uuid, email: LOCAL_ACCOUNT.email },
+      viewer: {
+        id: viewerToken,
+        owner: false,
+        can_edit: false,
+        account: LOCAL_ACCOUNT.uuid,
+        profile: true,
+        email: false,
+        peers: false,
+        token: viewerToken,
+      },
+      title: type.title,
+      favicon: type.favicon,
+      icon: type.icon,
+      tint: type.tint,
+      viewerPath: `/code/artifact/${type.slug}`,
+      hot: false,
+      singleUser: true,
+      sameOrg: true,
+      artifactFilesEnabled: true,
+      files,
+    };
+  }
+
+  function uploadsDirOf(id) {
+    return path.join(dirOf(id), "uploads");
+  }
+
+  function readUploadsIndex(id) {
+    const raw = readJson(path.join(uploadsDirOf(id), "index.json"), {});
+    return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  }
+
+  function writeUploadsIndex(id, index) {
+    writeJson(path.join(uploadsDirOf(id), "index.json"), index);
+  }
+
+  function uploadRecordToJson(blobId, entry) {
+    return {
+      id: blobId,
+      url: `/_blob/${blobId}`,
+      content_type: entry.contentType || "application/octet-stream",
+      size_bytes: entry.size || 0,
+      sha256: entry.sha256 || "",
+      created_at: entry.createdAt || new Date().toISOString(),
+    };
   }
 
   // ── HTTP 小工具 ─────────────────────────────────────────────
@@ -1146,9 +1742,17 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
       readBody(req).then(() => json(res, { ok: true }));
       return true;
     }
+    if (method === "GET" && p === "/api/frame/create_options") {
+      const items = Object.values(TYPES).map((type) => ({
+        title: type.title,
+        on_open: { create_artifact: { type: type.slug } },
+      }));
+      json(res, { menu: { items, more: [] } });
+      return true;
+    }
     if (method === "GET" && p === "/api/frame/types") {
       json(res, {
-        types: Object.entries(TYPES).map(([name, type]) => ({
+        types: Object.entries(TYPES).map(([name, type], order) => ({
           slug: type.slug,
           title: type.title,
           favicon: type.favicon,
@@ -1157,6 +1761,8 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
           icon_key: type.icon_key,
           description: type.description,
           show_in_create_menus: true,
+          connector_domains_withheld: [],
+          new_menu: { order, above_more: true },
           name,
         })),
       });
@@ -1178,6 +1784,45 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
           }
         });
     };
+    if (method === "GET" && /^\/api\/frame\/types\/[^/]+$/.test(p)) {
+      const slug = safeDecode(p.split("/")[4]);
+      const typeName = slug ? typeBySlug(slug, null) : null;
+      if (!typeName) return json(res, { error: { type: "not_found_error" } }, 404), true;
+      const type = typeOf(typeName);
+      const asarManifest = frameAssets?.readTypeManifest?.(typeName) || null;
+      const docFiles = listTypeDocFiles(typeName);
+      const instructions = readTypeInstructions(typeName);
+      json(res, {
+        slug: type.slug,
+        name: typeName,
+        title: type.title,
+        description: type.description,
+        icon: type.icon,
+        tint: type.tint,
+        favicon: type.favicon,
+        contract: asarManifest?.contract || latestContract().version || "0.2.47",
+        capabilities: asarManifest?.capabilities || {},
+        creatable: true,
+        content: { kept_in: "files", index: typeIndexPath(typeName) },
+        files: docFiles.map((f) => ({ path: f })),
+        file_paths: docFiles,
+        has_instructions: Boolean(instructions),
+        instructions,
+      });
+      return true;
+    }
+    const typeFileMatch = method === "GET" && p.match(/^\/api\/frame\/types\/([^/]+)\/files\/(.+)$/);
+    if (typeFileMatch) {
+      const slug = safeDecode(typeFileMatch[1]);
+      const rel = safeDecode(typeFileMatch[2]);
+      const typeName = slug ? typeBySlug(slug, null) : null;
+      const cleanRel = rel ? sanitizeRelPath(rel) : null;
+      if (!typeName || !cleanRel) return json(res, { error: { type: "not_found_error" } }, 404), true;
+      const item = frameAssets?.readTypeFile?.(typeName, cleanRel);
+      if (!item) return json(res, { error: { type: "not_found_error" } }, 404), true;
+      send(res, 200, item.contentType, item.body);
+      return true;
+    }
     if (method === "GET" && /^\/api\/frame\/types\/[^/]+\/instances$/.test(p)) {
       const slug = safeDecode(p.split("/")[4]);
       if (slug === null) return json(res, { error: { type: "invalid_request_error" } }, 400), true;
@@ -1196,8 +1841,216 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
           if (parsed && typeof parsed.title === "string") title = parsed.title;
         } catch {}
         const typeName = typeBySlug(slug);
+        const type = typeOf(typeName);
         const { id } = createArtifact(typeName, title);
-        json(res, { slug: id, id, url: `${origin}/code/artifact/${id}`, type_slug: typeOf(typeName).slug });
+        const docFiles = listTypeDocFiles(typeName);
+        const instructions = readTypeInstructions(typeName);
+        json(res, {
+          slug: id,
+          id,
+          uuid: id,
+          ver: "v1",
+          version: "v1",
+          live: "v1",
+          type_version: runtimeVersion(typeName),
+          title: title || type.title,
+          url: `${origin}/code/artifact/${id}`,
+          type: typeName,
+          type_slug: type.slug,
+          content: { kept_in: "files", index: typeIndexPath(typeName) },
+          files: docFiles,
+          instructions,
+        });
+      });
+      return true;
+    }
+    // Claude Code 2.1.355 内置 Artifact 工具发布与读取接口（/deploy/prepare、/deploy/direct、/upload、/read/:id、/db/agent）。
+    if (method === "POST" && p === "/api/frame/deploy/prepare") {
+      withBody(req, res, (raw) => {
+        let body = {};
+        try { body = JSON.parse(raw || "{}") || {}; } catch {}
+        const existingSlug = body.slug || body.id || "";
+        let id = existingSlug ? resolveId(names(), normalizeIdCandidate(existingSlug)) : null;
+        if (existingSlug && !id) return json(res, { error: { type: "not_found_error" } }, 404);
+        if (!id) {
+          id = createStandaloneArtifact(typeof body.title === "string" ? body.title : "").id;
+        }
+        const { latest } = latestOf(id);
+        json(res, {
+          slug: id,
+          id,
+          uuid: id,
+          version: latest?.ver || "v1",
+          ver: latest?.ver || "v1",
+          url: `${origin}/code/artifact/${id}`,
+        });
+      });
+      return true;
+    }
+    if (method === "POST" && p === "/api/frame/deploy/direct") {
+      withBody(req, res, (raw) => {
+        let body = {};
+        try { body = JSON.parse(raw || "{}") || {}; } catch {}
+        const existingSlug = body.slug || body.id || "";
+        let id = existingSlug ? resolveId(names(), normalizeIdCandidate(existingSlug)) : null;
+        if (!id) {
+          id = createStandaloneArtifact(typeof body.title === "string" ? body.title : "").id;
+        }
+        const metaPatch = {};
+        if (typeof body.title === "string" && body.title.trim()) metaPatch.title = body.title.trim();
+        if (typeof body.description === "string") metaPatch.description = body.description;
+        if (typeof body.icon === "string" && body.icon.trim()) metaPatch.icon = body.icon.trim();
+        if (typeof body.favicon === "string" && body.favicon.trim()) metaPatch.favicon = body.favicon.trim();
+        if (typeof body.contract === "string" && body.contract.trim()) metaPatch.contract = body.contract.trim();
+        if (body.capabilities && typeof body.capabilities === "object" && !Array.isArray(body.capabilities)) {
+          metaPatch.capabilities = body.capabilities;
+        }
+        if (Object.keys(metaPatch).length) patchMeta(id, metaPatch);
+
+        const stagedFiles = [];
+        const remove = Array.isArray(body.remove) ? [...body.remove] : [];
+        if (typeof body.content === "string") {
+          stagedFiles.push({ path: "index.html", content: body.content, content_type: "text/html; charset=utf-8" });
+        }
+        if (body.manifest && typeof body.manifest === "object" && !Array.isArray(body.manifest)) {
+          for (const [relPath, entry] of Object.entries(body.manifest)) {
+            const clean = sanitizeRelPath(relPath);
+            if (!clean) continue;
+            if (entry === null) {
+              remove.push(clean);
+              continue;
+            }
+            if (typeof entry === "string") {
+              stagedFiles.push({ path: clean, content: entry, content_type: mimeOf(clean) });
+              continue;
+            }
+            if (entry && typeof entry === "object") {
+              const ct = entry.contentType || entry.content_type || mimeOf(clean);
+              if (typeof entry.content === "string" || typeof entry.text === "string" || typeof entry.body === "string") {
+                const encoding = entry.encoding === "base64" ? "base64" : "utf8";
+                const rawContent = typeof entry.content === "string"
+                  ? entry.content
+                  : (typeof entry.text === "string" ? entry.text : entry.body);
+                stagedFiles.push({ path: clean, content: rawContent, encoding, content_type: ct });
+              } else if (typeof entry.sha256 === "string" && /^[0-9a-f]{64}$/i.test(entry.sha256)) {
+                const digest = entry.sha256.toLowerCase();
+                const stagedBuf = readStagedBlob(id, digest);
+                if (stagedBuf) {
+                  stagedFiles.push({ path: clean, content: stagedBuf, content_type: ct });
+                }
+              }
+            }
+          }
+        }
+        if (body.files !== undefined) {
+          const { files: extraFiles, extraRemove } = normalizePublishFilesArg(body.files);
+          stagedFiles.push(...extraFiles);
+          remove.push(...extraRemove);
+        }
+        const result = stagedFiles.length || remove.length
+          ? publishVersion(id, stagedFiles, {
+              title: metaPatch.title,
+              remove,
+              mode: body.mode === "replace" ? "replace" : "patch",
+            })
+          : { ver: latestOf(id).latest?.ver || "v1", files: (latestOf(id).latest?.files || []).length };
+        json(res, {
+          slug: id,
+          id,
+          uuid: id,
+          version: result.ver,
+          ver: result.ver,
+          url: `${origin}/code/artifact/${id}`,
+          owned: true,
+        });
+      });
+      return true;
+    }
+    if (method === "POST" && p === "/api/frame/upload") {
+      withBody(req, res, (raw) => {
+        let body = {};
+        try { body = JSON.parse(raw || "{}") || {}; } catch {}
+        const targetSlug = body.slug || body.id || "";
+        const id = targetSlug ? resolveId(names(), normalizeIdCandidate(targetSlug)) : null;
+        if (Array.isArray(body.files)) {
+          const outFiles = [];
+          for (const item of body.files) {
+            if (!item || typeof item !== "object") continue;
+            const encoding = item.encoding === "base64" || typeof item.bytes === "string" ? "base64" : "utf8";
+            const rawStr = typeof item.content === "string"
+              ? item.content
+              : (typeof item.bytes === "string" ? item.bytes : (typeof item.text === "string" ? item.text : ""));
+            const buf = Buffer.from(rawStr, encoding);
+            const digest = stageBlob(id, buf);
+            outFiles.push({ sha256: digest, size: buf.length });
+          }
+          return json(res, { ok: true, files: outFiles, staged: true });
+        }
+        if (id && body.files !== undefined) {
+          const { files, extraRemove } = normalizePublishFilesArg(body.files);
+          const result = publishVersion(id, files, { remove: extraRemove, mode: body.mode === "replace" ? "replace" : "patch" });
+          return json(res, { ok: true, slug: id, version: result.ver, ver: result.ver });
+        }
+        json(res, { ok: true, files: [], staged: true });
+      });
+      return true;
+    }
+    if (method === "GET" && p === "/api/frame/mcp/servers") {
+      json(res, { consentMode: "server", servers: [] });
+      return true;
+    }
+    if (method === "POST" && p === "/api/frame/mcp/call") {
+      withBody(req, res, () => json(res, { error: { code: "server_not_connected", message: "Artifacts in local mode cannot use external connectors." } }, 404));
+      return true;
+    }
+    const contentMatch = method === "GET" && p.match(/^\/api\/frame\/content\/([0-9A-Za-z_-]{8,64})\/(_f\/.+)$/);
+    if (contentMatch) {
+      const id = resolveId(names(), contentMatch[1]);
+      if (!id) return json(res, { error: { type: "not_found_error" } }, 404), true;
+      const syntheticUrl = new URL(`https://${id}.frame.claudeusercontent.com/${contentMatch[2]}${url.search}`);
+      return handleFrameHost(req, res, syntheticUrl, `${id}.frame.claudeusercontent.com`);
+    }
+    const readBack = p.match(/^\/api\/frame\/read\/([0-9A-Za-z_-]{8,64})$/);
+    if (method === "GET" && readBack) {
+      const id = resolveId(names(), readBack[1]);
+      if (!id) return json(res, { error: { type: "not_found_error" } }, 404), true;
+      const meta = metaOf(id);
+      const { latest } = latestOf(id);
+      const isStandalone = meta.type === "html";
+      const type = isStandalone ? null : typeOf(meta.type);
+      const indexBuf = readFileOf(id, "index.html") || readFileOf(id, "project/index.html") || readFileOf(id, "project/canvas.json");
+      const files = (latest?.files || []).map((entry) => {
+        const st = statBlob(id, entry);
+        return { path: entry[0], sha256: st.sha256, size: st.size, contentType: entry[2] || mimeOf(entry[0]) };
+      });
+      json(res, {
+        slug: id,
+        id,
+        ver: latest?.ver || "v1",
+        version: latest?.ver || "v1",
+        title: meta.title || (type ? type.title : "Untitled"),
+        type: isStandalone ? null : (type ? { slug: type.slug, title: type.title } : null),
+        type_slug: type ? type.slug : null,
+        typeInstance: !isStandalone,
+        content: indexBuf ? indexBuf.toString("utf8") : "",
+        files,
+        owned: true,
+        kind: "authed",
+      });
+      return true;
+    }
+    if (method === "POST" && p === "/api/frame/db/agent") {
+      withBody(req, res, (raw) => {
+        try {
+          const parsed = JSON.parse(raw || "{}");
+          const id = resolveId(names(), normalizeIdCandidate(parsed?.slug || parsed?.id || ""));
+          if (!id) return json(res, { error: { type: "not_found_error" } }, 404);
+          const args = parsed?.args && typeof parsed.args === "object" ? parsed.args : {};
+          const result = runDbVerb(id, { verb: parsed.verb, ...args });
+          json(res, result);
+        } catch (err) {
+          json(res, { error: { type: "invalid_request_error", message: String(err?.message || "Invalid agent DB call") } }, 400);
+        }
       });
       return true;
     }
@@ -1279,8 +2132,29 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
       });
       return true;
     }
-    if (method === "GET" && p === "/api/frame/artifacts/by-session") {
-      json(res, { artifacts: listArtifacts() });
+    if (p === "/api/frame/artifacts/by-session" && (method === "GET" || method === "POST")) {
+      if (method === "GET") {
+        json(res, { artifacts: listArtifacts(), next_page_token: null });
+        return true;
+      }
+      withBody(req, res, (raw) => {
+        let body = {};
+        try { body = JSON.parse(raw) || {}; } catch {}
+        let rows = listArtifacts();
+        if (Array.isArray(body.creating_sessions) && body.creating_sessions.length > 0) {
+          const wanted = new Set(body.creating_sessions.map((s) => String(s || "").trim()).filter(Boolean));
+          rows = rows.filter((row) => {
+            const m = metaOf(row.id);
+            const sid = String(m.createdBySessionId || m.session_id || "").trim();
+            return sid && wanted.has(sid);
+          });
+        }
+        const limit = Number(body.limit);
+        if (Number.isFinite(limit) && limit > 0) {
+          rows = rows.slice(0, Math.min(Math.trunc(limit), 500));
+        }
+        json(res, { artifacts: rows, next_page_token: null });
+      });
       return true;
     }
     if (method === "GET" && p === "/api/frame/artifacts") {
@@ -1414,10 +2288,17 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
         return true;
       }
       if (method === "GET") {
-        if (!exists) return notFound(), true;
-        touchViewed(id);
-        json(res, frameDocument(id));
-        return true;
+        if (exists) {
+          touchViewed(id);
+          json(res, frameDocument(id));
+          return true;
+        }
+        const builtinType = TYPE_BY_SLUG.get(String(frameId[1]).toLowerCase());
+        if (builtinType) {
+          json(res, builtinTypeDocument(builtinType.name));
+          return true;
+        }
+        return notFound(), true;
       }
     }
     if (/^\/api\/frame\/perm\/[^/]+\/suggestions$/.test(p)) {
@@ -1451,13 +2332,78 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
       }
       return true;
     }
-    if (/^\/api\/frame\/comments\/[^/]+$/.test(p) && method === "GET") {
-      json(res, { comments: [] });
-      return true;
+    const commentsRoot = p.match(/^\/api\/frame\/comments\/([0-9A-Za-z_-]{8,64})$/);
+    if (commentsRoot) {
+      const id = resolveId(names(), commentsRoot[1]);
+      if (!id) return notFound(), true;
+      const commentsFile = path.join(dirOf(id), "comments.json");
+      if (method === "GET") {
+        const list = readJson(commentsFile, []);
+        json(res, { comments: Array.isArray(list) ? list : [] });
+        return true;
+      }
+      if (method === "POST") {
+        withBody(req, res, (raw) => {
+          let body = {};
+          try { body = JSON.parse(raw) || {}; } catch {}
+          const list = readJson(commentsFile, []);
+          const comments = Array.isArray(list) ? list : [];
+          const entry = {
+            id: crypto.randomUUID(),
+            author: metaAccount(),
+            body: typeof body.body === "string" ? body.body : String(body.text || ""),
+            anchor: body.anchor ?? null,
+            resolved: false,
+            replies: [],
+            created_at: new Date().toISOString(),
+          };
+          comments.push(entry);
+          writeJson(commentsFile, comments);
+          json(res, { comment: entry, ok: true });
+        });
+        return true;
+      }
     }
     if (/^\/api\/frame\/comments\/[^/]+\/(to-claude|reads|people)$/.test(p)) {
       if (method === "GET") json(res, { people: [] });
       else withBody(req, res, () => json(res, { ok: true }));
+      return true;
+    }
+    const commentAction = p.match(/^\/api\/frame\/comments\/([0-9A-Za-z_-]{8,64})\/([^/]+)(?:\/(resolve|reply|reopen))?$/);
+    if (commentAction && method !== "GET") {
+      const id = resolveId(names(), commentAction[1]);
+      if (!id) return notFound(), true;
+      const commentId = commentAction[2];
+      const action = commentAction[3] || "";
+      const commentsFile = path.join(dirOf(id), "comments.json");
+      withBody(req, res, (raw) => {
+        let body = {};
+        try { body = JSON.parse(raw) || {}; } catch {}
+        const list = readJson(commentsFile, []);
+        const comments = Array.isArray(list) ? list : [];
+        if (method === "DELETE" && !action) {
+          writeJson(commentsFile, comments.filter((c) => c?.id !== commentId));
+          return json(res, { ok: true });
+        }
+        const hit = comments.find((c) => c?.id === commentId);
+        if (hit) {
+          if (action === "resolve") hit.resolved = true;
+          else if (action === "reopen") hit.resolved = false;
+          else if (action === "reply") {
+            hit.replies = Array.isArray(hit.replies) ? hit.replies : [];
+            hit.replies.push({
+              id: crypto.randomUUID(),
+              author: metaAccount(),
+              body: typeof body.body === "string" ? body.body : String(body.text || ""),
+              created_at: new Date().toISOString(),
+            });
+          } else if (typeof body.body === "string") {
+            hit.body = body.body;
+          }
+          writeJson(commentsFile, comments);
+        }
+        json(res, { ok: true, comment: hit || null });
+      });
       return true;
     }
     if (/^\/api\/frame\/activity\/[^/]+$/.test(p) && method === "GET") {
@@ -1512,12 +2458,109 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
           if (needle) rows = rows.filter((row) => String(row.title || "").toLowerCase().includes(needle));
           if (body.type) rows = rows.filter((row) => String(row.type_slug).toLowerCase() === String(body.type).toLowerCase());
         }
-        json(res, { hits: rows.slice(0, 50).map((row) => ({ id: row.id, title: row.title, type: row.type_slug })), cursor: null });
+        json(res, {
+          hits: rows.slice(0, 50).map((row) => ({ id: row.id, title: row.title, type: row.type_slug })),
+          entries: Object.fromEntries(rows.slice(0, 50).map((row) => [row.id, { title: row.title, type: row.type_slug }])),
+          cursor: null,
+        });
       });
       return true;
     }
     if (/^\/api\/frame\/consent\//.test(p) && method === "POST") {
       withBody(req, res, () => json(res, { ops: [{ kind: "comments", decision: "granted", seq: 1 }] }));
+      return true;
+    }
+    const dbCall = p.match(/^\/api\/frame\/db\/([0-9A-Za-z_-]{8,64})\/call$/);
+    if (dbCall && method === "POST") {
+      const id = resolveId(names(), dbCall[1]);
+      if (!id) return notFound(), true;
+      withBody(req, res, (raw) => {
+        try {
+          const parsed = JSON.parse(raw || "{}");
+          const result = runDbVerb(id, parsed);
+          json(res, result);
+        } catch (err) {
+          json(res, { error: { type: "invalid_request_error", message: String(err?.message || "Invalid DB call") } }, 400);
+        }
+      });
+      return true;
+    }
+    const dbSub = p.match(/^\/api\/frame\/db\/([0-9A-Za-z_-]{8,64})\/subscribe$/);
+    if (dbSub && method === "POST") {
+      withBody(req, res, () => json(res, { error: { type: "unavailable", message: "db streaming disabled locally" } }, 503));
+      return true;
+    }
+    const blobUpload = p.match(/^\/api\/frame\/blob\/([0-9A-Za-z_-]{8,64})\/(?:upload|agent-upload)$/);
+    if (blobUpload && method === "POST") {
+      const id = resolveId(names(), blobUpload[1]);
+      if (!id) return notFound(), true;
+      readRawBody(req).then((buf) => {
+        if (!buf.length) return json(res, { error: { type: "invalid_request_error", message: "empty body" } }, 400);
+        const contentType = String(req.headers["content-type"] || "application/octet-stream").split(";")[0].trim() || "application/octet-stream";
+        const blobId = crypto.randomBytes(16).toString("hex");
+        const uploadsDir = uploadsDirOf(id);
+        fs.mkdirSync(uploadsDir, { recursive: true });
+        fs.writeFileSync(path.join(uploadsDir, blobId), buf);
+        const index = readUploadsIndex(id);
+        const entry = {
+          contentType,
+          size: buf.length,
+          sha256: sha256(buf),
+          createdAt: new Date().toISOString(),
+        };
+        index[blobId] = entry;
+        writeUploadsIndex(id, index);
+        json(res, { ...uploadRecordToJson(blobId, entry), opaque_id: blobId });
+      }).catch((err) => {
+        if (!res.headersSent && !res.destroyed) {
+          json(res, { error: { type: "invalid_request_error", message: String(err?.message || "upload failed") } }, 400);
+        }
+      });
+      return true;
+    }
+    const blobList = p.match(/^\/api\/frame\/blob\/([0-9A-Za-z_-]{8,64})\/list$/);
+    if (blobList && (method === "GET" || method === "POST")) {
+      const id = resolveId(names(), blobList[1]);
+      if (!id) return notFound(), true;
+      const respondList = (body = {}) => {
+        const index = readUploadsIndex(id);
+        const entries = Object.entries(index)
+          .sort((a, b) => String(a[1]?.createdAt || "").localeCompare(String(b[1]?.createdAt || "")) || a[0].localeCompare(b[0]));
+        const limit = Math.min(Math.max(Number(body.limit || q.get("limit")) || 100, 1), 500);
+        let start = 0;
+        const after = typeof body.after === "string" ? body.after : (q.get("after") || "");
+        if (after) {
+          const idx = entries.findIndex(([k]) => k === after);
+          start = idx >= 0 ? idx + 1 : 0;
+        }
+        const slice = entries.slice(start, start + limit);
+        const nextAfter = start + limit < entries.length && slice.length ? slice.at(-1)[0] : null;
+        json(res, { assets: slice.map(([blobId, entry]) => uploadRecordToJson(blobId, entry)), next_after: nextAfter });
+      };
+      if (method === "GET") {
+        respondList();
+      } else {
+        withBody(req, res, (raw) => {
+          let body = {};
+          try { body = JSON.parse(raw || "{}") || {}; } catch {}
+          respondList(body);
+        });
+      }
+      return true;
+    }
+    const blobDelete = p.match(/^\/api\/frame\/blob\/([0-9A-Za-z_-]{8,64})\/([0-9a-f]{16,64})\/delete$/);
+    if (blobDelete && (method === "POST" || method === "DELETE")) {
+      const id = resolveId(names(), blobDelete[1]);
+      if (!id) return notFound(), true;
+      const blobId = blobDelete[2];
+      withBody(req, res, () => {
+        const index = readUploadsIndex(id);
+        const existed = Object.hasOwn(index, blobId);
+        delete index[blobId];
+        writeUploadsIndex(id, index);
+        try { fs.rmSync(path.join(uploadsDirOf(id), blobId), { force: true }); } catch {}
+        json(res, { ok: true, deleted: existed });
+      });
       return true;
     }
     const self = p.match(/^\/api\/frame\/self\/([0-9A-Za-z_-]{8,64})$/);
@@ -1527,14 +2570,66 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
       withBody(req, res, (raw) => {
         try {
           const parsed = JSON.parse(raw.toString("utf8"));
-          if (parsed && typeof parsed === "object") {
-            delete parsed.baseVersion;
-            delete parsed.token;
-            writeJson(path.join(dirOf(id), "state.json"), parsed);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            return json(res, { error: { type: "invalid_request_error" } }, 400);
           }
-          json(res, { ok: true });
-        } catch {
-          json(res, { error: { type: "invalid_request_error" } }, 400);
+          const prevLatest = latestOf(id).latest;
+          const prevVer = prevLatest?.ver || "v1";
+          if (parsed.mode === "patch" && parsed.manifest && typeof parsed.manifest === "object" && !Array.isArray(parsed.manifest)) {
+            const files = [];
+            const remove = [];
+            const changed = [];
+            for (const [relPath, entry] of Object.entries(parsed.manifest)) {
+              const clean = sanitizeRelPath(relPath);
+              if (!clean) continue;
+              if (entry === null) {
+                remove.push(clean);
+                changed.push({ path: clean, sha256: null });
+              } else if (typeof entry === "string") {
+                const buf = Buffer.from(entry, "utf8");
+                files.push({ path: clean, content: entry });
+                changed.push({ path: clean, sha256: sha256(buf) });
+              } else if (entry && typeof entry === "object") {
+                const encoding = entry.encoding === "base64" ? "base64" : "utf8";
+                const rawContent = typeof entry.content === "string"
+                  ? entry.content
+                  : (typeof entry.text === "string" ? entry.text : (typeof entry.body === "string" ? entry.body : ""));
+                const buf = Buffer.from(rawContent, encoding);
+                files.push({
+                  path: clean,
+                  content: rawContent,
+                  encoding,
+                  content_type: entry.contentType || entry.content_type || mimeOf(clean),
+                });
+                changed.push({ path: clean, sha256: sha256(buf) });
+              }
+            }
+            const published = publishVersion(id, files, { mode: "patch", remove });
+            const nextLatest = latestOf(id).latest;
+            const manifestOut = {};
+            for (const item of nextLatest?.files || []) {
+              const st = statBlob(id, item);
+              manifestOut[item[0]] = { sha256: st.sha256, size: st.size };
+            }
+            return json(res, {
+              ok: true,
+              version: published.ver,
+              appliedOver: prevVer,
+              manifest: manifestOut,
+              changed,
+            });
+          }
+          if (typeof parsed.content === "string") {
+            const published = publishVersion(id, [{ path: "index.html", content: parsed.content, content_type: "text/html; charset=utf-8" }], { mode: "patch" });
+            return json(res, { ok: true, version: published.ver, appliedOver: prevVer });
+          }
+          const copy = { ...parsed };
+          delete copy.baseVersion;
+          delete copy.token;
+          writeJson(path.join(dirOf(id), "state.json"), copy);
+          json(res, { ok: true, version: prevVer });
+        } catch (err) {
+          json(res, { error: { type: "invalid_request_error", message: String(err?.message || "Invalid self save") } }, 400);
         }
       });
       return true;
@@ -1554,6 +2649,26 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
     const preview = p.match(/^\/__claude_local\/artifacts\/([0-9A-Za-z_-]{8,64})\/raw$/);
     if (preview && (req.method === "GET" || req.method === "HEAD")) {
       const id = resolveId(names(), preview[1]);
+      if (!id && builtinHostType) {
+        const typeName = builtinHostType.name;
+        const effective = runtimeVersion(typeName) || ver;
+        if (rest === "_files.json") {
+          const asarFiles = frameAssets?.listTypeFiles?.(typeName) || [];
+          const bareMime = (ct) => String(ct || "application/octet-stream").split(";")[0].trim() || "application/octet-stream";
+          const files = {};
+          for (const f of asarFiles) {
+            files[f.path] = {
+              sha256: f.sha256 || sha256(frameAssets?.readTypeFile?.(typeName, f.path)?.body || Buffer.alloc(0)),
+              size: f.size,
+              contentType: bareMime(f.contentType),
+            };
+          }
+          return json(res, { ver: effective, files }), true;
+        }
+        const typeFile = frameAssets?.readTypeFile?.(typeName, rest);
+        if (typeFile) return send(res, 200, typeFile.contentType, typeFile.body), true;
+        return json(res, { error: "not_found" }, 404), true;
+      }
       if (!id) return json(res, { error: "not_found" }, 404), true;
       const html = previewHtml(id);
       if (!html) return send(res, 404, "text/html; charset=utf-8", "<!doctype html><meta charset=utf-8><p>No preview for this artifact.</p>"), true;
@@ -1566,14 +2681,50 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
     }
 
     if (p === "/_t") {
-      if (url.searchParams.get("__frame_renew") === "1") {
-        res.writeHead(204, { "cache-control": "no-store" });
+      const reqOrigin = typeof req.headers?.origin === "string" ? req.headers.origin : "";
+      const cors = FRAME_ORIGINS.includes(reqOrigin)
+        ? {
+            "access-control-allow-origin": reqOrigin,
+            "access-control-allow-credentials": "true",
+            "access-control-allow-methods": "GET, POST, OPTIONS",
+            "access-control-allow-headers": "content-type",
+            vary: "Origin",
+          }
+        : {};
+      if (req.method === "OPTIONS") {
+        res.writeHead(204, { ...cors, "cache-control": "no-store", "content-length": 0 });
         res.end();
         return true;
       }
-      const ver = url.searchParams.get("v") || runtimeVersion(DEFAULT_TYPE) || "v1";
-      res.writeHead(302, { location: `/_f/${encodeURIComponent(ver)}/`, "cache-control": "no-store", "referrer-policy": "no-referrer" });
-      res.end();
+      const finishTokenExchange = (params) => {
+        const ver = params.get("v") || runtimeVersion(DEFAULT_TYPE) || "v1";
+        const tok = params.get("__frame_t") || "";
+        const setCookie = tok
+          ? { "set-cookie": `__Host-frame-asset-${ver}=${tok}; Path=/; Max-Age=3600; Secure; HttpOnly; SameSite=None; Partitioned` }
+          : {};
+        if (params.get("__frame_renew") === "1" || req.method === "POST") {
+          res.writeHead(204, { ...cors, ...setCookie, "cache-control": "no-store" });
+          res.end();
+          return;
+        }
+        res.writeHead(302, {
+          ...cors,
+          ...setCookie,
+          location: `/_f/${encodeURIComponent(ver)}/`,
+          "cache-control": "no-store",
+          "referrer-policy": "no-referrer",
+        });
+        res.end();
+      };
+      if (req.method === "POST") {
+        readBody(req).then((raw) => {
+          const merged = new URLSearchParams(url.searchParams);
+          for (const [k, v] of new URLSearchParams(raw)) merged.set(k, v);
+          finishTokenExchange(merged);
+        });
+        return true;
+      }
+      finishTokenExchange(url.searchParams);
       return true;
     }
 
@@ -1590,7 +2741,49 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
       return json(res, { error: "not_found" }, 404), true;
     }
 
-    const id = resolveId(names(), String(hostName).split(".")[0]);
+    const hostFirst = String(hostName).split(".")[0];
+    const id = resolveId(names(), hostFirst);
+    const builtinHostType = !id ? TYPE_BY_SLUG.get(hostFirst.toLowerCase()) : null;
+
+    const blobServe = /^\/_blob\/([0-9a-f]{16,64})$/.exec(p);
+    if (blobServe && (req.method === "GET" || req.method === "HEAD")) {
+      if (!id && builtinHostType) {
+        const typeName = builtinHostType.name;
+        const effective = runtimeVersion(typeName) || ver;
+        if (rest === "_files.json") {
+          const asarFiles = frameAssets?.listTypeFiles?.(typeName) || [];
+          const bareMime = (ct) => String(ct || "application/octet-stream").split(";")[0].trim() || "application/octet-stream";
+          const files = {};
+          for (const f of asarFiles) {
+            files[f.path] = {
+              sha256: f.sha256 || sha256(frameAssets?.readTypeFile?.(typeName, f.path)?.body || Buffer.alloc(0)),
+              size: f.size,
+              contentType: bareMime(f.contentType),
+            };
+          }
+          return json(res, { ver: effective, files }), true;
+        }
+        const typeFile = frameAssets?.readTypeFile?.(typeName, rest);
+        if (typeFile) return send(res, 200, typeFile.contentType, typeFile.body), true;
+        return json(res, { error: "not_found" }, 404), true;
+      }
+      if (!id) return json(res, { error: "not_found" }, 404), true;
+      const blobId = blobServe[1];
+      const index = readUploadsIndex(id);
+      const entry = index[blobId];
+      const filePath = path.join(uploadsDirOf(id), blobId);
+      if (!entry || !fs.existsSync(filePath)) return json(res, { error: "not_found" }, 404), true;
+      try {
+        const body = fs.readFileSync(filePath);
+        send(res, 200, entry.contentType || "application/octet-stream", body, {
+          "x-content-type-options": "nosniff",
+          "cross-origin-resource-policy": "same-origin",
+        });
+        return true;
+      } catch {
+        return json(res, { error: "not_found" }, 404), true;
+      }
+    }
 
     const match = /^\/_f\/([^/]+)\/?(.*)$/.exec(p);
     if (match) {
@@ -1601,16 +2794,56 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
       } catch {
         return json(res, { error: "bad_request" }, 400), true;
       }
+      if (!id && builtinHostType) {
+        const typeName = builtinHostType.name;
+        const effective = runtimeVersion(typeName) || ver;
+        if (rest === "_files.json") {
+          const asarFiles = frameAssets?.listTypeFiles?.(typeName) || [];
+          const bareMime = (ct) => String(ct || "application/octet-stream").split(";")[0].trim() || "application/octet-stream";
+          const files = {};
+          for (const f of asarFiles) {
+            files[f.path] = {
+              sha256: f.sha256 || sha256(frameAssets?.readTypeFile?.(typeName, f.path)?.body || Buffer.alloc(0)),
+              size: f.size,
+              contentType: bareMime(f.contentType),
+            };
+          }
+          return json(res, { ver: effective, files }), true;
+        }
+        const typeFile = frameAssets?.readTypeFile?.(typeName, rest);
+        if (typeFile) return send(res, 200, typeFile.contentType, typeFile.body), true;
+        return json(res, { error: "not_found" }, 404), true;
+      }
       if (!id) return json(res, { error: "not_found" }, 404), true;
       const meta = metaOf(id);
       const typeName = normalizedTypeName(meta);
       const effective = runtimeVersion(typeName) || ver;
+      const asarManifest = frameAssets?.readTypeManifest?.(typeName) || null;
+      const contract = asarManifest?.contract || latestContract().version || "0.2.47";
+      const hasQueryToken = url.searchParams.has("__frame_t");
+      const cred = hasQueryToken ? "query" : "cookie";
+      const htmlHeaders = {
+        "x-content-type-options": "nosniff",
+        "cross-origin-resource-policy": "same-origin",
+        "origin-agent-cluster": "?1",
+        "referrer-policy": "no-referrer",
+      };
 
       if (rest === "_files.json") {
         const manifest = frameManifest(effective, id);
         if (manifest) return json(res, manifest), true;
         if (frameRoot && sendSafeDiskFile(res, path.join(frameRoot, "runtime", effective), "_files.json")) return true;
         return json(res, { files: {} }), true;
+      }
+      if (meta.type === "html") {
+        const cleanStandalone = sanitizeRelPath(rest);
+        if (!cleanStandalone) return json(res, { error: "not_found" }, 404), true;
+        const ownBuf = readFileOf(id, cleanStandalone);
+        if (!ownBuf) return json(res, { error: "not_found" }, 404), true;
+        const ct = mimeOf(cleanStandalone);
+        const isHtml = /^text\/html\b/i.test(ct);
+        const outBody = isHtml ? injectFrameRuntime(ownBuf, { contract: meta.contract || contract, cred }) : ownBuf;
+        return send(res, 200, ct, outBody, isHtml ? htmlHeaders : {}), true;
       }
       if (rest.startsWith("project/")) {
         const clean = sanitizeRelPath(rest);
@@ -1637,11 +2870,40 @@ h2{font-size:13px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margi
         }
         return json(res, { error: "not_found" }, 404), true;
       }
-      if (frameRoot && sendSafeDiskFile(res, path.join(frameRoot, "runtime", effective), rest)) return true;
+      if (frameRoot) {
+        const diskFile = safeDiskPath(path.join(frameRoot, "runtime", effective), rest);
+        if (diskFile) {
+          try {
+            const stat = fs.lstatSync(diskFile);
+            if (stat.isFile() && !stat.isSymbolicLink()) {
+              const ct = mimeOf(diskFile);
+              const rawBody = fs.readFileSync(diskFile);
+              const outBody = /^text\/html\b/i.test(ct) ? injectFrameRuntime(rawBody, { contract, cred }) : rawBody;
+              send(res, 200, ct, outBody, /^text\/html\b/i.test(ct) ? htmlHeaders : {});
+              return true;
+            }
+          } catch {}
+        }
+      }
       const typeFile = frameAssets?.readTypeFile?.(typeName, rest);
-      if (typeFile) return send(res, 200, typeFile.contentType, typeFile.body), true;
+      if (typeFile) {
+        const isHtml = /^text\/html\b/i.test(typeFile.contentType);
+        const outBody = isHtml ? injectFrameRuntime(typeFile.body, { contract, cred }) : typeFile.body;
+        return send(res, 200, typeFile.contentType, outBody, isHtml ? htmlHeaders : {}), true;
+      }
+      const cleanRoot = sanitizeRelPath(rest);
+      if (cleanRoot) {
+        const ownBuf = readFileOf(id, cleanRoot);
+        if (ownBuf) {
+          const ct = mimeOf(cleanRoot);
+          const isHtml = /^text\/html\b/i.test(ct);
+          const outBody = isHtml ? injectFrameRuntime(ownBuf, { contract, cred }) : ownBuf;
+          return send(res, 200, ct, outBody, isHtml ? htmlHeaders : {}), true;
+        }
+      }
       if (typeName === "design_system" && rest === "index.html") {
-        return send(res, 200, "text/html; charset=utf-8", designSystemViewerHtml(id)), true;
+        const outBody = injectFrameRuntime(designSystemViewerHtml(id), { contract, cred });
+        return send(res, 200, "text/html; charset=utf-8", outBody, htmlHeaders), true;
       }
       return json(res, { error: "not_found" }, 404), true;
     }
@@ -1732,6 +2994,26 @@ a{display:inline-block;padding:9px 16px;border-radius:10px;background:#b4472e;co
     const match = /^\/__claude_local\/artifacts\/([0-9A-Za-z_-]{8,64})\/(meta)$/.exec(p);
     if (match) {
       const id = resolveId(names(), match[1]);
+      if (!id && builtinHostType) {
+        const typeName = builtinHostType.name;
+        const effective = runtimeVersion(typeName) || ver;
+        if (rest === "_files.json") {
+          const asarFiles = frameAssets?.listTypeFiles?.(typeName) || [];
+          const bareMime = (ct) => String(ct || "application/octet-stream").split(";")[0].trim() || "application/octet-stream";
+          const files = {};
+          for (const f of asarFiles) {
+            files[f.path] = {
+              sha256: f.sha256 || sha256(frameAssets?.readTypeFile?.(typeName, f.path)?.body || Buffer.alloc(0)),
+              size: f.size,
+              contentType: bareMime(f.contentType),
+            };
+          }
+          return json(res, { ver: effective, files }), true;
+        }
+        const typeFile = frameAssets?.readTypeFile?.(typeName, rest);
+        if (typeFile) return send(res, 200, typeFile.contentType, typeFile.body), true;
+        return json(res, { error: "not_found" }, 404), true;
+      }
       if (!id) return json(res, { error: "not_found" }, 404), true;
       json(res, rowOf(id) || { id });
       return true;
