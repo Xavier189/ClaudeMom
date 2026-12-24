@@ -485,10 +485,48 @@ function findTopLevelJsonStringFieldSpan(text, fieldName) {
   return null;
 }
 
+// 只认 `头名: key=value; key=value;` 独占一行的计费归因格式，以头名开头的普通说明文字不算。
+const BILLING_LINE_RE =
+  /^x-anthropic-billing-(?:header|hdr):[ \t]*\w+=[^;\r\n]*(?:;[ \t]*\w+=[^;\r\n]*)*;?[ \t]*(?:[\r\n]+|$)/i;
+
+function isAnthropicOAuthKey(key) {
+  return typeof key === "string" && key.startsWith("sk-ant-oat");
+}
+
+/**
+ * 去掉 Claude Code 在 system 开头注入的计费归因块（`x-anthropic-billing-header:` /
+ * `x-anthropic-billing-hdr:`），避免每轮变化的 `cch=` 打穿第三方上游的前缀缓存与粘性会话（#72）。
+ * 上游使用官方 Anthropic OAuth 令牌（`sk-ant-oat...`）时保留。
+ */
+export function stripBillingSystem(value, key) {
+  if (isAnthropicOAuthKey(key)) return false;
+  const { system } = value;
+  if (typeof system === "string") {
+    if (!BILLING_LINE_RE.test(system)) return false;
+    const text = system.replace(BILLING_LINE_RE, "");
+    if (text.trim()) value.system = text;
+    else delete value.system;
+    return true;
+  }
+  if (!Array.isArray(system)) return false;
+  const isBilling = (block) => isRecord(block) && block.type === "text" &&
+    typeof block.text === "string" && BILLING_LINE_RE.test(block.text);
+  if (!system.some(isBilling)) return false;
+  const kept = system.flatMap((block) => {
+    if (!isBilling(block)) return [block];
+    const text = block.text.replace(BILLING_LINE_RE, "");
+    return text.trim() ? [{ ...block, text }] : [];
+  });
+  // 有的上游拒收空数组，整个字段一起省略。
+  if (kept.length) value.system = kept;
+  else delete value.system;
+  return true;
+}
+
 function tryFastPathGatewayBody(config, buf) {
   if (buf.length < GATEWAY_BODY_FAST_PATH_MIN_BYTES) return null;
   // 快速跳过大上下文 Code/Cowork 请求的整包 JSON.parse：首尾为 JSON 对象、无 diagnostics 字段、
-  // 且前 4KB 头部经深度精确扫描提取到顶层 model 时，model 一致则零拷贝透传，
+  // 且不含待剔除的计费归因头，前 4KB 头部经深度精确扫描提取到顶层 model 时，model 一致则零拷贝透传，
   // 需要映射到网关模型时直接对 Buffer 切片原地替换 model 字段，避免序列化多 MB 截图/长上下文。
   let start = 0;
   while (start < buf.length && (buf[start] === 0x20 || buf[start] === 0x0a || buf[start] === 0x0d || buf[start] === 0x09)) start += 1;
@@ -496,6 +534,7 @@ function tryFastPathGatewayBody(config, buf) {
   while (end > start && (buf[end] === 0x20 || buf[end] === 0x0a || buf[end] === 0x0d || buf[end] === 0x09)) end -= 1;
   if (buf[start] !== 0x7b || buf[end] !== 0x7d) return null;
   if (buf.indexOf('"diagnostics"') !== -1) return null;
+  if (!isAnthropicOAuthKey(config?.key) && buf.indexOf("anthropic-billing-") !== -1) return null;
   const scanEnd = Math.min(buf.length, start + GATEWAY_BODY_FAST_PATH_SCAN_BYTES);
   const head = buf.subarray(start, scanEnd).toString("utf8");
   const found = findTopLevelJsonStringFieldSpan(head, "model");
@@ -585,9 +624,10 @@ export function gatewayBody(config, raw) {
   if (!isRecord(value)) throw new Error("Invalid model request");
   const hadDiagnostics = Object.hasOwn(value, "diagnostics") ||
     (isRecord(value.metadata) && Object.hasOwn(value.metadata, "diagnostics"));
+  const strippedBilling = stripBillingSystem(value, config?.key);
   const resolvedModel = gatewayModel(config, value.model);
-  // 大上下文 Code 请求多数无需改写 model 也不含 diagnostics：直接零拷贝透传原始 Buffer，避免每轮同步 stringify 数 MB JSON。
-  if (!hadDiagnostics && value.model === resolvedModel) {
+  // 大上下文 Code 请求多数无需改写 model 也不含 diagnostics/计费头：直接零拷贝透传原始 Buffer，避免每轮同步 stringify 数 MB JSON。
+  if (!hadDiagnostics && !strippedBilling && value.model === resolvedModel) {
     return buf;
   }
   delete value.diagnostics;
@@ -651,7 +691,7 @@ export function withConversationCache(payload) {
 export function gatewayBetaHeader(rawBeta, key) {
   const text = Array.isArray(rawBeta) ? rawBeta.join(",") : String(rawBeta ?? "");
   if (!text.trim()) return undefined;
-  if (typeof key === "string" && key.startsWith("sk-ant-oat")) return text;
+  if (isAnthropicOAuthKey(key)) return text;
   const kept = text
     .split(",")
     .map((entry) => entry.trim())

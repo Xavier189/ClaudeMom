@@ -642,6 +642,14 @@ const LOCAL_SETTINGS = {
   dismissedExperiences: {},
 };
 const OAUTH_CODE_SCOPES = new Map(); // 本地 OAuth authorize 签发的 code → scope
+const LOCAL_OAUTH_TOKENS = new Set(); // 本次代理 handleDesktopOauth 签发的本地 OAuth access_token
+function rememberLocalOauthToken(token) {
+  if (LOCAL_OAUTH_TOKENS.size >= 64) {
+    LOCAL_OAUTH_TOKENS.delete(LOCAL_OAUTH_TOKENS.values().next().value);
+  }
+  LOCAL_OAUTH_TOKENS.add(token);
+  return token;
+}
 let DEVICE_ROW = null; // Code 模式注册的设备行 {id, k, ...}
 const stateStore = createStateStore(STATE_FILE, CONV_STATE, NOTIFICATION_SETTINGS, (warning) => {
   persistenceWarning = warning;
@@ -776,6 +784,7 @@ const artifactService = createArtifactService({
   officialAssets,
   frameAssets,
   localAccount: ACCOUNT,
+  localOrg: ORG,
   log,
 });
 const SKILLS_ROOT = process.env.CLAUDE_LOCAL_SKILLS_ROOT || (
@@ -1211,8 +1220,15 @@ const ARTIFACT_ACCESS_FEATURES = {
   cobalt_plinth_gorse: "available",
   cobalt_plinth_fescue: "available",
   cobalt_plinth_org_sharing: "available",
+  omelette: "available",
   wiggle: "available",
   mcp_artifacts: "available",
+  ...(runtime.cowork && runtime.builtinBrowser ? {
+    // 放行内置浏览器面板权限，避免渲染进程将 coworkBrowserToolsEnabled 写回 false。
+    cowork_browser_pane: "available",
+    // 本地模式没有真实账号与 Chrome 扩展桥接，停用 claude-in-chrome（节省 20 个工具定义并让模型直用内置浏览器）。
+    claude_browser_extension: "blocked_by_entitlement",
+  } : {}),
   ...(REMOTE_CONTROL_ENABLED ? {
     claude_code_remote_control: "available",
     cowork_remote_control: "available",
@@ -1430,15 +1446,41 @@ function forceProjects(result, template) {
 }
 
 function evalFeaturesPayload() {
-  return REMOTE_CONTROL_ENABLED
-    ? {
-        status: 200,
-        features: {
-          tengu_ccr_bridge: { defaultValue: true },
-          tengu_ccr_bridge_multi_session: { defaultValue: true },
-        },
-      }
-    : {};
+  const features = {};
+  if (runtime.managed) {
+    // 启用 Claude Code 2.1.355 官方内置 Artifact 工具集（含 delete/open）与本地 Artifacts MCP 连接门控。
+    features.tengu_cobalt_plinth_damson = { defaultValue: true };
+    features.tengu_cobalt_plinth_lovage = { defaultValue: true };
+    features.tengu_cobalt_plinth_dataviz = { defaultValue: true };
+    features.tengu_cobalt_plinth_burnet = { defaultValue: true };
+    features.tengu_cobalt_plinth_alder = { defaultValue: true };
+    features.tengu_cobalt_plinth_willow = { defaultValue: true };
+    features.tengu_virtual_planet = { defaultValue: true };
+    features.tengu_virtual_valley = { defaultValue: true };
+  }
+  if (REMOTE_CONTROL_ENABLED) {
+    features.tengu_ccr_bridge = { defaultValue: true };
+    features.tengu_ccr_bridge_multi_session = { defaultValue: true };
+  }
+  return Object.keys(features).length > 0 ? { status: 200, features } : {};
+}
+
+// /v1/mcp_servers：返回本地可用远程 MCP 列表（用户已配置的连接器）；
+// 官方内置 Artifact 工具直接经 tengu_cobalt_plinth_damson 启用，无需在此重复暴露 claude-artifacts 造成双套工具冲突。
+function mcpServersListPayload() {
+  const data = [];
+  for (const connector of connectorService.list()) {
+    if (connector.disconnected) continue;
+    data.push({
+      id: `mcpsrv_${connector.uuid}`,
+      display_name: connector.name,
+      url: connector.url,
+      default_max_permission: "allow",
+      blocked_by_organization: false,
+      tools: [],
+    });
+  }
+  return { data, has_more: false };
 }
 
 function isTelemetryPath(pathname) {
@@ -1496,7 +1538,11 @@ function localCodeApi(req, res, url, p) {
   }
   if (handleDesignApi(req, res, p)) return true;
   if (p === "/api/directory/server-urls") {
-    json(res, { claude_ai: "https://claude.ai", api: "https://api.anthropic.com" });
+    json(res, { urls: ["https://claude.ai/api/artifacts/mcp"] });
+    return true;
+  }
+  if (req.method === "GET" && p === "/v1/mcp_servers") {
+    json(res, mcpServersListPayload());
     return true;
   }
   if (req.method === "GET" && p === "/api/artifacts/mcp") {
@@ -2303,7 +2349,10 @@ function mockApi(req, res, url) {
     return handlePersistedSettings(req, res, {
       storeKey: "coworkSettings",
       templateSlug: null,
-      synthetic: { cowork_enabled: runtime.cowork },
+      synthetic: {
+        cowork_enabled: runtime.cowork,
+        browser_pane_enabled: runtime.cowork && runtime.builtinBrowser,
+      },
       unwrapKey: "cowork_settings",
       invalidateBootstrap: true,
     });
@@ -2441,18 +2490,18 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
       }),
     };
     if (runtime.managed) {
-      // Claude Desktop 19.28495.1 内置浏览器 / Cowork 浏览器面板桌面门控（对齐官方 forcedFor.builtinBrowser 并保留本分支本地增强）：
+      // Claude Desktop 19.56994.1 内置浏览器 / Cowork 浏览器面板桌面门控（对齐官方 forcedFor.builtinBrowser 并保留本分支本地增强）：
       // - 17519066 / 3990395613 / 519660009：内置浏览器主开关、Cowork 浏览器与普通 Cowork 会话准入
-      // - 1037176078 / 1856403889 / 82412199 / 2885273120：隐藏停靠助手、敏态保护与后台标签页截图/自动化（3613815716 已于 19.28495.1 下线）
+      // - 1037176078 / 1856403889 / 82412199 / 2885273120：隐藏停靠助手、敏态保护与后台标签页截图/自动化
       // - 3424452980：Cowork 容器内 localhost 预览（isContainerLocalhostEnabled）
-      // - 2464731750 / 3868149774 / 4137635339 / 2404871234 / 2506458905 / 2085122811：站点权限请求、UA 兼容回退、标签页聚焦、预览拖拽测量、隐藏标签页热截图保活与截图窗格状态元信息（watchPanePicture）
+      // - 2464731750 / 3868149774 / 4137635339 / 2404871234 / 2506458905 / 373905672：站点权限请求、UA 兼容回退、标签页聚焦、预览拖拽测量、隐藏标签页热截图保活与内置浏览器扩展支持（2085122811 已于 19.56994.1 下线）
       // - 1763140627：内置浏览器指针滑动与免等待悬停/滚动参数（官方 forcedFor.builtinBrowser）
-      // （已移除下线的 1310399734 / 3613815716；继续省略仅用于云端会话操控本机浏览器的 1951152674）
+      // （已移除下线的 1310399734 / 3613815716 / 2085122811；继续省略仅用于云端会话操控本机浏览器的 1951152674）
       const browserEnabled = runtime.cowork && runtime.builtinBrowser;
       for (const id of [
         "17519066", "82412199", "519660009", "1037176078", "1856403889",
         "2885273120", "3990395613", "3424452980",
-        "2464731750", "3868149774", "4137635339", "2404871234", "2506458905", "2085122811",
+        "2464731750", "3868149774", "4137635339", "2404871234", "2506458905", "373905672",
       ]) {
         features[id] = forcedDesktopFeature(browserEnabled);
       }
@@ -2465,48 +2514,46 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
       // 4293378213（shouldAnnounceBridgeComputerUse）仅用于云端 wss://bridge.claudeusercontent.com 设备桥接，
       // 无官方云端账号时会每 30 秒触发 401 重连并驱逐本地 OAuth Token 缓存，托管模式显式关闭（本地 Computer Use 由 1291166712/2486083521 控制）。
       features["4293378213"] = forcedDesktopFeature(false);
-      // 托管模式本地交互与性能桌面门控：
+      // 托管模式本地交互与性能桌面门控（已对照 Claude.app 19.56994.1 清理毕业/下线门控）：
+      // - 2115990222 (artifactsPane)：开启 Cowork 与 Code 原生 Artifact 侧栏面板及自动弹出（19.56994.1 forced=true）
+      // - 3618796552：允许已知 CLI 版本 >= 2.1.280 的空闲会话直接启用新能力检测（19.56994.1 forced=true）
       // - 4219913589 / 2812812313 / 1463346175：原地热回退（rewind_conversation）与未完成轮次原地撤回，避免杀 CLI 进程导致卡顿与主题/插件失效
-      // - 3035426859 / 3596818853 / 613003975：大 transcript 分片/尾读、独立 heavyWorkWorker 线程读记录与子代理并发读（已移除下线的 3584135426）
+      // - 3596818853 / 613003975：独立 heavyWorkWorker 线程读记录与子代理并发读（3035426859 已于 19.56994.1 毕业下线）
       // - 34744562：关闭主进程 stallWatchBeat 采样开销（官方 3P 强制开启）
-      // - 714014285 / 66187241：工具参数细粒度实时流式展示与工具调用语义摘要（1412563253 已于 19.28495.1 下线）
-      // - 478602036 / 1192160640 / 2487484738：冗余内置工具裁剪、本地 MCP 延迟接入与低内存后台 Shell 自动回收（已移除下线的 1129419822）
+      // - 714014285 / 66187241：工具参数细粒度实时流式展示与工具调用语义摘要
+      // - 478602036 / 1192160640 / 2487484738：冗余内置工具裁剪、本地 MCP 延迟接入与低内存后台 Shell 自动回收
       // - 510851244：非 Windows 异步获取未跟踪新文件列表（gitStatus.listNewFiles，600ms 超时兜底）
-      // - 162211072 / 2120747855：提示词建议与思考摘要（3531779070 已于 19.28495.1 下线）
-      // - 19.39161.1 1P 启动与渲染内存 latched 门控（写入本地偏好，下次启动生效；绝不下发 1817273986 pageCodeCacheOffLatched）：
+      // - 162211072 / 2120747855：提示词建议与思考摘要
+      // - 1P 启动与渲染内存 latched 门控（写入本地偏好，下次启动生效；绝不下发反向禁用 killswitch 584612716 / 3809746417 / 3145561954 / 1817273986）：
       //   * 2751228931 (largerThreadPoolLatched)：主进程 UV_THREADPOOL_SIZE 4→8（初始化后清除，不污染子进程）
-      //   * 1018455323 (freeWindowBuffersLatched)：窗口隐藏时释放合成缓冲（显著缓解 16GB 内存压力）
-      //   * 2787100454 (compressIdleScriptsLatched)：启用 ParkableString 压缩（3935945585 已于 19.39161.1 移除）
-      //   * 874605702 (memoryCacheUnpinnedLatched)：解除 Blink MemoryCacheStrongReference 强引用常驻，缓解高内存占用
-      //   * 2821875191 (mappedScriptTextLatched)：启动期 app.asar 脚本文本 mmap（950465585 / 1606357865 已于 19.28495.1 毕业下线）
+      //   * 874605702 (memoryCacheUnpinnedLatched)：解除 Blink MemoryCacheStrongReference 强引用常驻，缓解高内存占用（1018455323 / 2787100454 / 2821875191 已于 19.56994.1 毕业下线）
       //   * 859980972 (macOneProcessLatched)：macOS 早期单实例交接，减少二次拉起抖动
       //   * 2694715967 (blockFocusWithoutPressLatched)：启用 BlockingFocusWithoutUserActivation，防 iframe/后台页抢键盘焦点
       //   * 1986102547 (frameSoundNeedsPressLatched)：启用 autoplayPolicy=document-user-activation-required，防预览帧自动放音
-      // - 19.39161.1 官方 3P forced / 纯本地能力补齐（不含任何自动更新、云端宿主或拒答改模型门控）：
+      // - 官方 3P forced / 纯本地能力补齐（不含任何自动更新、云端宿主或拒答改模型门控）：
       //   * 1992087837：Code worktree 预热池（createWorktreePool）
-      //   * 3419386423：运行中会话/子代理插话（messageAgent；4209944320 / 2036470228 已于 19.28495.1 下线）
+      //   * 3419386423：运行中会话/子代理插话（messageAgent）
       //   * 2537760906 / 3300773012 / 1648655587：定时任务无人应答权限超时自动拒绝、唤醒重试策略与并发上限（perTask=1, global=3）
-      //   * 2094727775：低流量网络暂停 warm 下载（574954405/2341459129 为反转 killswitch，true 会关闭 Bash 内存压力监控与 NetworkService 崩溃恢复，必须保持关闭）
+      //   * 2094727775：低流量网络暂停 warm 下载
       //   * 3946462706 / 4113347374：SSH 远程会话优先系统 OpenSSH 传输
-      //   * 275616732 / 2572195078 / 45599298：scratch 文件预览、MCP 服务端提问应用内应答、会话 goal 目标跟踪（846970509 已于 19.28495.1 毕业下线）
-      //   * 3094990371 / 2844393040：主视图就绪仅判断 isLoadingMainFrame（防子 frame 拖慢启动）与关闭 last-run-marks 磁盘遥测写入
-      //   * 959099749 / 2238464035：Code VCS SDK 实时事件流与 Git Worktree hostHooks（3050791174 已于 19.28495.1 毕业下线）
-      //   （默认保留官方本地能力，仍不强开依赖云端的 2115990222 与 16GB 机器易颠簸的 2543758118 Spare 预热池 / 2856104009 originKeyedProcesses；
-      //     继续省略 7 个自动更新门控防止静默升级破坏按版本适配）
+      //   * 275616732 / 2572195078 / 45599298：scratch 文件预览、MCP 服务端提问应用内应答、会话 goal 目标跟踪
+      //   * 3094990371 / 2844393040 / 2238464035：主视图就绪仅判断 isLoadingMainFrame、关闭 last-run-marks 磁盘遥测写入与 Git Worktree hostHooks（959099749 已于 19.56994.1 毕业下线）
+      //   （继续省略 16GB 机器易颠簸的 2543758118 Spare 预热池 / 2856104009 originKeyedProcesses 及 7 个自动更新门控）
       for (const id of [
+        "2115990222", "3618796552",
         "4219913589", "2812812313", "1463346175",
-        "3035426859", "3596818853", "34744562",
+        "3596818853", "34744562",
         "613003975", "510851244",
         "714014285", "66187241",
         "478602036", "1192160640", "2487484738",
         "162211072", "2120747855",
-        "2751228931", "1018455323", "2787100454", "874605702", "2821875191",
+        "2751228931", "874605702",
         "859980972", "2694715967", "1986102547",
         "1992087837", "3419386423",
         "2537760906", "2094727775",
         "3946462706", "4113347374",
         "275616732", "2572195078", "45599298",
-        "3094990371", "2844393040", "959099749", "2238464035",
+        "3094990371", "2844393040", "2238464035",
       ]) {
         features[id] = forcedDesktopFeature(true);
       }
@@ -2565,17 +2612,14 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
         "3608536666", // iOS Simulator logs
         "2852146080", // iOS Simulator auto-restart
         "1110694084", // Simulator clipboard
-        "3892734450", // Android Emulator setup
         "2784298314", // Android Emulator logs
-        "1328180239", // Simulator auto-mode rules
         "596004596",  // Simulator screenshot editor
         "705531665",  // Simulator screenshot flight
-        "1304447983", // iOS Simulator forcedFor group (19.9903.0；114137935 / 3182074789 已于 19.39161.1 下线)
+        "1304447983", // iOS Simulator forcedFor group (19.9903.0；3892734450 / 1328180239 / 3322959098 已于 19.56994.1 下线)
         "2088149064", // iOS Simulator inspector (19.9903.1)
         "3824145208", // Android Emulator inspector (19.9903.1)
         "2476640756", // iOS Simulator previews (19.9903.1)
         "2948282628", // Android Emulator previews (19.9903.1)
-        "3322959098", // Simulator tap element (19.9903.1)
         "1566248881", // Android Emulator gRPC (19.9903.1)
       ]) {
         features[id] = forcedDesktopFeature(true);
@@ -2593,7 +2637,7 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
     // 1183214304=isServeGateOn, 3764441751=isAcceptGateOn, 592261068=cardFolderPickerOn,
     // 133902057=use /v1/code/sessions, 30891128=unattended serving,
     // 2392971184=rcAutoEnable main gate, 2229805612=auto-enable default, 976614668=user reconnect,
-    // 2216414644/939257113=Cowork Dispatch mobile channel & CCR eligible。
+    // 2216414644=Cowork Dispatch mobile channel（939257113 已于 19.56994.1 下线）。
     if (REMOTE_CONTROL_ENABLED) {
       for (const id of [
         "1183214304",
@@ -2605,7 +2649,6 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
         "2229805612",
         "976614668",
         "2216414644",
-        "939257113",
       ]) {
         features[id] = {
           value: true, on: true, off: false, source: "force",
@@ -4919,31 +4962,40 @@ function handleDesktopOauth(req, res, url, isMainClaudeHost) {
     return true;
   }
   if (pathname === "/v1/oauth/token/revoke") {
-    readBody(req, () => json(res, {}));
+    readBody(req, (raw) => {
+      const body = decodeJsonBody(req, raw) ?? {};
+      if (typeof body.token === "string") LOCAL_OAUTH_TOKENS.delete(body.token);
+      json(res, {});
+    });
     return true;
   }
   if (pathname !== "/v1/oauth/token") return false;
   readBody(req, (raw) => {
     const body = decodeJsonBody(req, raw) ?? {};
     const requested = typeof body.scope === "string" ? body.scope.trim() : "";
-    const scope = requested || (typeof body.code === "string" ? OAUTH_CODE_SCOPES.get(body.code) : undefined);
+    const rawScope = requested || (typeof body.code === "string" ? OAUTH_CODE_SCOPES.get(body.code) : undefined);
     if (typeof body.code === "string") OAUTH_CODE_SCOPES.delete(body.code);
+    const scopeParts = new Set((rawScope || "user:profile user:inference user:sessions:claude_code user:file_upload").split(/\s+/).filter(Boolean));
+    scopeParts.add("user:mcp_servers");
+    const effectiveScope = [...scopeParts].join(" ");
     if (isMainClaudeHost) {
+      const accessToken = rememberLocalOauthToken("claude-local-access-" + crypto.randomBytes(16).toString("hex"));
       return json(res, {
-        access_token: "claude-local-access-" + crypto.randomBytes(16).toString("hex"),
+        access_token: accessToken,
         refresh_token: "claude-local-refresh-" + crypto.randomBytes(16).toString("hex"),
         token_type: "bearer",
         expires_in: 86400,
-        scope: scope || "user:profile user:inference user:sessions:claude_code",
+        scope: effectiveScope,
         created_at: Math.floor(Date.now() / 1000),
       });
     }
+    const accessToken = rememberLocalOauthToken("local-access-" + crypto.randomUUID());
     json(res, {
-      access_token: "local-access-" + crypto.randomUUID(),
+      access_token: accessToken,
       refresh_token: "local-refresh-" + crypto.randomUUID(),
       token_type: "Bearer",
       expires_in: 28800,
-      ...(scope ? { scope } : {}),
+      scope: effectiveScope,
     });
   });
   return true;
@@ -4987,9 +5039,17 @@ function handle(req, res, hostHeader) {
       error: { type: "invalid_request_error", message: "本地模式暂不支持远程 Files API。" },
     }, 501);
   }
-  // Artifacts：MCP 端点（主站与 api.anthropic.com 均可用），经鉴权闸。
-  if (req.method === "POST" && url.pathname === "/api/artifacts/mcp") {
+  // Artifacts：MCP 端点（主站、api.anthropic.com、/v1/code/mcp/ccr-artifacts 及 /v1/mcp/mcpsrv_2cd180e1-... 均可用），经鉴权闸。
+  const isArtifactsMcpPath =
+    url.pathname === "/api/artifacts/mcp" ||
+    url.pathname === "/v1/code/mcp/ccr-artifacts" ||
+    url.pathname === "/v1/mcp/mcpsrv_2cd180e1-ecb6-5156-82c8-41224ae6346e";
+  if (req.method === "POST" && isArtifactsMcpPath) {
     return serveArtifactsMcp(req, res, url, hostName);
+  }
+  if (req.method === "GET" && isArtifactsMcpPath) {
+    res.writeHead(405, { allow: "POST", "content-length": 0, "cache-control": "no-store" });
+    return res.end();
   }
   // 作品内容子域：<uuid>.claudeusercontent.com 的 _f/<ver>/*、_runtime/* 与 sandbox raw 预览。
   if (/(^|\.)claudeusercontent\.com$/i.test(hostName)) {
@@ -5262,7 +5322,7 @@ function handle(req, res, hostHeader) {
         const { fullName } = savedAccountFields();
         const org = effectiveOrg();
         return json(res, {
-          account: { uuid: ACCOUNT.uuid, email_address: ACCOUNT.email, full_name: fullName },
+          account: { uuid: ACCOUNT.uuid, email: ACCOUNT.email, email_address: ACCOUNT.email, full_name: fullName },
           organization: {
             uuid: org.uuid,
             name: org.name,
@@ -5274,7 +5334,7 @@ function handle(req, res, hostHeader) {
       if (req.method === "GET" && url.pathname === "/api/oauth/account") {
         const { fullName } = savedAccountFields();
         return json(res, {
-          account: { uuid: ACCOUNT.uuid, email_address: ACCOUNT.email, full_name: fullName },
+          account: { uuid: ACCOUNT.uuid, email: ACCOUNT.email, email_address: ACCOUNT.email, full_name: fullName },
           memberships: BOOTSTRAP.memberships,
         });
       }
@@ -5296,6 +5356,9 @@ function handle(req, res, hostHeader) {
       if (/^\/api\/claude_cli\//.test(url.pathname)) {
         return json(res, { settings: {}, config: {}, enabled: true, data: [], items: [], sessions: [], environments: [] });
       }
+      if (req.method === "GET" && url.pathname === "/v1/mcp_servers") {
+        return json(res, mcpServersListPayload());
+      }
       if (artifactService.handleFrameApi(req.method, url, req, res)) return;
       if (isTelemetryPath(url.pathname) || /^\/api\/eval(?:-authed)?\//.test(url.pathname) || url.pathname === "/api/directory/server-urls" ||
           /^\/api\/frame\//.test(url.pathname) || (req.method === "GET" && url.pathname === "/api/artifacts/mcp")) {
@@ -5307,7 +5370,7 @@ function handle(req, res, hostHeader) {
             return json(res, evalFeaturesPayload());
           }
           if (url.pathname === "/api/directory/server-urls") {
-            return json(res, { claude_ai: "https://claude.ai", api: "https://api.anthropic.com" });
+            return json(res, { urls: ["https://claude.ai/api/artifacts/mcp"] });
           }
           if (req.method === "GET" && url.pathname === "/api/artifacts/mcp") {
             res.writeHead(405, { allow: "POST", "content-length": 0, "cache-control": "no-store" });
@@ -5324,12 +5387,6 @@ function handle(req, res, hostHeader) {
       }
       if (/^\/api\/organizations\/[^/]+\/directory\/plugins$/.test(url.pathname)) {
         return json(res, EMPTY_PLUGIN_DIRECTORY, 200, corsHeadersForRequest(req));
-      }
-      if (url.pathname === "/api/frame/types") {
-        return json(res, {
-          items: [], data: [], next_cursor: null, has_more: false, facets: null,
-          pagination: { has_more: false, next_cursor: null, cursor: null }, types: [],
-        }, 200, corsHeadersForRequest(req));
       }
       if (/\/dxt\/(?:extensions|installable_extensions)$/.test(url.pathname)) {
         return json(res, { entries: [], total: 0 });
@@ -5828,6 +5885,8 @@ function forwardHttpProxy(req, res, targetUrl) {
         headers: cleanHeaders,
       };
   const up = http.request(reqOpts, (upRes) => {
+    // 收到上游响应头后解除空闲超时，避免长下载或 SSE 响应在 30s 被掐断。
+    up.setTimeout(0);
     if (res.destroyed || res.headersSent) {
       upRes.resume();
       return;
@@ -5871,7 +5930,8 @@ const outer = http.createServer((req, res) => {
     const supplied = typeof req.headers["x-api-key"] === "string" ? req.headers["x-api-key"] : bearer;
     const actual = Buffer.from(supplied);
     const expected = Buffer.from(runtime.key);
-    if (actual.length !== expected.length || !crypto.timingSafeEqual(actual, expected)) {
+    const keyMatches = actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
+    if (!keyMatches && !LOCAL_OAUTH_TOKENS.has(supplied)) {
       return json(res, { error: "Local gateway authorization required" }, 403);
     }
   }
@@ -5882,8 +5942,16 @@ const outer = http.createServer((req, res) => {
     return readBody(req, fwd);
   }
   // Artifacts & Code Projects：CLI/Code 直连本机端口时也可使用（外层已过 Bearer 鉴权）。
-  if (req.method === "POST" && u.pathname === "/api/artifacts/mcp") {
+  if (
+    req.method === "POST" &&
+    (u.pathname === "/api/artifacts/mcp" ||
+      u.pathname === "/v1/code/mcp/ccr-artifacts" ||
+      u.pathname === "/v1/mcp/mcpsrv_2cd180e1-ecb6-5156-82c8-41224ae6346e")
+  ) {
     return serveArtifactsMcp(req, res, u, (u.hostname || "127.0.0.1").toLowerCase());
+  }
+  if (req.method === "GET" && u.pathname === "/v1/mcp_servers") {
+    return json(res, mcpServersListPayload());
   }
   if ((req.method === "GET" || req.method === "HEAD") && u.pathname.startsWith("/__claude_local/artifacts")) {
     if (artifactService.handleLocalApi(req.method, u, req, res)) return;

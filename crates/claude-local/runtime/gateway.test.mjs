@@ -3,7 +3,7 @@ import http from "node:http";
 import { once } from "node:events";
 import { test } from "node:test";
 import { responsesRequest, responsesTarget } from "./gateway.mjs";
-import { runtimeConfig } from "./runtime.mjs";
+import { gatewayBody, runtimeConfig, stripBillingSystem } from "./runtime.mjs";
 
 async function fixture(t, handler) {
   const server = http.createServer(async (req, res) => {
@@ -177,4 +177,34 @@ test("cancelling a completed POST body closes the still-generating upstream", as
     req.end(JSON.stringify({ ...request, stream: true }));
   });
   await Promise.race([upstreamClosed, new Promise((_, reject) => setTimeout(() => reject(new Error("Upstream kept running after cancellation")), 1500))]);
+});
+
+test("PR #73: gatewayBody strips x-anthropic-billing headers for third-party keys (including >32KB fast-path) and preserves them for first-party OAuth keys", () => {
+  const bigMessage = "x".repeat(40 * 1024);
+  const payload = Buffer.from(JSON.stringify({
+    model: "claude-sonnet-4-6",
+    max_tokens: 128,
+    system: [
+      { type: "text", text: "x-anthropic-billing-header: cc_version=2.1.355; cch=abc12;" },
+      { type: "text", text: "You are a helpful coding assistant." },
+    ],
+    messages: [{ role: "user", content: bigMessage }],
+  }));
+
+  // 1) Third-party key (>32KB bypasses fast-path and strips billing block)
+  const thirdParty = gatewayBody({ key: "third-party-key", model: "claude-sonnet-4-6", models: ["claude-sonnet-4-6"] }, payload);
+  const parsedThirdParty = JSON.parse(thirdParty.toString("utf8"));
+  assert.equal(parsedThirdParty.system.length, 1);
+  assert.equal(parsedThirdParty.system[0].text, "You are a helpful coding assistant.");
+
+  // 2) First-party OAuth key preserves billing block
+  const oauth = gatewayBody({ key: "sk-ant-oat01-real-oauth", model: "claude-sonnet-4-6", models: ["claude-sonnet-4-6"] }, payload);
+  const parsedOauth = JSON.parse(oauth.toString("utf8"));
+  assert.equal(parsedOauth.system.length, 2);
+  assert.match(parsedOauth.system[0].text, /x-anthropic-billing-header/);
+
+  // 3) Billing-only string system is deleted cleanly
+  const billingOnly = { system: "x-anthropic-billing-hdr: cc_version=2.1.355; cch=12345;" };
+  assert.equal(stripBillingSystem(billingOnly), true);
+  assert.equal("system" in billingOnly, false);
 });
