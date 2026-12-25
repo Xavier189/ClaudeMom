@@ -621,6 +621,57 @@ function noteClient() {
   if (!readyWriteTimer) scheduleReadyWrite(2_000, 0);
 }
 
+const PACKAGE_MANAGER_HOSTS = [
+  "registry.npmjs.org", "npmjs.com", "www.npmjs.com", "npmjs.org", "www.npmjs.org",
+  "yarnpkg.com", "registry.yarnpkg.com",
+  "pypi.org", "files.pythonhosted.org", "pythonhosted.org",
+  "github.com", "objects.githubusercontent.com",
+  "archive.ubuntu.com", "security.ubuntu.com",
+  "crates.io", "index.crates.io", "static.crates.io",
+  "playwright.download.prss.microsoft.com", "cdn.playwright.dev",
+];
+const VALID_EGRESS_TEMPLATES = new Set(["package_managers", "custom", "full_egress"]);
+const MAX_EGRESS_HOSTS = 500;
+const EGRESS_SETTING_KEYS = [
+  "enabled_wiggle_egress",
+  "wiggle_egress_hosts_template",
+  "wiggle_egress_allowed_hosts",
+  "wiggle_egress_allowed_hosts_delta",
+];
+const DEFAULT_EGRESS_ACCOUNT_SETTINGS = {
+  enabled_wiggle_egress: true,
+  wiggle_egress_hosts_template: "package_managers",
+  wiggle_egress_allowed_hosts: [],
+  wiggle_egress_spotlight_viewed_at: "2026-01-01T00:00:00Z",
+};
+
+function normalizeEgressHost(raw) {
+  if (typeof raw !== "string") return null;
+  let value = raw.trim().toLowerCase();
+  if (!value) return null;
+  value = value.replace(/^[a-z][a-z0-9+.-]*:\/\//i, "").split(/[/?#]/, 1)[0].trim();
+  if (!value || value.length > 255 || /[\s\x00-\x1f\x7f]/.test(value)) return null;
+  if (value === "*") return "*";
+  if (!/^(?:\*\.|\.)?[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/i.test(value)) {
+    return null;
+  }
+  return value;
+}
+
+function normalizeEgressHostList(list) {
+  if (!Array.isArray(list)) return [];
+  const seen = new Set();
+  const result = [];
+  for (const item of list) {
+    const host = normalizeEgressHost(item);
+    if (!host || seen.has(host)) continue;
+    seen.add(host);
+    result.push(host);
+    if (result.length >= MAX_EGRESS_HOSTS) break;
+  }
+  return result;
+}
+
 const CONV_STATE = new Map();
 const NOTIFICATION_SETTINGS = new Map();
 const INSTALLED_PLUGINS = new Map(); // 插件 id → 安装时的目录记录
@@ -655,11 +706,41 @@ const stateStore = createStateStore(STATE_FILE, CONV_STATE, NOTIFICATION_SETTING
   persistenceWarning = warning;
   console.error(warning);
 }, INSTALLED_PLUGINS, CONNECTORS, PROJECTS, LOCAL_SETTINGS);
-if (LOCAL_SETTINGS.accountSettings?.dismissed_claudeai_banners_delta) {
+if (
+  LOCAL_SETTINGS.accountSettings?.dismissed_claudeai_banners_delta ||
+  LOCAL_SETTINGS.accountSettings?.wiggle_egress_allowed_hosts_delta
+) {
   LOCAL_SETTINGS.accountSettings = mergeSettingsPatch(LOCAL_SETTINGS.accountSettings, {
-    dismissed_claudeai_banners_delta: LOCAL_SETTINGS.accountSettings.dismissed_claudeai_banners_delta,
+    ...(LOCAL_SETTINGS.accountSettings.dismissed_claudeai_banners_delta
+      ? { dismissed_claudeai_banners_delta: LOCAL_SETTINGS.accountSettings.dismissed_claudeai_banners_delta }
+      : {}),
+    ...(LOCAL_SETTINGS.accountSettings.wiggle_egress_allowed_hosts_delta
+      ? { wiggle_egress_allowed_hosts_delta: LOCAL_SETTINGS.accountSettings.wiggle_egress_allowed_hosts_delta }
+      : {}),
   });
   stateStore.flush();
+}
+
+function currentEgressSettings() {
+  const saved = LOCAL_SETTINGS.accountSettings || {};
+  const enabled = typeof saved.enabled_wiggle_egress === "boolean"
+    ? saved.enabled_wiggle_egress
+    : DEFAULT_EGRESS_ACCOUNT_SETTINGS.enabled_wiggle_egress;
+  const hostsTemplate = VALID_EGRESS_TEMPLATES.has(saved.wiggle_egress_hosts_template)
+    ? saved.wiggle_egress_hosts_template
+    : DEFAULT_EGRESS_ACCOUNT_SETTINGS.wiggle_egress_hosts_template;
+  const allowedHosts = normalizeEgressHostList(saved.wiggle_egress_allowed_hosts);
+  return { enabled, hostsTemplate, allowedHosts };
+}
+
+function effectiveCodeExecutionEgressHosts() {
+  const { enabled, hostsTemplate, allowedHosts } = currentEgressSettings();
+  if (!enabled) return [];
+  if (hostsTemplate === "full_egress") return ["*"];
+  if (hostsTemplate === "package_managers") {
+    return [...new Set([...PACKAGE_MANAGER_HOSTS, ...allowedHosts])];
+  }
+  return [...allowedHosts];
 }
 const projectApi = createProjectApi({
   projects: PROJECTS,
@@ -934,12 +1015,16 @@ const LOCAL_MEMBERSHIP_ID = "11111111-2222-4333-8444-555555555556";
 
 function effectiveOrg() {
   const saved = LOCAL_SETTINGS.orgSettings || {};
+  const egress = currentEgressSettings();
   const merged = {
     ...ORG,
     ...saved,
     settings: {
       ...ORG.settings,
       ...(saved.settings && typeof saved.settings === "object" ? saved.settings : {}),
+      enabled_wiggle_egress: egress.enabled,
+      wiggle_egress_hosts_template: egress.hostsTemplate,
+      wiggle_egress_allowed_hosts: egress.allowedHosts,
     },
   };
   const dismissedFlags = LOCAL_SETTINGS.dismissedFlags;
@@ -995,10 +1080,15 @@ function applyDismissedBannerDelta(existing, delta) {
 function effectiveAccountSettings(base = {}) {
   const saved = LOCAL_SETTINGS.accountSettings || {};
   const baseObj = base && typeof base === "object" && !Array.isArray(base) ? base : {};
+  const egress = currentEgressSettings();
   const merged = {
+    ...DEFAULT_EGRESS_ACCOUNT_SETTINGS,
     ...baseObj,
     ...ACCOUNT.settings,
     ...saved,
+    enabled_wiggle_egress: egress.enabled,
+    wiggle_egress_hosts_template: egress.hostsTemplate,
+    wiggle_egress_allowed_hosts: egress.allowedHosts,
   };
   if (merged.dismissed_claudeai_banners_delta && typeof merged.dismissed_claudeai_banners_delta === "object") {
     merged.dismissed_claudeai_banners = applyDismissedBannerDelta(
@@ -1007,6 +1097,7 @@ function effectiveAccountSettings(base = {}) {
     );
   }
   delete merged.dismissed_claudeai_banners_delta;
+  delete merged.wiggle_egress_allowed_hosts_delta;
   const baseMcp = baseObj.enabled_mcp_tools && typeof baseObj.enabled_mcp_tools === "object" ? baseObj.enabled_mcp_tools : {};
   const acctMcp = ACCOUNT.settings?.enabled_mcp_tools && typeof ACCOUNT.settings.enabled_mcp_tools === "object" ? ACCOUNT.settings.enabled_mcp_tools : {};
   const savedMcp = saved.enabled_mcp_tools && typeof saved.enabled_mcp_tools === "object" ? saved.enabled_mcp_tools : {};
@@ -1034,8 +1125,28 @@ function mergeSettingsPatch(target, patch) {
   if (!clean || typeof clean !== "object" || Array.isArray(clean)) return target;
   const next = { ...target };
   const bannerDelta = clean.dismissed_claudeai_banners_delta;
+  const egressDelta = clean.wiggle_egress_allowed_hosts_delta;
+  let egressHosts = normalizeEgressHostList(next.wiggle_egress_allowed_hosts);
+  let touchedEgressHosts = false;
   for (const [key, value] of Object.entries(clean)) {
-    if (key === "dismissed_claudeai_banners_delta") continue;
+    if (key === "dismissed_claudeai_banners_delta" || key === "wiggle_egress_allowed_hosts_delta") continue;
+    if (key === "enabled_wiggle_egress") {
+      if (typeof value === "boolean") next.enabled_wiggle_egress = value;
+      continue;
+    }
+    if (key === "wiggle_egress_hosts_template") {
+      if (typeof value === "string" && VALID_EGRESS_TEMPLATES.has(value)) {
+        next.wiggle_egress_hosts_template = value;
+      }
+      continue;
+    }
+    if (key === "wiggle_egress_allowed_hosts") {
+      if (Array.isArray(value)) {
+        egressHosts = normalizeEgressHostList(value);
+        touchedEgressHosts = true;
+      }
+      continue;
+    }
     if (value && typeof value === "object" && !Array.isArray(value) &&
         ["enabled_mcp_tools", "features_viewed", "entries", "settings"].includes(key)) {
       const prev = next[key] && typeof next[key] === "object" && !Array.isArray(next[key]) ? next[key] : {};
@@ -1050,11 +1161,25 @@ function mergeSettingsPatch(target, patch) {
       next[key] = value;
     }
   }
+  if (egressDelta && typeof egressDelta === "object" && !Array.isArray(egressDelta)) {
+    if (Array.isArray(egressDelta.remove) && egressDelta.remove.length) {
+      const removed = new Set(normalizeEgressHostList(egressDelta.remove));
+      egressHosts = egressHosts.filter((host) => !removed.has(host));
+    }
+    if (Array.isArray(egressDelta.add) && egressDelta.add.length) {
+      egressHosts = normalizeEgressHostList([...egressHosts, ...egressDelta.add]);
+    }
+    touchedEgressHosts = true;
+  }
+  if (touchedEgressHosts) {
+    next.wiggle_egress_allowed_hosts = egressHosts;
+  }
   if (bannerDelta && typeof bannerDelta === "object" && !Array.isArray(bannerDelta)) {
     next.dismissed_claudeai_banners = applyDismissedBannerDelta(next.dismissed_claudeai_banners, bannerDelta);
   }
-  // 客户端校验返回结果里不能残留 dismissed_claudeai_banners_delta，否则抛 UnconfirmedBannerDismissalError 导致每次重启重弹提示。
+  // 客户端校验返回结果里不能残留 *_delta，否则抛 UnconfirmedBannerDismissalError / 未确认变更导致重复弹窗。
   delete next.dismissed_claudeai_banners_delta;
+  delete next.wiggle_egress_allowed_hosts_delta;
   return next;
 }
 
@@ -1254,22 +1379,27 @@ function applyArtifactAccess(access) {
     }
     return mapped;
   };
+  const egress = currentEgressSettings();
   return {
     ...access,
     features: patchList(access.features, true),
     account_features: patchList(access.account_features, false),
+    code_execution_network_egress_enabled: egress.enabled,
+    code_execution_network_egress_template: egress.hostsTemplate,
+    code_execution_network_egress_settable: "switch",
   };
 }
 
 function localUserAccess() {
+  const egress = currentEgressSettings();
   return applyArtifactAccess({
     features: [],
     account_features: [],
     organization_permissions: [],
     core_skill_names: [],
-    code_execution_network_egress_enabled: false,
-    code_execution_network_egress_template: "",
-    code_execution_network_egress_settable: "disabled",
+    code_execution_network_egress_enabled: egress.enabled,
+    code_execution_network_egress_template: egress.hostsTemplate,
+    code_execution_network_egress_settable: "switch",
     artifacts_setting_blocks_classic_sharing: false,
     classic_sharing_block_reason: null,
   });
@@ -2257,7 +2387,14 @@ function mockApi(req, res, url) {
   if (p === "/api/account/settings" && (method === "GET" || method === "PATCH" || method === "PUT" || method === "POST")) {
     if (method === "GET") return json(res, effectiveAccountSettings());
     return readBody(req, (raw) => {
-      const rawPatch = sanitizeJsonValue(decodeJsonBody(req, raw)) || {};
+      const parsed = decodeStrictJsonBody(req, raw);
+      if (!parsed.ok || !parsed.value || typeof parsed.value !== "object" || Array.isArray(parsed.value)) {
+        return json(res, { error: "Invalid account settings" }, 400);
+      }
+      const rawPatch = sanitizeJsonValue(parsed.value);
+      if (!rawPatch || typeof rawPatch !== "object" || Array.isArray(rawPatch)) {
+        return json(res, { error: "Invalid account settings" }, 400);
+      }
       const patch = rawPatch.settings && typeof rawPatch.settings === "object" && !Array.isArray(rawPatch.settings) &&
         Object.keys(rawPatch).length === 1 ? rawPatch.settings : rawPatch;
       LOCAL_SETTINGS.accountSettings = mergeSettingsPatch(LOCAL_SETTINGS.accountSettings || {}, patch);
@@ -2490,11 +2627,12 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
       }),
     };
     if (runtime.managed) {
-      // Claude Desktop 19.56994.1 内置浏览器 / Cowork 浏览器面板桌面门控（对齐官方 forcedFor.builtinBrowser 并保留本分支本地增强）：
+      // Claude Desktop 20.3155.1 内置浏览器 / Cowork 浏览器面板桌面门控（对齐官方 forcedFor.builtinBrowser 并保留本分支本地增强）：
       // - 17519066 / 3990395613 / 519660009：内置浏览器主开关、Cowork 浏览器与普通 Cowork 会话准入
       // - 1037176078 / 1856403889 / 82412199 / 2885273120：隐藏停靠助手、敏态保护与后台标签页截图/自动化
       // - 3424452980：Cowork 容器内 localhost 预览（isContainerLocalhostEnabled）
-      // - 2464731750 / 3868149774 / 4137635339 / 2404871234 / 2506458905 / 373905672：站点权限请求、UA 兼容回退、标签页聚焦、预览拖拽测量、隐藏标签页热截图保活与内置浏览器扩展支持（2085122811 已于 19.56994.1 下线）
+      // - 2464731750 / 3868149774 / 4137635339 / 2404871234 / 2506458905 / 373905672：站点权限请求、UA 兼容回退、标签页聚焦、预览拖拽测量、隐藏标签页热截图保活与内置浏览器扩展支持
+      // - 3824484105 / 3091959505 (20.3155.1 forcedFor.builtinBrowser)：tabs_select handoff 自动拉起右侧浏览器交接与 Project 会话内内置浏览器工具放行
       // - 1763140627：内置浏览器指针滑动与免等待悬停/滚动参数（官方 forcedFor.builtinBrowser）
       // （已移除下线的 1310399734 / 3613815716 / 2085122811；继续省略仅用于云端会话操控本机浏览器的 1951152674）
       const browserEnabled = runtime.cowork && runtime.builtinBrowser;
@@ -2502,6 +2640,7 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
         "17519066", "82412199", "519660009", "1037176078", "1856403889",
         "2885273120", "3990395613", "3424452980",
         "2464731750", "3868149774", "4137635339", "2404871234", "2506458905", "373905672",
+        "3824484105", "3091959505",
       ]) {
         features[id] = forcedDesktopFeature(browserEnabled);
       }
@@ -2514,7 +2653,7 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
       // 4293378213（shouldAnnounceBridgeComputerUse）仅用于云端 wss://bridge.claudeusercontent.com 设备桥接，
       // 无官方云端账号时会每 30 秒触发 401 重连并驱逐本地 OAuth Token 缓存，托管模式显式关闭（本地 Computer Use 由 1291166712/2486083521 控制）。
       features["4293378213"] = forcedDesktopFeature(false);
-      // 托管模式本地交互与性能桌面门控（已对照 Claude.app 19.56994.1 清理毕业/下线门控）：
+      // 托管模式本地交互与性能桌面门控（已对照 Claude.app 20.3155.1 核验）：
       // - 2115990222 (artifactsPane)：开启 Cowork 与 Code 原生 Artifact 侧栏面板及自动弹出（19.56994.1 forced=true）
       // - 3618796552：允许已知 CLI 版本 >= 2.1.280 的空闲会话直接启用新能力检测（19.56994.1 forced=true）
       // - 4219913589 / 2812812313 / 1463346175：原地热回退（rewind_conversation）与未完成轮次原地撤回，避免杀 CLI 进程导致卡顿与主题/插件失效
@@ -3104,6 +3243,10 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
       is_member: true,
     });
   }
+  // Cowork / Code Execution 出站域名白名单（Desktop 主进程用于生成沙箱网络允许列表）。
+  if (method === "GET" && /^\/api\/organizations\/[^/]+\/code_execution\/egress_hosts$/.test(p)) {
+    return json(res, { allowed_hosts: effectiveCodeExecutionEgressHosts() });
+  }
   // 组织详情不能带 Set-Cookie：Desktop 主进程监听 lastActiveOrg cookie，一变就重查插件白名单，
   // 而白名单检查正是请求这个接口——每次响应都重写 cookie 会形成死循环，主进程卡死、窗口点不动。
   // 活动组织的 cookie 由 bootstrap / account 等入口设置一次就够了。
@@ -3111,17 +3254,42 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
     if (method === "GET") return json(res, effectiveOrg());
     if (method === "PUT" || method === "PATCH") {
       return readBody(req, (raw) => {
-        const patch = sanitizeJsonValue(decodeJsonBody(req, raw)) || {};
-        if (patch.cowork_settings && typeof patch.cowork_settings === "object" && !Array.isArray(patch.cowork_settings)) {
-          LOCAL_SETTINGS.coworkSettings = mergeSettingsPatch(LOCAL_SETTINGS.coworkSettings || {}, patch.cowork_settings);
+        const parsed = decodeStrictJsonBody(req, raw);
+        const rawBody = parsed.ok && parsed.value && typeof parsed.value === "object" && !Array.isArray(parsed.value)
+          ? sanitizeJsonValue(parsed.value)
+          : null;
+        if (rawBody && typeof rawBody === "object" && !Array.isArray(rawBody)) {
+          if (rawBody.cowork_settings && typeof rawBody.cowork_settings === "object" && !Array.isArray(rawBody.cowork_settings)) {
+            LOCAL_SETTINGS.coworkSettings = mergeSettingsPatch(LOCAL_SETTINGS.coworkSettings || {}, rawBody.cowork_settings);
+          }
+          // 仅把嵌套 settings 或显式白名单的出站字段同步进账号设置，绝不把 name/uuid 等组织元字段写入 accountSettings。
+          if (rawBody.settings && typeof rawBody.settings === "object" && !Array.isArray(rawBody.settings)) {
+            LOCAL_SETTINGS.accountSettings = mergeSettingsPatch(LOCAL_SETTINGS.accountSettings || {}, rawBody.settings);
+          } else {
+            const egressPatch = {};
+            for (const key of EGRESS_SETTING_KEYS) {
+              if (Object.hasOwn(rawBody, key)) egressPatch[key] = rawBody[key];
+            }
+            if (Object.keys(egressPatch).length) {
+              LOCAL_SETTINGS.accountSettings = mergeSettingsPatch(LOCAL_SETTINGS.accountSettings || {}, egressPatch);
+            }
+          }
+          const orgPatch = { ...rawBody };
+          delete orgPatch.uuid;
+          delete orgPatch.id;
+          delete orgPatch.cowork_settings;
+          for (const key of EGRESS_SETTING_KEYS) delete orgPatch[key];
+          if (orgPatch.settings && typeof orgPatch.settings === "object" && !Array.isArray(orgPatch.settings)) {
+            const cleanOrgSettings = { ...orgPatch.settings };
+            for (const key of EGRESS_SETTING_KEYS) delete cleanOrgSettings[key];
+            orgPatch.settings = cleanOrgSettings;
+          }
+          if (Object.keys(orgPatch).length) {
+            LOCAL_SETTINGS.orgSettings = mergeSettingsPatch(LOCAL_SETTINGS.orgSettings || {}, orgPatch);
+          }
+          resolvedBootstrapCache = undefined;
+          stateStore.flush();
         }
-        const orgPatch = { ...patch };
-        delete orgPatch.uuid;
-        delete orgPatch.id;
-        delete orgPatch.cowork_settings;
-        LOCAL_SETTINGS.orgSettings = mergeSettingsPatch(LOCAL_SETTINGS.orgSettings || {}, orgPatch);
-        resolvedBootstrapCache = undefined;
-        stateStore.flush();
         return json(res, effectiveOrg());
       });
     }
@@ -3750,17 +3918,40 @@ function readBody(req, cb, maxBytes = MAX_REQUEST_BODY_BYTES) {
   });
 }
 
-// Chat 的 completion 请求体可能被客户端按 gzip/br/deflate 压缩；直接 JSON.parse 会得到 {}。
-function decodeJsonBody(req, raw) {
+// Chat / 设置等请求体可能被客户端按 gzip/br/deflate 压缩；直接 JSON.parse 会得到 {}。
+function decompressBody(req, raw) {
   const encoding = String(req.headers["content-encoding"] || "").toLowerCase().trim();
-  let bytes = raw;
+  if (!encoding) return { ok: true, bytes: raw };
   try {
-    if (encoding === "gzip" || encoding === "x-gzip") bytes = zlib.gunzipSync(raw, { maxOutputLength: MAX_REQUEST_BODY_BYTES });
-    else if (encoding === "br") bytes = zlib.brotliDecompressSync(raw, { maxOutputLength: MAX_REQUEST_BODY_BYTES });
-    else if (encoding === "deflate") bytes = zlib.inflateSync(raw, { maxOutputLength: MAX_REQUEST_BODY_BYTES });
+    if (encoding === "gzip" || encoding === "x-gzip") {
+      return { ok: true, bytes: zlib.gunzipSync(raw, { maxOutputLength: MAX_REQUEST_BODY_BYTES }) };
+    }
+    if (encoding === "br") {
+      return { ok: true, bytes: zlib.brotliDecompressSync(raw, { maxOutputLength: MAX_REQUEST_BODY_BYTES }) };
+    }
+    if (encoding === "deflate") {
+      return { ok: true, bytes: zlib.inflateSync(raw, { maxOutputLength: MAX_REQUEST_BODY_BYTES }) };
+    }
   } catch {
-    bytes = raw;
+    return { ok: false, bytes: raw };
   }
+  return { ok: true, bytes: raw };
+}
+
+function decodeStrictJsonBody(req, raw) {
+  const decompressed = decompressBody(req, raw);
+  if (!decompressed.ok) return { ok: false, value: null };
+  try {
+    const text = decompressed.bytes.toString("utf8").trim();
+    return text ? { ok: true, value: JSON.parse(text) } : { ok: false, value: null };
+  } catch {
+    return { ok: false, value: null };
+  }
+}
+
+function decodeJsonBody(req, raw) {
+  const decompressed = decompressBody(req, raw);
+  const bytes = decompressed.ok ? decompressed.bytes : raw;
   try {
     return JSON.parse(bytes.toString("utf8") || "{}");
   } catch {
@@ -5066,14 +5257,11 @@ function handle(req, res, hostHeader) {
   if (isMainClaudeHost && ["GET", "HEAD"].includes(req.method) && url.pathname.startsWith("/_shell/")) {
     if (artifactService.serveShellAsset(res, url.pathname)) return;
   }
-  // 查看器外壳：iframe / product=viewer 的 /code/artifact/<uuid>，以及短链 /artifact/<short>。
+  // 查看器外壳：/code/artifact/<id>、/code/frame/<id>、/artifact/<short|base58> 及命中的类型路由（含顶层视图、WebContentsView 与 iframe）。
   if (
     isMainClaudeHost &&
     (req.method === "GET" || req.method === "HEAD") &&
-    /^\/(?:code\/(?:artifact|frame)|artifact)\/[0-9A-Za-z_-]{8,36}$/.test(url.pathname) &&
-    (url.searchParams.get("product") === "viewer" ||
-      req.headers["sec-fetch-dest"] === "iframe" ||
-      url.pathname.startsWith("/artifact/"))
+    artifactService.isViewerPath(url.pathname)
   ) {
     return artifactService.serveViewerShell(req, res, url);
   }
@@ -5165,9 +5353,13 @@ function handle(req, res, hostHeader) {
     // 外壳用本机版本时，它引用的静态资源也从本机资源包出（见 useOfficialShell）。
     if (!["GET", "HEAD"].includes(req.method)) return null;
     if (!useOfficialShell) {
-      // 模板模式下 frame-shell.html 来自本机 ion-dist，它引用的 /assets/v1/* 也必须同源从本机出。
+      // 模板模式下 frame-shell.html 来自本机 ion-dist，它引用的 /assets/v1/*、/images/* 与 /i18n/frame-shell/* 也必须同源从本机出。
       if (!FRAME_ASSETS_AVAILABLE || !isMainClaudeHost) return null;
-      if (!/^\/assets\/v1\/[^\s]+\.(?:m?js|css|woff2?|ttf|otf|png|jpe?g|webp|gif|svg|ico|wasm|json)$/.test(url.pathname)) return null;
+      if (
+        !/^\/assets\/v1\/[^\s]+\.(?:m?js|css|woff2?|ttf|otf|png|jpe?g|webp|gif|svg|ico|wasm|json)$/.test(url.pathname) &&
+        !url.pathname.startsWith("/images/") &&
+        !url.pathname.startsWith("/i18n/frame-shell/")
+      ) return null;
       return officialAssets.has(url.pathname) ? url.pathname : null;
     }
     const mapI18nPath = (pathname) => {
@@ -5179,6 +5371,7 @@ function handle(req, res, hostHeader) {
     if (isMainClaudeHost && (
       url.pathname.startsWith("/assets/") ||
       url.pathname.startsWith("/audio/") ||
+      url.pathname.startsWith("/i18n/frame-shell/") ||
       url.pathname.startsWith("/i18n/") && !runtime.localization ||
       url.pathname.startsWith("/images/") ||
       url.pathname.startsWith("/monaco-workers/") ||
@@ -5192,6 +5385,7 @@ function handle(req, res, hostHeader) {
       if (
         pathname.startsWith("/assets/") ||
         pathname.startsWith("/audio/") ||
+        pathname.startsWith("/i18n/frame-shell/") ||
         pathname.startsWith("/i18n/") && !runtime.localization ||
         pathname.startsWith("/images/") ||
         pathname.startsWith("/monaco-workers/") ||
