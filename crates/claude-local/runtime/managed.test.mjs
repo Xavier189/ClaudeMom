@@ -205,6 +205,7 @@ before(async () => {
     "assets/v1/main.js": "export const localOfficialAsset = true;",
     "i18n/en-US.json": JSON.stringify({ greeting: "Hello" }),
     "i18n/dynamic/en-US.json": JSON.stringify({ dynamic: "Hello" }),
+    "i18n/frame-shell/en-US.json": JSON.stringify({ frameShellTitle: "Artifacts" }),
     "images/icon.png": Buffer.from([0x89, 0x50, 0x4e, 0x47]),
     "audio/tone.mp3": Buffer.from([0x49, 0x44, 0x33]),
   });
@@ -832,9 +833,42 @@ test("loadCoworkSystemPrompt extracts the cowork prompt from app.asar", () => {
       ].join("\n"),
     );
 
-    // Unresolvable export, dynamic expression, and parent traversal fail closed
+    // Claude Desktop 20.3155.1: same-file static bindings (${Ao}, ${Oo}, ${ko}) + cross-chunk array.map().join() CDN allowlist (${t.F6t})
+    writeAsar(dir, {
+      ".vite/build/index.chunk-shared.js": [
+        '(function(exports){"use strict";',
+        'var Mm={chart:"https://cdn.example/chart.js",gridCss:"https://cdn.example/grid.css"};',
+        'var Ox={url:Mm.chart,sri:"sha384-abc",hint:"Chart.js"};',
+        'var g0r=[Ox],_0r=[{url:Mm.gridCss,sri:"sha384-def",hint:"Grid CSS"}];',
+        'var S0r=`Only these libraries:\\n`+[...g0r.map((e=>`  <script src="${e.url}" integrity="${e.sri}"><\\/script> \\u2014 ${e.hint}`)),..._0r.map((e=>`  <link href="${e.url}" integrity="${e.sri}"> \\u2014 ${e.hint}`))].join(`\\n`)+`\\n`;',
+        'exports.F6t=S0r;',
+        "})(exports);",
+      ].join(""),
+      ".vite/build/index.chunk-prompt.js": [
+        '(function(exports,require){"use strict";const e=require("./index.chunk-helper.js"),t=require("./index.chunk-shared.js");',
+        'var Oo="Local storage note.",ko="PDF note.",Ao=`Third-party docs.`,jo=e.r({DESKTOP_3P_BASE_PROMPT:()=>No}),No=`<application_details>\\nClaude is operating as an agent inside the Claude desktop app.\\n${Ao}\\n${Oo}\\n${t.F6t}${ko}\\n</application_details>`;',
+        "})(exports,require);",
+      ].join(""),
+    }, "app.asar");
+    assert.equal(
+      loadCoworkSystemPrompt(dir),
+      [
+        "<application_details>",
+        "Claude is operating as an agent inside the Claude desktop app.",
+        "Third-party docs.",
+        "Local storage note.",
+        "Only these libraries:",
+        '  <script src="https://cdn.example/chart.js" integrity="sha384-abc"></script> — Chart.js',
+        '  <link href="https://cdn.example/grid.css" integrity="sha384-def"> — Grid CSS',
+        "PDF note.",
+        "</application_details>",
+      ].join("\n"),
+    );
+
+    // Unresolvable export, missing local binding, dynamic expression, and parent traversal fail closed
     for (const badPrompt of [
       'const t=require("./index.chunk-strings.js");var r=`<application_details>\\nClaude is operating as an agent inside the Claude desktop app. ${t.missing}`;',
+      'var r=`<application_details>\\nClaude is operating as an agent inside the Claude desktop app. ${missingLocal}`;',
       'const t=require("../outside.js");var r=`<application_details>\\nClaude is operating as an agent inside the Claude desktop app. ${t.n}`;',
       'var r=`<application_details>\\nClaude is operating as an agent inside the Claude desktop app. ${process.env.HOME}`;',
     ]) {
@@ -5077,4 +5111,169 @@ test("managed mode exposes Claude Code 2.1.355 native Artifact eval gates, MCP d
   assert.equal(forwarded.body.system.length, 1);
   assert.equal(forwarded.body.system[0].text, "Stable system prompt");
   assert.equal(JSON.stringify(forwarded.body.system).includes("anthropic-billing"), false);
+});
+
+test("Claude 20.3155.1 & upstream #3941/#3932: top-level viewer + frame-shell i18n, Cowork egress allowlist persistence & org isolation, and browser handoff/project gates", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "claude-egress-viewer-"));
+  const stateFile = path.join(dir, "state.json");
+  const artifactRoot = path.join(dir, "typed-artifacts");
+  const orgId = "e0e877d3-8475-44a1-a501-4fc431b085ab";
+  const env = {
+    CLAUDE_LOCAL_STATE_FILE: stateFile,
+    CLAUDE_LOCAL_ARTIFACT_ROOT: artifactRoot,
+    CLAUDE_LOCAL_BUILTIN_BROWSER: "1",
+  };
+  let instance = await start(env);
+  try {
+    // 1) 20.3155.1 builtinBrowser gates (3824484105 handoff + 3091959505 project threads)
+    const featuresRes = await request(instance, "/api/desktop/features", { host: "claude.ai" });
+    assert.equal(featuresRes.status, 200);
+    assert.equal(featuresRes.json.features["3824484105"]?.value, true);
+    assert.equal(featuresRes.json.features["3091959505"]?.value, true);
+
+    // 2) #3941: top-level /code/artifact/<id> (no product=viewer / iframe), vanity slug, /i18n/frame-shell/*, and download
+    const mcpCreate = await request(instance, "/api/artifacts/mcp", {
+      host: "claude.ai",
+      method: "POST",
+      body: {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "create_from_type", arguments: { slug: "design", title: "Top Level Demo" } },
+      },
+    });
+    assert.equal(mcpCreate.status, 200);
+    const created = JSON.parse(mcpCreate.json.result.content[0].text);
+    assert.equal(created.download_url, `https://claude.ai/__claude_local/artifacts/${created.slug}/download`);
+
+    const topViewer = await request(instance, `/code/artifact/demo-${created.slug}/`, { host: "claude.ai" });
+    assert.equal(topViewer.status, 200);
+    assert.match(topViewer.bytes.toString("utf8"), new RegExp(`data-frame-uuid="${created.slug}"`));
+
+    const frameShellI18n = await request(instance, "/i18n/frame-shell/en-US.json", { host: "claude.ai" });
+    assert.equal(frameShellI18n.status, 200);
+    assert.deepEqual(frameShellI18n.json, { frameShellTitle: "Artifacts" });
+
+    const zipRes = await request(instance, `/__claude_local/artifacts/${created.slug}/download`, { host: "claude.ai" });
+    assert.equal(zipRes.status, 200);
+    assert.equal(zipRes.headers["content-type"], "application/zip");
+    assert.equal(zipRes.bytes.readUInt32LE(0), 0x04034b50);
+
+    // 3) #3932: Cowork egress defaults, bootstrap access, gzip PATCH delta, *.. rejection, bad payload 400
+    const boot = await request(instance, "/api/bootstrap", { host: "claude.ai" });
+    assert.equal(boot.status, 200);
+    assert.equal(boot.json.current_user_access.code_execution_network_egress_enabled, true);
+    assert.equal(boot.json.current_user_access.code_execution_network_egress_template, "package_managers");
+    assert.equal(boot.json.current_user_access.code_execution_network_egress_settable, "switch");
+    assert.equal(boot.json.account.settings.enabled_wiggle_egress, true);
+
+    const defaultHosts = await request(instance, `/api/organizations/${orgId}/code_execution/egress_hosts`, { host: "claude.ai" });
+    assert.equal(defaultHosts.status, 200);
+    assert.ok(defaultHosts.json.allowed_hosts.includes("registry.npmjs.org"));
+    assert.ok(defaultHosts.json.allowed_hosts.includes("pypi.org"));
+
+    // Invalid JSON / corrupt gzip on /api/account/settings must return 400
+    const badJson = await request(instance, "/api/account/settings", {
+      host: "claude.ai",
+      method: "PATCH",
+      body: Buffer.from("{bad-json"),
+      type: "application/json",
+    });
+    assert.equal(badJson.status, 400);
+    const badGzip = await request(instance, "/api/account/settings", {
+      host: "claude.ai",
+      method: "PATCH",
+      body: Buffer.from("not-valid-gzip"),
+      type: "application/json",
+      extraHeaders: { "content-encoding": "gzip" },
+    });
+    assert.equal(badGzip.status, 400);
+
+    // Gzipped PATCH with delta add + invalid double-dot wildcard (*..bad.example) rejected
+    const gzAdd = zlib.gzipSync(Buffer.from(JSON.stringify({
+      wiggle_egress_hosts_template: "custom",
+      wiggle_egress_allowed_hosts_delta: {
+        add: ["https://Api.Example.com/v1", "*.trusted.example", "*..bad.example", "not a host"],
+      },
+    })));
+    const patchAdd = await request(instance, "/api/account/settings", {
+      host: "claude.ai",
+      method: "PATCH",
+      body: gzAdd,
+      type: "application/json",
+      extraHeaders: { "content-encoding": "gzip" },
+    });
+    assert.equal(patchAdd.status, 200);
+    assert.equal(patchAdd.json.settings.wiggle_egress_allowed_hosts_delta, undefined, "delta must not echo back");
+    assert.equal(patchAdd.json.settings.wiggle_egress_hosts_template, "custom");
+    assert.deepEqual(patchAdd.json.settings.wiggle_egress_allowed_hosts, ["api.example.com", "*.trusted.example"]);
+
+    const customHosts = await request(instance, `/api/organizations/${orgId}/code_execution/egress_hosts`, { host: "claude.ai" });
+    assert.deepEqual(customHosts.json.allowed_hosts, ["api.example.com", "*.trusted.example"]);
+
+    // PUT /api/organizations/:org isolates org metadata (name/uuid never pollute account settings) and omits Set-Cookie
+    const orgPut = await request(instance, `/api/organizations/${orgId}`, {
+      host: "claude.ai",
+      method: "PUT",
+      body: {
+        name: "Local Renamed",
+        uuid: "00000000-0000-0000-0000-000000000000",
+        settings: {
+          wiggle_egress_allowed_hosts_delta: { add: ["docs.internal.example"], remove: ["api.example.com"] },
+        },
+      },
+    });
+    assert.equal(orgPut.status, 200);
+    assert.equal(orgPut.headers["set-cookie"], undefined, "PUT /api/organizations/:org must not send Set-Cookie");
+    assert.deepEqual(orgPut.json.settings.wiggle_egress_allowed_hosts, ["*.trusted.example", "docs.internal.example"]);
+
+    const acctAfterOrg = await request(instance, "/api/account/settings", { host: "claude.ai" });
+    assert.equal(acctAfterOrg.json.name, undefined, "org name must not leak into account settings");
+    assert.equal(acctAfterOrg.json.uuid, undefined, "org uuid must not leak into account settings");
+    assert.deepEqual(acctAfterOrg.json.wiggle_egress_allowed_hosts, ["*.trusted.example", "docs.internal.example"]);
+
+    // full_egress -> ["*"], disabled -> []
+    const fullRes = await request(instance, "/api/account/settings", {
+      host: "claude.ai",
+      method: "PATCH",
+      body: { wiggle_egress_hosts_template: "full_egress" },
+    });
+    assert.equal(fullRes.status, 200);
+    assert.deepEqual(
+      (await request(instance, `/api/organizations/${orgId}/code_execution/egress_hosts`, { host: "claude.ai" })).json.allowed_hosts,
+      ["*"],
+    );
+    await request(instance, "/api/account/settings", {
+      host: "claude.ai",
+      method: "PATCH",
+      body: { enabled_wiggle_egress: false, wiggle_egress_hosts_template: "custom" },
+    });
+    assert.deepEqual(
+      (await request(instance, `/api/organizations/${orgId}/code_execution/egress_hosts`, { host: "claude.ai" })).json.allowed_hosts,
+      [],
+    );
+    // Re-enable for restart persistence assertion
+    await request(instance, "/api/account/settings", {
+      host: "claude.ai",
+      method: "PATCH",
+      body: { enabled_wiggle_egress: true },
+    });
+  } finally {
+    await stop(instance);
+  }
+
+  // 4) Restart persistence + CLAUDE_LOCAL_BUILTIN_BROWSER=0 disables 3824484105 & 3091959505
+  instance = await start({ ...env, CLAUDE_LOCAL_BUILTIN_BROWSER: "0" });
+  try {
+    const persisted = await request(instance, `/api/organizations/${orgId}/code_execution/egress_hosts`, { host: "claude.ai" });
+    assert.equal(persisted.status, 200);
+    assert.deepEqual(persisted.json.allowed_hosts, ["*.trusted.example", "docs.internal.example"]);
+
+    const featuresOff = await request(instance, "/api/desktop/features", { host: "claude.ai" });
+    assert.equal(featuresOff.json.features["3824484105"]?.value, false);
+    assert.equal(featuresOff.json.features["3091959505"]?.value, false);
+  } finally {
+    await stop(instance);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

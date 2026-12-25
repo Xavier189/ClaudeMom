@@ -229,10 +229,16 @@ const COWORK_PROMPT_ANCHOR = Buffer.from("`<application_details>\\nClaude is ope
 const MAX_APP_ARCHIVE_BYTES = 512 * 1024 * 1024;
 const MAX_PROMPT_BYTES = 256 * 1024;
 const MAX_PROMPT_CHUNK_BYTES = 16 * 1024 * 1024;
-const MAX_STRING_CHUNK_BYTES = 1024 * 1024;
+const MAX_STRING_CHUNK_BYTES = 16 * 1024 * 1024;
 const MAX_PROMPT_INTERPOLATIONS = 32;
-const TEMPLATE_ESCAPES = { n: "\n", r: "\r", t: "\t", b: "\b", f: "\f", v: "\v", "\\": "\\", "`": "`", "$": "$", "\n": "", "\r": "", "\r\n": "" };
-const STRING_ESCAPES = { ...TEMPLATE_ESCAPES, "'": "'", '"': '"' };
+const MAX_STATIC_EVAL_DEPTH = 24;
+const MAX_STATIC_ARRAY_ITEMS = 64;
+const TEMPLATE_ESCAPES = {
+  n: "\n", r: "\r", t: "\t", b: "\b", f: "\f", v: "\v",
+  "\\": "\\", "`": "`", "$": "$", "/": "/", "'": "'", '"': '"',
+  "\n": "", "\r": "", "\r\n": "",
+};
+const STRING_ESCAPES = { ...TEMPLATE_ESCAPES };
 const IDENT_START = /[A-Za-z_$]/;
 const IDENT_PART = /[\w$]/;
 
@@ -300,82 +306,318 @@ function readJsIdent(source, index) {
   return { name: source.slice(index, end), end };
 }
 
-// 仅做静态词法读取，提取 Vite 拆分常量 chunk 中的纯字符串 `exports.<prop>`，不执行任何官方代码。
-function parseStaticStringExports(source) {
-  const locals = new Map();
-  const exported = new Map();
-  let i = 0;
-  while (i < source.length) {
-    i = skipJsTrivia(source, i);
-    if (i >= source.length) break;
-    const ch = source[i];
-    if (ch === '"' || ch === "'" || ch === "`") {
-      const lit = decodeJsStringLiteral(source, i + 1, ch);
-      i = lit ? lit.end : i + 1;
+function escapeRegExp(text) {
+  return String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+// 在 chunk 中按词法边界定位 `<name>=` 声明右值起始偏移（排除属性访问 `.name=`、对象字面量、比较 `==` 与非法前导）。
+function findBindingValuePositions(source, identName) {
+  const positions = [];
+  const re = new RegExp(`(?<![\\w$.])(?:(?:var|let|const)\\s+|[,;]\\s*)${escapeRegExp(identName)}\\s*=(?!=)`, "g");
+  let m;
+  while ((m = re.exec(source)) !== null) {
+    positions.push(m.index + m[0].length);
+  }
+  return positions;
+}
+
+function decodeJsTemplateWithScope(source, contentStart, resolveExpr) {
+  const parts = [];
+  let totalLength = 0;
+  let position = contentStart;
+  const pattern = /`|\$\{|\\(?:u\{([\da-fA-F]{1,6})\}|u([\da-fA-F]{4})|x([\da-fA-F]{2})|\r\n|[\s\S])/g;
+  pattern.lastIndex = contentStart;
+  let match;
+  while ((match = pattern.exec(source)) !== null) {
+    const slice = source.slice(position, match.index);
+    totalLength += slice.length;
+    if (totalLength > MAX_PROMPT_BYTES) return null;
+    parts.push(slice);
+    const [token, braced, fixed, byte] = match;
+    if (token === "`") return { value: parts.join(""), end: pattern.lastIndex };
+    if (token === "${") {
+      const exprMatch = /^([A-Za-z_$][\w$]*)(?:\.([A-Za-z_$][\w$]*))?\}/.exec(source.slice(pattern.lastIndex, pattern.lastIndex + 160));
+      if (!exprMatch) return null;
+      const resolved = resolveExpr(exprMatch[1], exprMatch[2] ?? null);
+      if (typeof resolved !== "string") return null;
+      totalLength += resolved.length;
+      if (totalLength > MAX_PROMPT_BYTES) return null;
+      parts.push(resolved);
+      position = pattern.lastIndex + exprMatch[0].length;
+      pattern.lastIndex = position;
       continue;
     }
-    const word = readJsIdent(source, i);
-    if (!word) {
-      i += 1;
-      continue;
+    const decoded = decodeEscape(token, braced, fixed, byte, TEMPLATE_ESCAPES);
+    if (decoded === null) return null;
+    totalLength += decoded.length;
+    if (totalLength > MAX_PROMPT_BYTES) return null;
+    parts.push(decoded);
+    position = pattern.lastIndex;
+  }
+  return null;
+}
+
+// 仅做静态词法求值，解析 Vite chunk 中的本地绑定或 `exports.<prop>`（支持纯字符串、常量对象/数组及 `[...arr.map(e=>`...`)].join(sep)` 拼接），
+// 不执行任何官方代码，遇到任何非静态语法或未知绑定一律返回 null（fail-closed）。
+function createStaticChunkResolver(source, { preferLast = false } = {}) {
+  const valueCache = new Map();
+  const inProgress = new Set();
+
+  function resolveScopedLookup(ident, prop, scope, depth) {
+    if (scope && Object.hasOwn(scope, ident)) {
+      const target = scope[ident];
+      if (prop === null) return typeof target === "string" ? target : null;
+      return target && typeof target === "object" && typeof target[prop] === "string" ? target[prop] : null;
     }
-    const standalone = i === 0 || (!IDENT_PART.test(source[i - 1]) && source[i - 1] !== ".");
-    if (standalone && (word.name === "var" || word.name === "let" || word.name === "const")) {
-      let cur = word.end;
-      while (cur < source.length) {
-        cur = skipJsTrivia(source, cur);
+    const resolved = resolveBinding(ident, depth + 1);
+    if (resolved === null) return null;
+    if (prop === null) return typeof resolved === "string" ? resolved : null;
+    return resolved && typeof resolved === "object" && !Array.isArray(resolved) && typeof resolved[prop] === "string"
+      ? resolved[prop]
+      : null;
+  }
+
+  function parseObjectLiteral(index, depth) {
+    if (depth > MAX_STATIC_EVAL_DEPTH || source[index] !== "{") return null;
+    let cur = index + 1;
+    const obj = Object.create(null);
+    let count = 0;
+    while (cur < source.length) {
+      cur = skipJsTrivia(source, cur);
+      if (source[cur] === "}") return { value: obj, end: cur + 1 };
+      if (count >= MAX_STATIC_ARRAY_ITEMS) return null;
+      let key;
+      const ch = source[cur];
+      if (ch === '"' || ch === "'") {
+        const lit = decodeJsStringLiteral(source, cur + 1, ch);
+        if (!lit) return null;
+        key = lit.value;
+        cur = lit.end;
+      } else {
         const id = readJsIdent(source, cur);
-        if (!id) break;
-        cur = skipJsTrivia(source, id.end);
-        if (source[cur] !== "=") break;
-        cur = skipJsTrivia(source, cur + 1);
-        const quote = source[cur];
-        if (quote !== '"' && quote !== "'" && quote !== "`") break;
-        const lit = decodeJsStringLiteral(source, cur + 1, quote);
-        if (!lit) break;
-        locals.set(id.name, lit.value);
-        cur = skipJsTrivia(source, lit.end);
-        if (source[cur] !== ",") break;
-        cur += 1;
+        if (!id) return null;
+        key = id.name;
+        cur = id.end;
       }
-      i = cur;
-      continue;
+      if (key === "__proto__" || key === "constructor" || key === "prototype") return null;
+      cur = skipJsTrivia(source, cur);
+      if (source[cur] !== ":") return null;
+      const val = parseStaticValue(skipJsTrivia(source, cur + 1), null, depth + 1);
+      if (!val) return null;
+      obj[key] = val.value;
+      count += 1;
+      cur = skipJsTrivia(source, val.end);
+      if (source[cur] === ",") {
+        cur += 1;
+        continue;
+      }
+      if (source[cur] === "}") return { value: obj, end: cur + 1 };
+      return null;
     }
-    if (standalone && word.name === "exports") {
-      let cur = skipJsTrivia(source, word.end);
-      if (source[cur] === ".") {
-        const prop = readJsIdent(source, skipJsTrivia(source, cur + 1));
-        if (prop) {
-          cur = skipJsTrivia(source, prop.end);
-          if (source[cur] === "=" && source[cur + 1] !== "=") {
-            cur = skipJsTrivia(source, cur + 1);
-            const quote = source[cur];
-            if (quote === '"' || quote === "'" || quote === "`") {
-              const lit = decodeJsStringLiteral(source, cur + 1, quote);
-              if (lit) {
-                exported.set(prop.name, lit.value);
-                i = lit.end;
-                continue;
-              }
-            } else {
-              const rhs = readJsIdent(source, cur);
-              if (rhs) {
-                const after = skipJsTrivia(source, rhs.end);
-                const next = source[after];
-                if (locals.has(rhs.name) && (after >= source.length || next === ";" || next === "," || next === "}" || next === ")")) {
-                  exported.set(prop.name, locals.get(rhs.name));
-                }
-                i = rhs.end;
-                continue;
-              }
-            }
+    return null;
+  }
+
+  function parseMapCall(arrValue, dotPos, depth) {
+    let cur = skipJsTrivia(source, dotPos + 1);
+    const method = readJsIdent(source, cur);
+    if (!method || method.name !== "map") return null;
+    cur = skipJsTrivia(source, method.end);
+    if (source[cur] !== "(") return null;
+    cur = skipJsTrivia(source, cur + 1);
+    let wrappedParens = 0;
+    while (source[cur] === "(") {
+      wrappedParens += 1;
+      cur = skipJsTrivia(source, cur + 1);
+    }
+    const param = readJsIdent(source, cur);
+    if (!param) return null;
+    cur = skipJsTrivia(source, param.end);
+    if (source[cur] === ")" && wrappedParens > 0) {
+      wrappedParens -= 1;
+      cur = skipJsTrivia(source, cur + 1);
+    }
+    if (source[cur] !== "=" || source[cur + 1] !== ">") return null;
+    const bodyStart = skipJsTrivia(source, cur + 2);
+    const out = [];
+    let bodyEnd = -1;
+    for (const item of arrValue) {
+      const scope = Object.create(null);
+      scope[param.name] = item;
+      const evaluated = parseStaticStringExpr(bodyStart, scope, depth + 1);
+      if (!evaluated) return null;
+      out.push(evaluated.value);
+      bodyEnd = evaluated.end;
+    }
+    if (bodyEnd < 0) {
+      const probe = parseStaticStringExpr(bodyStart, Object.create(null), depth + 1);
+      if (!probe) return null;
+      bodyEnd = probe.end;
+    }
+    cur = skipJsTrivia(source, bodyEnd);
+    while (wrappedParens > 0) {
+      if (source[cur] !== ")") return null;
+      wrappedParens -= 1;
+      cur = skipJsTrivia(source, cur + 1);
+    }
+    if (source[cur] !== ")") return null;
+    return { value: out, end: cur + 1 };
+  }
+
+  function parseArrayLiteral(index, scope, depth) {
+    if (depth > MAX_STATIC_EVAL_DEPTH || source[index] !== "[") return null;
+    let cur = index + 1;
+    const arr = [];
+    while (cur < source.length) {
+      cur = skipJsTrivia(source, cur);
+      if (source[cur] === "]") return { value: arr, end: cur + 1 };
+      if (arr.length >= MAX_STATIC_ARRAY_ITEMS) return null;
+      if (source[cur] === "." && source[cur + 1] === "." && source[cur + 2] === ".") {
+        cur = skipJsTrivia(source, cur + 3);
+        const spreadVal = parseStaticValue(cur, scope, depth + 1);
+        if (!spreadVal || !Array.isArray(spreadVal.value)) return null;
+        if (arr.length + spreadVal.value.length > MAX_STATIC_ARRAY_ITEMS) return null;
+        arr.push(...spreadVal.value);
+        cur = spreadVal.end;
+      } else {
+        const item = parseStaticValue(cur, scope, depth + 1);
+        if (!item) return null;
+        arr.push(item.value);
+        cur = item.end;
+      }
+      cur = skipJsTrivia(source, cur);
+      if (source[cur] === ",") {
+        cur += 1;
+        continue;
+      }
+      if (source[cur] === "]") return { value: arr, end: cur + 1 };
+      return null;
+    }
+    return null;
+  }
+
+  function parseStaticValue(index, scope, depth) {
+    if (depth > MAX_STATIC_EVAL_DEPTH) return null;
+    let cur = skipJsTrivia(source, index);
+    if (cur >= source.length) return null;
+    const ch = source[cur];
+    if (ch === '"' || ch === "'") {
+      return decodeJsStringLiteral(source, cur + 1, ch);
+    }
+    if (ch === "`") {
+      return decodeJsTemplateWithScope(source, cur + 1, (id, prop) => resolveScopedLookup(id, prop, scope, depth));
+    }
+    if (ch === "{") {
+      return parseObjectLiteral(cur, depth + 1);
+    }
+    if (ch === "[") {
+      const arr = parseArrayLiteral(cur, scope, depth + 1);
+      if (!arr) return null;
+      let next = skipJsTrivia(source, arr.end);
+      if (source[next] === ".") {
+        const method = readJsIdent(source, skipJsTrivia(source, next + 1));
+        if (method && method.name === "join") {
+          let argPos = skipJsTrivia(source, method.end);
+          if (source[argPos] !== "(") return null;
+          argPos = skipJsTrivia(source, argPos + 1);
+          let sep = ",";
+          if (source[argPos] !== ")") {
+            const sepVal = parseStaticStringExpr(argPos, scope, depth + 1);
+            if (!sepVal) return null;
+            sep = sepVal.value;
+            argPos = skipJsTrivia(source, sepVal.end);
+            if (source[argPos] !== ")") return null;
           }
+          if (!arr.value.every((entry) => typeof entry === "string")) return null;
+          return { value: arr.value.join(sep), end: argPos + 1 };
         }
       }
+      return arr;
     }
-    i = word.end;
+    const id = readJsIdent(source, cur);
+    if (!id) return null;
+    cur = skipJsTrivia(source, id.end);
+    if (source[cur] === ".") {
+      const prop = readJsIdent(source, skipJsTrivia(source, cur + 1));
+      if (!prop) return null;
+      if (prop.name === "map") {
+        const arrValue = resolveBinding(id.name, depth + 1);
+        if (!Array.isArray(arrValue)) return null;
+        return parseMapCall(arrValue, cur, depth + 1);
+      }
+      const val = resolveScopedLookup(id.name, prop.name, scope, depth);
+      return val === null ? null : { value: val, end: prop.end };
+    }
+    const val = scope && Object.hasOwn(scope, id.name) ? scope[id.name] : resolveBinding(id.name, depth + 1);
+    return val === null ? null : { value: val, end: id.end };
   }
-  return exported;
+
+  function parseStaticStringExpr(index, scope, depth) {
+    const first = parseStaticValue(index, scope, depth);
+    if (!first || typeof first.value !== "string") return null;
+    let combined = first.value;
+    let cur = first.end;
+    let parts = 1;
+    while (parts < 32) {
+      const next = skipJsTrivia(source, cur);
+      if (source[next] !== "+") break;
+      const rhs = parseStaticValue(next + 1, scope, depth + 1);
+      if (!rhs || typeof rhs.value !== "string") return null;
+      combined += rhs.value;
+      if (combined.length > MAX_PROMPT_BYTES) return null;
+      cur = rhs.end;
+      parts += 1;
+    }
+    return { value: combined, end: cur };
+  }
+
+  function resolveBinding(identName, depth = 0) {
+    if (depth > MAX_STATIC_EVAL_DEPTH) return null;
+    if (valueCache.has(identName)) return valueCache.get(identName);
+    if (inProgress.has(identName)) return null;
+    inProgress.add(identName);
+    let result = null;
+    try {
+      const positions = findBindingValuePositions(source, identName);
+      if (preferLast) positions.reverse();
+      for (const pos of positions) {
+        const parsed = parseStaticStringExpr(pos, null, depth + 1) ?? parseStaticValue(pos, null, depth + 1);
+        if (!parsed) continue;
+        const after = skipJsTrivia(source, parsed.end);
+        const nextCh = source[after];
+        if (after >= source.length || nextCh === ";" || nextCh === "," || nextCh === "}" || nextCh === ")" || nextCh === "\n") {
+          result = parsed.value;
+          break;
+        }
+      }
+    } finally {
+      inProgress.delete(identName);
+    }
+    valueCache.set(identName, result);
+    return result;
+  }
+
+  function resolveExport(propName) {
+    const re = new RegExp(`(?<![\\w$.])exports\\.${escapeRegExp(propName)}\\s*=(?!=)`, "g");
+    let m;
+    while ((m = re.exec(source)) !== null) {
+      const valStart = skipJsTrivia(source, m.index + m[0].length);
+      const parsed = parseStaticStringExpr(valStart, null, 0);
+      if (!parsed) continue;
+      const after = skipJsTrivia(source, parsed.end);
+      const nextCh = source[after];
+      if (after >= source.length || nextCh === ";" || nextCh === "," || nextCh === "}" || nextCh === ")" || nextCh === "\n") {
+        return parsed.value;
+      }
+    }
+    return null;
+  }
+
+  function resolveString(identName) {
+    const val = resolveBinding(identName, 0);
+    return typeof val === "string" ? val : null;
+  }
+
+  return { resolveExport, resolveString };
 }
 
 function decodePromptLiteral(source, resolveInterpolation = null) {
@@ -394,15 +636,19 @@ function decodePromptLiteral(source, resolveInterpolation = null) {
     if (token === "`") return parts.join("").trim();
     if (token === "${") {
       if (!resolveInterpolation || interpolations >= MAX_PROMPT_INTERPOLATIONS) return "";
-      const exprMatch = /^([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)\}/.exec(source.slice(pattern.lastIndex, pattern.lastIndex + 160));
-      if (!exprMatch) return "";
-      const resolved = resolveInterpolation(exprMatch[1], exprMatch[2]);
+      const rest = source.slice(pattern.lastIndex, pattern.lastIndex + 160);
+      const memberMatch = /^([A-Za-z_$][\w$]*)\.([A-Za-z_$][\w$]*)\}/.exec(rest);
+      const localMatch = memberMatch ? null : /^([A-Za-z_$][\w$]*)\}/.exec(rest);
+      if (!memberMatch && !localMatch) return "";
+      const resolved = memberMatch
+        ? resolveInterpolation(memberMatch[1], memberMatch[2])
+        : resolveInterpolation(null, localMatch[1]);
       if (typeof resolved !== "string") return "";
       totalLength += resolved.length;
       if (totalLength > MAX_PROMPT_BYTES) return "";
       parts.push(resolved);
       interpolations += 1;
-      position = pattern.lastIndex + exprMatch[0].length;
+      position = pattern.lastIndex + (memberMatch ? memberMatch[0].length : localMatch[0].length);
       pattern.lastIndex = position;
       continue;
     }
@@ -464,22 +710,26 @@ function loadCoworkPromptFromAsarChunks(descriptor, stat) {
     if (anchor < 0) continue;
 
     const preamble = buffer.subarray(0, anchor).toString("utf8");
+    const localResolver = createStaticChunkResolver(preamble, { preferLast: true });
     const requires = new Map();
     const requirePattern = /(?<![\w$.])(?:(?:const|let|var)\s+|,\s*)([A-Za-z_$][\w$]*)\s*=\s*require\(\s*["']\.\/([^"'/\\]+\.c?js)["']\s*\)/g;
     for (const match of preamble.matchAll(requirePattern)) {
       requires.set(match[1], match[2]);
     }
-    const exportCache = new Map();
+    const resolverCache = new Map();
     const resolveInterpolation = (moduleIdent, propName) => {
+      if (moduleIdent === null) {
+        return localResolver.resolveString(propName);
+      }
       const sibling = requires.get(moduleIdent);
       if (!sibling || !Object.hasOwn(buildFiles, sibling)) return null;
-      let exportsMap = exportCache.get(sibling);
-      if (exportsMap === undefined) {
+      let resolver = resolverCache.get(sibling);
+      if (resolver === undefined) {
         const siblingBuffer = readPackedAsarMember(descriptor, stat, payloadStart, buildFiles[sibling], MAX_STRING_CHUNK_BYTES);
-        exportsMap = siblingBuffer ? parseStaticStringExports(siblingBuffer.toString("utf8")) : null;
-        exportCache.set(sibling, exportsMap);
+        resolver = siblingBuffer ? createStaticChunkResolver(siblingBuffer.toString("utf8")) : null;
+        resolverCache.set(sibling, resolver);
       }
-      return exportsMap?.has(propName) ? exportsMap.get(propName) : null;
+      return resolver ? resolver.resolveExport(propName) : null;
     };
     const literalSlice = buffer.subarray(anchor + 1, Math.min(buffer.length, anchor + 1 + MAX_PROMPT_BYTES)).toString("utf8");
     return decodePromptLiteral(literalSlice, resolveInterpolation);
@@ -595,9 +845,162 @@ function compareSemver(a, b) {
   return 0;
 }
 
+function buildFrameAssetReader(archivePath, entries, readRawEntry, closeFn) {
+  let runtimeManifestKey = null;
+  const contractVersions = [];
+  for (const key of entries.keys()) {
+    if (!runtimeManifestKey && /^runtime\/_runtime\/manifest\.[0-9a-f]+\.json$/i.test(key)) {
+      runtimeManifestKey = key;
+    }
+    const cm = key.match(/^runtime\/contracts\/([^/]+)\/index\.json$/);
+    if (cm) contractVersions.push(cm[1]);
+  }
+  contractVersions.sort(compareSemver);
+  const latestContractVersion = contractVersions.length ? contractVersions[contractVersions.length - 1] : null;
+
+  let closed = false;
+  const readMember = (member) => {
+    if (closed || !member) return null;
+    const entry = entries.get(member);
+    if (!entry || entry.size > MAX_RESOURCE_BYTES) return null;
+    try {
+      const body = readRawEntry(entry);
+      return {
+        body,
+        contentType: CONTENT_TYPES.get(path.extname(member).toLowerCase()) ?? "application/octet-stream",
+        member,
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  const typeManifestCache = new Map();
+  const typeFilesCache = new Map();
+
+  return {
+    archivePath,
+    read(subpath) {
+      const norm = normalizeRelative(subpath);
+      return norm ? readMember(norm) : null;
+    },
+    readRuntime(subpath) {
+      const norm = normalizeRelative(subpath);
+      return norm ? readMember(`runtime/${norm}`) : null;
+    },
+    readRuntimeManifest() {
+      if (!runtimeManifestKey) return null;
+      const item = readMember(runtimeManifestKey);
+      return item ? { ...item, name: path.basename(runtimeManifestKey) } : null;
+    },
+    readLatestContract() {
+      if (!latestContractVersion) return null;
+      const item = readMember(`runtime/contracts/${latestContractVersion}/index.json`);
+      if (!item) return null;
+      try {
+        return { version: latestContractVersion, contract: JSON.parse(item.body.toString("utf8")) };
+      } catch {
+        return null;
+      }
+    },
+    readShell(subpath) {
+      const norm = normalizeRelative(subpath);
+      return norm ? readMember(`shell/${norm}`) : null;
+    },
+    readTypeManifest(typeName) {
+      const key = String(typeName || "").trim().toLowerCase();
+      if (!/^[a-z0-9_-]+$/.test(key)) return null;
+      if (typeManifestCache.has(key)) return typeManifestCache.get(key);
+      const item = readMember(`types/${key}.artifact.json`);
+      let parsed = null;
+      if (item) {
+        try { parsed = JSON.parse(item.body.toString("utf8")); } catch {}
+      }
+      typeManifestCache.set(key, parsed);
+      return parsed;
+    },
+    readTypeFile(typeName, subpath) {
+      const key = String(typeName || "").trim().toLowerCase();
+      const norm = normalizeRelative(subpath);
+      if (!/^[a-z0-9_-]+$/.test(key) || !norm) return null;
+      return readMember(`types/${key}/${norm}`);
+    },
+    listTypeFiles(typeName) {
+      const key = String(typeName || "").trim().toLowerCase();
+      if (!/^[a-z0-9_-]+$/.test(key)) return [];
+      if (typeFilesCache.has(key)) return typeFilesCache.get(key);
+      const prefix = `types/${key}/`;
+      const files = [];
+      for (const [member, entry] of entries) {
+        if (member.startsWith(prefix)) {
+          files.push({
+            path: member.slice(prefix.length),
+            size: entry.size,
+            contentType: CONTENT_TYPES.get(path.extname(member).toLowerCase()) ?? "application/octet-stream",
+          });
+        }
+      }
+      files.sort((a, b) => a.path.localeCompare(b.path));
+      typeFilesCache.set(key, files);
+      return files;
+    },
+    close() {
+      if (closed) return;
+      closed = true;
+      closeFn();
+    },
+  };
+}
+
+/** 回退读取解包目录形式的 resources/frame/（例如部分桌面构建把 frame 解包到磁盘目录）。 */
+function readUnpackedFrameDir(frameDir) {
+  let rootStat;
+  try {
+    rootStat = fs.lstatSync(frameDir);
+  } catch {
+    return null;
+  }
+  if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) return null;
+  const entries = new Map();
+  const walk = (directory, parent = "") => {
+    for (const dirent of fs.readdirSync(directory, { withFileTypes: true })) {
+      const name = dirent.name;
+      if (!name || name === "." || name === ".." || /[/\\\0]/.test(name)) continue;
+      const member = parent ? `${parent}/${name}` : name;
+      const full = path.join(directory, name);
+      let stat;
+      try {
+        stat = fs.lstatSync(full);
+      } catch {
+        continue;
+      }
+      if (stat.isSymbolicLink()) continue;
+      if (stat.isDirectory()) {
+        walk(full, member);
+        continue;
+      }
+      if (!stat.isFile() || stat.size > MAX_RESOURCE_BYTES) continue;
+      if (entries.size >= MAX_UNPACKED_ENTRIES) return;
+      entries.set(member, { path: full, size: stat.size });
+    }
+  };
+  try {
+    walk(frameDir);
+  } catch {
+    return null;
+  }
+  if (!entries.size) return null;
+  return buildFrameAssetReader(
+    frameDir,
+    entries,
+    (entry) => readUnpackedFile(entry.path, MAX_RESOURCE_BYTES),
+    () => {},
+  );
+}
+
 /**
- * 从本机 Claude Desktop 的 `app.asar` 里直接读取官方内置的 `resources/frame/`
- * （frame 运行时 `_runtime/*`、viewer shell、以及 design/slides 类型应用）。
+ * 从本机 Claude Desktop 的 `app.asar`（含 `app.asar.unpacked`）或解包的 `resources/frame/`
+ * 读取官方内置的 `resources/frame/`（frame 运行时 `_runtime/*`、viewer shell、以及 design/slides 类型应用）。
  * 这样普通用户装完即用，无需另行录制 `frame-runtime/`，仓库也不分发官方文件。
  * 找不到或不含 `resources/frame/` 时返回 null。
  */
@@ -611,27 +1014,39 @@ export function createFrameAssets(resourcesDir) {
     return null;
   }
   const archivePath = path.join(realResources, "app.asar");
+  const unpackedFrameRoot = path.join(realResources, "app.asar.unpacked", "resources", "frame");
+  const fallbackFrameDirs = [
+    path.join(realResources, "frame"),
+    unpackedFrameRoot,
+  ];
+  const tryFallbackDirs = () => {
+    for (const dir of fallbackFrameDirs) {
+      const reader = readUnpackedFrameDir(dir);
+      if (reader) return reader;
+    }
+    return null;
+  };
   let metadata;
   try {
     metadata = fs.lstatSync(archivePath);
   } catch {
-    return null;
+    return tryFallbackDirs();
   }
   if (!metadata.isFile() || metadata.isSymbolicLink() || metadata.size < 24 || metadata.size > MAX_ARCHIVE_BYTES) {
-    return null;
+    return tryFallbackDirs();
   }
 
   let fd;
   try {
     fd = fs.openSync(archivePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
   } catch {
-    return null;
+    return tryFallbackDirs();
   }
   try {
     const stat = fs.fstatSync(fd);
     if (!stat.isFile() || stat.size !== metadata.size || stat.dev !== metadata.dev || stat.ino !== metadata.ino) {
       fs.closeSync(fd);
-      return null;
+      return tryFallbackDirs();
     }
     const prefix = readExactly(fd, 16, 0);
     const headerSize = prefix.readUInt32LE(4);
@@ -646,13 +1061,13 @@ export function createFrameAssets(resourcesDir) {
       16 + jsonSize > payloadStart
     ) {
       fs.closeSync(fd);
-      return null;
+      return tryFallbackDirs();
     }
     const header = JSON.parse(readExactly(fd, jsonSize, 16).toString("utf8"));
     const frameNode = header?.files?.resources?.files?.frame;
     if (!frameNode || typeof frameNode !== "object" || !frameNode.files || typeof frameNode.files !== "object") {
       fs.closeSync(fd);
-      return null;
+      return tryFallbackDirs();
     }
 
     const entries = new Map();
@@ -669,9 +1084,18 @@ export function createFrameAssets(resourcesDir) {
           }
           continue;
         }
-        if (entry.link !== undefined || entry.unpacked === true ||
-          !Number.isSafeInteger(entry.size) || entry.size < 0 ||
-          typeof entry.offset !== "string" || !/^(0|[1-9][0-9]*)$/.test(entry.offset)) {
+        if (entry.link !== undefined || !Number.isSafeInteger(entry.size) || entry.size < 0) {
+          continue;
+        }
+        if (entry.unpacked === true) {
+          const full = path.resolve(unpackedFrameRoot, member);
+          const root = path.resolve(unpackedFrameRoot);
+          if (full.startsWith(root + path.sep)) {
+            entries.set(member, { path: full, size: entry.size });
+          }
+          continue;
+        }
+        if (typeof entry.offset !== "string" || !/^(0|[1-9][0-9]*)$/.test(entry.offset)) {
           continue;
         }
         const offset = Number(entry.offset);
@@ -682,115 +1106,21 @@ export function createFrameAssets(resourcesDir) {
     walk(frameNode.files);
     if (!entries.size) {
       fs.closeSync(fd);
-      return null;
+      return tryFallbackDirs();
     }
 
-    let runtimeManifestKey = null;
-    const contractVersions = [];
-    for (const key of entries.keys()) {
-      if (!runtimeManifestKey && /^runtime\/_runtime\/manifest\.[0-9a-f]+\.json$/i.test(key)) {
-        runtimeManifestKey = key;
-      }
-      const cm = key.match(/^runtime\/contracts\/([^/]+)\/index\.json$/);
-      if (cm) contractVersions.push(cm[1]);
-    }
-    contractVersions.sort(compareSemver);
-    const latestContractVersion = contractVersions.length ? contractVersions[contractVersions.length - 1] : null;
-
-    let closed = false;
-    const readMember = (member) => {
-      if (closed || !member) return null;
-      const entry = entries.get(member);
-      if (!entry || entry.size > MAX_RESOURCE_BYTES) return null;
-      try {
-        const body = entry.size ? readExactly(fd, entry.size, entry.offset) : Buffer.alloc(0);
-        return {
-          body,
-          contentType: CONTENT_TYPES.get(path.extname(member).toLowerCase()) ?? "application/octet-stream",
-          member,
-        };
-      } catch {
-        return null;
-      }
-    };
-
-    const typeManifestCache = new Map();
-    const typeFilesCache = new Map();
-
-    return {
+    return buildFrameAssetReader(
       archivePath,
-      read(subpath) {
-        const norm = normalizeRelative(subpath);
-        return norm ? readMember(norm) : null;
-      },
-      readRuntime(subpath) {
-        const norm = normalizeRelative(subpath);
-        return norm ? readMember(`runtime/${norm}`) : null;
-      },
-      readRuntimeManifest() {
-        if (!runtimeManifestKey) return null;
-        const item = readMember(runtimeManifestKey);
-        return item ? { ...item, name: path.basename(runtimeManifestKey) } : null;
-      },
-      readLatestContract() {
-        if (!latestContractVersion) return null;
-        const item = readMember(`runtime/contracts/${latestContractVersion}/index.json`);
-        if (!item) return null;
-        try {
-          return { version: latestContractVersion, contract: JSON.parse(item.body.toString("utf8")) };
-        } catch {
-          return null;
-        }
-      },
-      readShell(subpath) {
-        const norm = normalizeRelative(subpath);
-        return norm ? readMember(`shell/${norm}`) : null;
-      },
-      readTypeManifest(typeName) {
-        const key = String(typeName || "").trim().toLowerCase();
-        if (!/^[a-z0-9_-]+$/.test(key)) return null;
-        if (typeManifestCache.has(key)) return typeManifestCache.get(key);
-        const item = readMember(`types/${key}.artifact.json`);
-        let parsed = null;
-        if (item) {
-          try { parsed = JSON.parse(item.body.toString("utf8")); } catch {}
-        }
-        typeManifestCache.set(key, parsed);
-        return parsed;
-      },
-      readTypeFile(typeName, subpath) {
-        const key = String(typeName || "").trim().toLowerCase();
-        const norm = normalizeRelative(subpath);
-        if (!/^[a-z0-9_-]+$/.test(key) || !norm) return null;
-        return readMember(`types/${key}/${norm}`);
-      },
-      listTypeFiles(typeName) {
-        const key = String(typeName || "").trim().toLowerCase();
-        if (!/^[a-z0-9_-]+$/.test(key)) return [];
-        if (typeFilesCache.has(key)) return typeFilesCache.get(key);
-        const prefix = `types/${key}/`;
-        const files = [];
-        for (const [member, entry] of entries) {
-          if (member.startsWith(prefix)) {
-            files.push({
-              path: member.slice(prefix.length),
-              size: entry.size,
-              contentType: CONTENT_TYPES.get(path.extname(member).toLowerCase()) ?? "application/octet-stream",
-            });
-          }
-        }
-        files.sort((a, b) => a.path.localeCompare(b.path));
-        typeFilesCache.set(key, files);
-        return files;
-      },
-      close() {
-        if (closed) return;
-        closed = true;
+      entries,
+      (entry) => entry.path
+        ? readUnpackedFile(entry.path, MAX_RESOURCE_BYTES)
+        : (entry.size ? readExactly(fd, entry.size, entry.offset) : Buffer.alloc(0)),
+      () => {
         try { fs.closeSync(fd); } catch {}
       },
-    };
+    );
   } catch {
     try { fs.closeSync(fd); } catch {}
-    return null;
+    return tryFallbackDirs();
   }
 }

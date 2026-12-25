@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { EventEmitter } from "node:events";
 import { afterEach, test } from "node:test";
-import { createArtifactService, frameShortId, resolveId } from "./artifacts.mjs";
+import { buildZip, createArtifactService, extractViewerArtifactId, frameShortId, resolveId } from "./artifacts.mjs";
 import { createFrameAssets } from "./official-assets.mjs";
 
 const tempDirs = [];
@@ -1018,4 +1018,138 @@ test("frameDocument mints assetToken + capability tokens, injects __FRAME_PREAMB
   const mcpServers = await callApi("GET", "/api/frame/mcp/servers");
   assert.equal(mcpServers.status, 200);
   assert.deepEqual(mcpServers.json, { consentMode: "server", servers: [] });
+});
+
+test("Artifacts #3941: viewer routing (vanity, trailing slash, typed routes, Base58), unpacked frame fallback, fallback shell, and ZIP/HTML/file downloads", async () => {
+  const root = makeTempDir();
+  const sampleUuid = "11111111-2222-4333-8444-555555555555";
+  const shortHex = frameShortId(sampleUuid);
+  // Encode sampleUuid to Base58 (same format Claude Code 2.1.355+ uses in /artifact/<base58>)
+  const b58Alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+  let num = BigInt("0x" + sampleUuid.replace(/-/g, ""));
+  let base58Id = "";
+  while (num > 0n) {
+    base58Id = b58Alphabet[Number(num % 58n)] + base58Id;
+    num /= 58n;
+  }
+
+  // 1) extractViewerArtifactId covers UUID, trailing slash, vanity slug, hex short, Base58 short, and typed routes
+  assert.equal(extractViewerArtifactId(`/code/artifact/${sampleUuid}`), sampleUuid);
+  assert.equal(extractViewerArtifactId(`/code/artifact/${sampleUuid}/`), sampleUuid);
+  assert.equal(extractViewerArtifactId(`/code/artifact/my-hero-${sampleUuid}`), sampleUuid);
+  assert.equal(extractViewerArtifactId(`/code/frame/${sampleUuid}`), sampleUuid);
+  assert.equal(extractViewerArtifactId(`/artifact/${shortHex}`), shortHex);
+  assert.equal(extractViewerArtifactId(`/artifact/${base58Id}`), base58Id);
+  assert.equal(extractViewerArtifactId(`/docs/${sampleUuid}`), null);
+  assert.equal(extractViewerArtifactId(`/docs/${sampleUuid}`, { allowTypedRoutes: true }), sampleUuid);
+  assert.equal(extractViewerArtifactId(`/slides/deck-${sampleUuid}/`, { allowTypedRoutes: true }), sampleUuid);
+  assert.equal(extractViewerArtifactId("/docs/getting-started", { allowTypedRoutes: true }), null);
+  assert.equal(extractViewerArtifactId("/code/artifact/not-an-id"), null);
+
+  // 2) createFrameAssets falls back to unpacked resources/frame/ directory (and skips symlinks)
+  const unpackedResDir = makeTempDir("claude-unpacked-frame-");
+  fs.mkdirSync(path.join(unpackedResDir, "frame", "types", "design"), { recursive: true });
+  fs.mkdirSync(path.join(unpackedResDir, "frame", "runtime", "contracts", "0.2.47"), { recursive: true });
+  fs.writeFileSync(path.join(unpackedResDir, "frame", "types", "design.artifact.json"), JSON.stringify({ contract: "0.2.47", capabilities: { artifact: {} } }));
+  fs.writeFileSync(path.join(unpackedResDir, "frame", "types", "design", "index.html"), "<html><body>Unpacked Design</body></html>");
+  fs.writeFileSync(path.join(unpackedResDir, "frame", "runtime", "contracts", "0.2.47", "index.json"), JSON.stringify({ version: "0.2.47", capabilities: ["artifact"] }));
+  const secretFile = path.join(unpackedResDir, "secret.txt");
+  fs.writeFileSync(secretFile, "secret");
+  try { fs.symlinkSync(secretFile, path.join(unpackedResDir, "frame", "types", "design", "leak.txt")); } catch {}
+  const unpackedAssets = createFrameAssets(unpackedResDir);
+  assert.ok(unpackedAssets, "createFrameAssets should load unpacked resources/frame/");
+  assert.equal(unpackedAssets.readTypeFile("design", "index.html").body.toString("utf8"), "<html><body>Unpacked Design</body></html>");
+  assert.equal(unpackedAssets.readTypeFile("design", "leak.txt"), null, "symlinks in unpacked frame dir must be skipped");
+  unpackedAssets.close();
+
+  // 3) No officialAssets/shell -> serveViewerShell returns 200 localFallbackViewerHtml instead of 503
+  const svc = createArtifactService({
+    artifactRoot: root,
+    origin: "https://claude.ai",
+    frameAssets: null,
+    officialAssets: null,
+    log: () => {},
+  });
+  const created = svc.artifacts.createArtifact("design", "Export Demo");
+  svc.artifacts.publishVersion(created.id, [
+    { path: "project/canvas.json", content: '{"v":3,"title":"Export Demo"}', content_type: "application/json" },
+    { path: "project/index.html", content: "<!doctype html><h1>Hello Export</h1>", content_type: "text/html" },
+  ]);
+
+  assert.equal(svc.isViewerPath(`/code/artifact/${created.id}/`), true);
+  assert.equal(svc.isViewerPath(`/docs/${created.id}`), true);
+  assert.equal(svc.isViewerPath(`/docs/${sampleUuid}`), false, "unmatched typed route must not hijack normal pages");
+
+  const doc = svc.artifacts.frameDocument(created.id);
+  assert.ok(doc.capabilities.downloads, "typed frameDocument should include downloads capability");
+  assert.equal(doc.download_url, `https://claude.ai/__claude_local/artifacts/${created.id}/download`);
+
+  const fallbackViewer = mockRes();
+  assert.equal(
+    svc.serveViewerShell(mockReq("GET", `/code/artifact/hero-${created.id}/`), fallbackViewer.res, new URL(`https://claude.ai/code/artifact/hero-${created.id}/`)),
+    true,
+  );
+  const viewerOut = await fallbackViewer.done;
+  assert.equal(viewerOut.status, 200);
+  assert.match(viewerOut.text, /下载全部文件 \(\.zip\)/);
+  assert.match(viewerOut.text, /project\/canvas\.json/);
+
+  // 4) Downloads: ZIP default, single file ?path=, ?format=html, traversal 400, missing 404, HEAD empty body
+  const zipCall = mockRes();
+  assert.equal(
+    svc.handleLocalApi("GET", new URL(`https://claude.ai/__claude_local/artifacts/${created.id}/download`), mockReq("GET", `/__claude_local/artifacts/${created.id}/download`), zipCall.res),
+    true,
+  );
+  const zipOut = await zipCall.done;
+  assert.equal(zipOut.status, 200);
+  assert.equal(zipOut.headers["content-type"], "application/zip");
+  assert.match(zipOut.headers["content-disposition"], /^attachment;/);
+  assert.equal(zipOut.headers["x-content-type-options"], "nosniff");
+  assert.equal(zipOut.body.readUInt32LE(0), 0x04034b50, "ZIP must start with local file header signature");
+  assert.ok(zipOut.body.includes(Buffer.from("project/canvas.json")));
+
+  const headReq = mockReq("HEAD", `/__claude_local/artifacts/${created.id}/download`);
+  const headCall = mockRes();
+  headCall.res.req = headReq;
+  svc.handleLocalApi("HEAD", new URL(`https://claude.ai/__claude_local/artifacts/${created.id}/download`), headReq, headCall.res);
+  const headOut = await headCall.done;
+  assert.equal(headOut.status, 200);
+  assert.equal(headOut.body.length, 0, "HEAD download must not send body bytes");
+  assert.equal(Number(headOut.headers["content-length"]), zipOut.body.length);
+
+  const fileCall = mockRes();
+  svc.handleLocalApi("GET", new URL(`https://claude.ai/__claude_local/artifacts/${created.id}/download?path=project/canvas.json`), mockReq("GET", "/download"), fileCall.res);
+  const fileOut = await fileCall.done;
+  assert.equal(fileOut.status, 200);
+  assert.equal(fileOut.text, '{"v":3,"title":"Export Demo"}');
+
+  const htmlCall = mockRes();
+  svc.handleFrameApi("GET", new URL(`https://claude.ai/api/frame/download/${created.id}?format=html`), mockReq("GET", "/download"), htmlCall.res);
+  const htmlOut = await htmlCall.done;
+  assert.equal(htmlOut.status, 200);
+  assert.match(htmlOut.text, /Hello Export/);
+
+  const travCall = mockRes();
+  svc.handleFrameApi("GET", new URL(`https://claude.ai/api/frame/${created.id}/download?path=../secret`), mockReq("GET", "/download"), travCall.res);
+  const travOut = await travCall.done;
+  assert.equal(travOut.status, 400);
+
+  // 5) Auxiliary Frame API stubs from #3941
+  const labelsCall = mockRes();
+  assert.equal(svc.handleFrameApi("GET", new URL(`https://claude.ai/api/frame/agent-space-labels/${created.id}`), mockReq("GET", "/"), labelsCall.res), true);
+  assert.deepEqual((await labelsCall.done).json, { labels: [] });
+  const thumbCall = mockRes();
+  assert.equal(svc.handleFrameApi("POST", new URL(`https://claude.ai/api/frame/retitle/${created.id}/thumbnail`), mockReq("POST", "/", { body: {} }), thumbCall.res), true);
+  assert.deepEqual((await thumbCall.done).json, { ok: true });
+  const ctrlCall = mockRes();
+  assert.equal(svc.handleFrameApi("POST", new URL(`https://claude.ai/api/frame/control/${created.id}`), mockReq("POST", "/", { body: {} }), ctrlCall.res), true);
+  assert.deepEqual((await ctrlCall.done).json, { ok: true });
+
+  // Direct buildZip sanity check skips invalid traversal paths
+  const rawZip = buildZip([
+    { path: "../evil.txt", data: "nope" },
+    { path: "project/readme.md", data: "# ok" },
+  ]);
+  assert.equal(rawZip.includes(Buffer.from("evil.txt")), false);
+  assert.equal(rawZip.includes(Buffer.from("project/readme.md")), true);
 });
