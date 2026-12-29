@@ -1583,10 +1583,14 @@ const PROJECTS_FEATURE_ID = "1946445808";
 const CODE_PROJECT_FLAGS = [
   "amber_tributary_heron",
   "amber_tributary_osprey",
+  "amber_tributary_osprey_archive",
+  "amber_tributary_osprey_worker_restart",
   "amber_tributary_wren",
   "amber_tributary_dotterel",
   "amber_tributary_kingfisher",
   "amber_tributary_petrel",
+  "claude_ai_jalapenos",
+  "console_fenugreek",
 ];
 const CODE_PROJECT_DISABLED_FLAGS = [
   "amber_tributary_ptarmigan",
@@ -1717,27 +1721,8 @@ function localCodeApi(req, res, url, p) {
     res.end();
     return true;
   }
-  if (/^\/api\/organizations\/[^/]+\/code\/repos$/.test(p)) {
-    json(res, {
-      repos: [], data: [], items: [],
-      pagination: { has_more: false, next_cursor: null, total: 0, limit: 100, offset: 0 },
-    });
-    return true;
-  }
-  if (/^\/api\/organizations\/[^/]+\/code\/repos\/resync$/.test(p)) {
-    json(res, { ok: true });
-    return true;
-  }
-  if (p === "/v1/code/github/org-connection/installations-status") {
-    json(res, { installations: [], org_connection: null, connected: false, viewer: null });
-    return true;
-  }
   if (p === "/v1/code/mcp-config/prewarm") {
-    json(res, {});
-    return true;
-  }
-  if (p === "/v1/code/repository-trust") {
-    json(res, { repositories: [] });
+    readBody(req, () => json(res, {}));
     return true;
   }
   return false;

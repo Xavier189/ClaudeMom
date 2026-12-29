@@ -320,6 +320,22 @@ before(async () => {
   projects = new Map();
   deletedProjects = [];
 
+  const fakeClaudeJson = path.join(tmpDir, "fake-claude.json");
+  const fakeRepoAlpha = path.join(tmpDir, "repos", "demo-alpha");
+  fs.mkdirSync(fakeRepoAlpha, { recursive: true });
+  execFileSync("git", ["init", "-b", "main"], { cwd: fakeRepoAlpha, stdio: "ignore" });
+  execFileSync("git", ["remote", "add", "origin", "https://github.com/demo-org/demo-alpha.git"], { cwd: fakeRepoAlpha, stdio: "ignore" });
+  const fakeRepoLocal = path.join(tmpDir, "repos", "sandbox-tool");
+  fs.mkdirSync(fakeRepoLocal, { recursive: true });
+  execFileSync("git", ["init", "-b", "dev"], { cwd: fakeRepoLocal, stdio: "ignore" });
+  fs.writeFileSync(fakeClaudeJson, JSON.stringify({
+    projects: {
+      [fakeRepoAlpha]: {},
+      [fakeRepoLocal]: {},
+      [path.join(tmpDir, "non-existent")]: {},
+    },
+  }));
+
   service = createCodeProjectsService({
     projects,
     deleteProject: (id) => {
@@ -335,6 +351,7 @@ before(async () => {
     getListeningPort: () => port,
     stateDir: tmpDir,
     codeConfigDir: path.join(tmpDir, "isolated-code-dir"),
+    claudeJsonPath: fakeClaudeJson,
     json,
     readBody,
     decodeJsonBody,
@@ -849,4 +866,166 @@ test("Phase 2: Memory CRUD, filestore upload + project files with path-jail, rou
     body: { channel_id: chanId },
   });
   assert.equal(withOrigin.status, 403);
+});
+
+test("Settings audit: owner permissions, official /memories paths, local git repos, BYOC envs, worker/restart, usage, and flat session view", async () => {
+  const created = await reqJson(port, "/v1/code/channels", {
+    method: "POST",
+    body: { name: "Audit Project" },
+  });
+  assert.equal(created.status, 201);
+  const chan = created.json.channel;
+  const chanId = chan.id;
+  // Owner relation unlocks Pause / Archive / Delete; disabled_by_plan=false prevents plan composer gate
+  assert.ok(chan.caller_relations.includes("owner"));
+  assert.equal(chan.membership.role, "owner");
+  assert.equal(chan.disabled_by_plan, false);
+
+  // 1. Official Memory routes: /memories & /member/memories, leading slash, no next_page when done, POST update + sha256 precondition
+  const listEmpty = await reqJson(port, `/v1/code/memory/channel/${chanId}/memories?limit=100`);
+  assert.equal(listEmpty.status, 200);
+  assert.deepEqual(listEmpty.json.data, []);
+  assert.equal(Object.hasOwn(listEmpty.json, "next_page"), false);
+
+  const createdMem = await reqJson(port, `/v1/code/memory/channel/${chanId}/memories`, {
+    method: "POST",
+    body: { path: "/MEMORY.md", content: "Initial notes", precondition: { type: "not_exists" } },
+  });
+  assert.equal(createdMem.status, 201);
+  assert.equal(createdMem.json.path, "/MEMORY.md");
+  const memId = createdMem.json.id;
+  const sha1 = createdMem.json.content_sha256;
+
+  // Stale sha must conflict with 409; matching sha updates via POST
+  const staleUpdate = await reqJson(port, `/v1/code/memory/channel/${chanId}/memories/${memId}`, {
+    method: "POST",
+    body: { content: "Overwrite", precondition: { type: "content_sha256", content_sha256: "wrong-sha" } },
+  });
+  assert.equal(staleUpdate.status, 409);
+
+  const okUpdate = await reqJson(port, `/v1/code/memory/channel/${chanId}/memories/${memId}`, {
+    method: "POST",
+    body: { content: "Updated notes", precondition: { type: "content_sha256", content_sha256: sha1 } },
+  });
+  assert.equal(okUpdate.status, 200);
+  assert.equal(okUpdate.json.content, "Updated notes");
+  const sha2 = okUpdate.json.content_sha256;
+
+  // Member private memory is isolated from shared memory
+  const memberMem = await reqJson(port, `/v1/code/memory/channel/${chanId}/member/memories`, {
+    method: "POST",
+    body: { path: "/MEMORY.md", content: "Personal only" },
+  });
+  assert.equal(memberMem.status, 201);
+  const sharedRead = await reqJson(port, `/v1/code/memory/channel/${chanId}/memories/${memId}`);
+  assert.equal(sharedRead.json.content, "Updated notes");
+
+  // Delete requires matching expected_content_sha256 when provided
+  const badDel = await reqJson(port, `/v1/code/memory/channel/${chanId}/memories/${memId}?expected_content_sha256=bad`, {
+    method: "DELETE",
+  });
+  assert.equal(badDel.status, 409);
+  const okDel = await reqJson(port, `/v1/code/memory/channel/${chanId}/memories/${memId}?expected_content_sha256=${sha2}`, {
+    method: "DELETE",
+  });
+  assert.equal(okDel.status, 200);
+
+  // 2. Local Git repo discovery & GitHub auth + access checks
+  const ghAuth = await reqJson(port, "/api/organizations/org-1/sync/github/auth");
+  assert.equal(ghAuth.status, 200);
+  assert.equal(ghAuth.json.is_authenticated, true);
+
+  const reposRes = await reqJson(port, "/api/organizations/org-1/code/repos");
+  assert.equal(reposRes.status, 200);
+  assert.ok(reposRes.json.repos.length >= 2);
+  const alphaRepo = reposRes.json.repos.find((r) => r.full_name === "demo-org/demo-alpha");
+  assert.ok(alphaRepo);
+  assert.equal(alphaRepo.default_branch, "main");
+  assert.equal(alphaRepo.status.app_installed, true);
+  assert.equal(alphaRepo.permissions.push, true);
+  assert.ok(reposRes.json.repos.some((r) => r.full_name === "local/sandbox-tool"));
+
+  const searchRes = await reqJson(port, "/api/organizations/org-1/code/repos/search?q=sandbox");
+  assert.equal(searchRes.status, 200);
+  assert.equal(searchRes.json.repos.length, 1);
+  assert.equal(searchRes.json.repos[0].full_name, "local/sandbox-tool");
+
+  const accessRes = await reqJson(port, "/v1/code/github/check-repository-access", {
+    method: "POST",
+    body: { repos: ["demo-org/demo-alpha"], level: "push" },
+  });
+  assert.equal(accessRes.status, 200);
+  assert.equal(accessRes.json.github_account_linked, true);
+  assert.equal(accessRes.json.results[0].outcome, "REPOSITORY_ACCESS_OUTCOME_ALLOWED");
+
+  // 3. Binding default_source_urls via /config persists inside response.config AND binds workspace_dir to disk repo
+  const cfgPatch = await reqJson(port, `/v1/code/channels/${chanId}/config`, {
+    method: "PATCH",
+    body: {
+      default_source_urls: ["https://github.com/demo-org/demo-alpha"],
+      default_environment_id: "env_this_computer",
+      memory_sensitive_filter: true,
+    },
+  });
+  assert.equal(cfgPatch.status, 200);
+  assert.equal(cfgPatch.json.config.default_environment_id, "env_this_computer");
+  assert.deepEqual(cfgPatch.json.config.default_source_urls, ["https://github.com/demo-org/demo-alpha"]);
+  assert.equal(cfgPatch.json.config.memory_sensitive_filter, true);
+  assert.equal(cfgPatch.json.config.workspace_dir, path.join(tmpDir, "repos", "demo-alpha"));
+
+  // 4. Local BYOC environments provider
+  const privEnvs = await reqJson(port, "/v1/environment_providers/private/organizations/org-1/environments?limit=100");
+  assert.equal(privEnvs.status, 200);
+  assert.ok(privEnvs.json.environments.some((e) => e.environment_id === "env_this_computer" && e.kind === "byoc" && e.state === "active"));
+
+  const newEnv = await reqJson(port, "/v1/environments", {
+    method: "POST",
+    body: { name: "Custom Local Env" },
+  });
+  assert.equal(newEnv.status, 201);
+  assert.equal(newEnv.json.kind, "byoc");
+  assert.equal(newEnv.json.state, "active");
+
+  // 5. Worker restart, usage, flat+wrapped session view, search, and custom views CRUD
+  const restartRes = await reqJson(port, `/v1/code/channels/${chanId}/worker/restart`, {
+    method: "POST",
+    body: {},
+  });
+  assert.equal(restartRes.status, 200);
+  assert.equal(restartRes.json.recycled, true);
+
+  const usageRes = await reqJson(port, `/v1/code/channels/${chanId}/usage`);
+  assert.equal(usageRes.status, 200);
+  assert.equal(typeof usageRes.json.totals.input_tokens, "number");
+  assert.equal(usageRes.json.truncated, false);
+
+  const sessRes = await reqJson(port, `/v1/code/sessions/${chan.overview_session_id}`);
+  assert.equal(sessRes.status, 200);
+  assert.equal(sessRes.json.id, chan.overview_session_id);
+  assert.equal(sessRes.json.session_status, "idle");
+  assert.equal(sessRes.json.session_context.model, "claude-opus-4-6");
+  assert.equal(sessRes.json.session.id, chan.overview_session_id);
+
+  const cv = await reqJson(port, `/v1/code/channels/${chanId}/custom_views`, {
+    method: "POST",
+    body: { title: "Sprint Board" },
+  });
+  assert.equal(cv.status, 201);
+  const cvPatch = await reqJson(port, `/v1/code/channels/${chanId}/custom_views/${cv.json.custom_view.id}`, {
+    method: "PATCH",
+    body: { title: "Release Board" },
+  });
+  assert.equal(cvPatch.status, 200);
+  assert.equal(cvPatch.json.custom_view.title, "Release Board");
+  const cvDel = await reqJson(port, `/v1/code/channels/${chanId}/custom_views/${cv.json.custom_view.id}`, {
+    method: "DELETE",
+  });
+  assert.equal(cvDel.status, 200);
+
+  const hb = await reqJson(port, "/v1/code/sessions/heartbeat_check", { method: "POST", body: {} });
+  assert.equal(hb.status, 200);
+  assert.equal(hb.json.alive, true);
+  const notifSum = await reqJson(port, "/v1/code/notifications/summary");
+  assert.equal(notifSum.status, 200);
+  assert.equal(notifSum.json.unread_count, 0);
 });

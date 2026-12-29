@@ -2814,6 +2814,14 @@ test("free-tier recorded templates unlock local user access features and v6 desk
     assert.deepEqual(bootstrap.org_growthbook.features["942840715"], { defaultValue: true }, "amber_tributary_heron=true");
     assert.deepEqual(bootstrap.org_growthbook.features["3671534883"], { defaultValue: true }, "amber_tributary_osprey=true");
     assert.deepEqual(bootstrap.org_growthbook.features["2109083149"], { defaultValue: true }, "amber_tributary_wren=true");
+    const javaHash = (name) => {
+      let h = 0;
+      for (const ch of name) h = (Math.imul(31, h) + ch.charCodeAt(0)) | 0;
+      return String(h >>> 0);
+    };
+    assert.deepEqual(bootstrap.org_growthbook.features[javaHash("amber_tributary_osprey_archive")], { defaultValue: true }, "amber_tributary_osprey_archive=true");
+    assert.deepEqual(bootstrap.org_growthbook.features[javaHash("amber_tributary_osprey_worker_restart")], { defaultValue: true }, "amber_tributary_osprey_worker_restart=true");
+    assert.deepEqual(bootstrap.org_growthbook.features[javaHash("claude_ai_jalapenos")], { defaultValue: true }, "claude_ai_jalapenos=true");
     assert.deepEqual(bootstrap.org_growthbook.features["2573255674"], { defaultValue: false }, "amber_tributary_ptarmigan=false");
     assert.deepEqual(bootstrap.org_growthbook.features["3573003813"], { defaultValue: false }, "ccr_hearth_read_only=false");
     assert.deepEqual(bootstrap.org_growthbook.features["4038433745"], { defaultValue: false }, "createHeld_4038433745=false");
@@ -3845,13 +3853,16 @@ test("Code Projects (/v1/code/channels) share projects.mjs storage, filter sessi
   assert.equal(sessions.json.sessions.length, 1);
   assert.equal(sessions.json.sessions[0].id, convRes.json.uuid);
 
-  // bootstrap gated_messages 补齐 Code Projects 空态、提示框与预览卡片文案，且绝不误开 ptarmigan/read_only 拦截开关
+  // bootstrap gated_messages 补齐 Code Projects 空态、高级设置、顶栏菜单与资源提示文案，且绝不误开 ptarmigan/read_only 拦截开关
   const bs = await request(service, "/api/bootstrap", { host: "claude.ai" });
   assert.equal(bs.status, 200);
   for (const key of [
     "secret:1j4im34", "secret:6a01jg", "secret:1tkv8u6", "secret:c923ep", "secret:fupbv2",
     "secret:30gnrj", "secret:10wcmwn", "secret:16q244x", "secret:1aeazh9",
     "secret:1k15453", "secret:vxder7",
+    "secret:lc4wm2", "secret:1e2mpij", "secret:11cftez", "secret:1trwpes",
+    "secret:1j8zl8h", "secret:1rfqwsy", "secret:nhkfdk", "secret:vcojen",
+    "secret:z7vmxw", "secret:cm1y3n", "secret:cqbyla", "secret:13l5kaf",
   ]) {
     assert.ok(bs.json.gated_messages?.messages?.[key], `missing ${key}`);
   }
@@ -3864,6 +3875,22 @@ test("Code Projects (/v1/code/channels) share projects.mjs storage, filter sessi
   assert.notEqual(gbFeatures[javaHash("amber_tributary_ptarmigan")]?.defaultValue, true);
   assert.notEqual(gbFeatures[javaHash("ccr_hearth_read_only")]?.defaultValue, true);
   assert.notEqual(gbFeatures["4038433745"]?.defaultValue, true);
+
+  // 本地仓库认证/环境/记忆/重启接口均经 proxy 正常路由
+  assert.ok(created.json.channel.caller_relations.includes("owner"));
+  assert.equal(created.json.channel.disabled_by_plan, false);
+  const ghAuth = await request(service, "/api/organizations/local/sync/github/auth", { host: "claude.ai" });
+  assert.equal(ghAuth.status, 200);
+  assert.equal(ghAuth.json.is_authenticated, true);
+  const privEnvs = await request(service, "/v1/environment_providers/private/organizations/local/environments?limit=100", { host: "claude.ai" });
+  assert.equal(privEnvs.status, 200);
+  assert.ok(privEnvs.json.environments.some((e) => e.environment_id === "env_this_computer" && e.kind === "byoc"));
+  const memList = await request(service, `/v1/code/memory/channel/${channelId}/memories?limit=100`, { host: "claude.ai" });
+  assert.equal(memList.status, 200);
+  assert.equal(Object.hasOwn(memList.json, "next_page"), false);
+  const restarted = await request(service, `/v1/code/channels/${channelId}/worker/restart`, { host: "claude.ai", body: {} });
+  assert.equal(restarted.status, 200);
+  assert.equal(restarted.json.recycled, true);
 
   // 归档 / 取消归档
   const archived = await request(service, `/v1/code/channels/${channelId}/archive`, { host: "claude.ai", body: {} });
