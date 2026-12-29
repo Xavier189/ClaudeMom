@@ -6165,6 +6165,11 @@ const outer = http.createServer((req, res) => {
   // 本地 1P Code Projects 的 hearthbot MCP 子进程回环 IPC（使用独立随机 ipcToken 鉴权，严禁浏览器 Origin 访问）。
   if (codeProjects.handleHearthbotIpc(req, res, u)) return;
   if (req.method === "GET" && u.pathname === "/__codex_claude_local/health") return json(res, health());
+  // Claude Code CLI 启动时会向 ANTHROPIC_BASE_URL 发无鉴权 HEAD /api/hello 做连通探针，本机直接回 200。
+  if (req.method === "HEAD" && u.pathname === "/api/hello") {
+    res.writeHead(200, { "cache-control": "no-store" });
+    return res.end();
+  }
   if (runtime.managed) {
     const bearer = typeof req.headers.authorization === "string" && req.headers.authorization.startsWith("Bearer ")
       ? req.headers.authorization.slice(7) : "";
