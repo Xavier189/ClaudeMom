@@ -492,6 +492,7 @@ export function createCodeProjectsService({
         owner: { login: cleanOwner },
         default_branch: branch || "main",
         private: true,
+        visibility: "private",
         archived: false,
         disabled: false,
         html_url: htmlUrl,
@@ -2262,7 +2263,40 @@ export function createCodeProjectsService({
   function handleRequest(req, res, url, p) {
     const method = req.method;
 
-    // 0. 本机 Git 仓库发现、GitHub 认证模拟与仓库权限核验（供项目设置「资源」标签使用）
+    // 0. 本机 Git 仓库发现、GitHub 认证模拟、仓库权限核验与组织成员批量查询
+    const wrapRepoWithStatus = (repo) => ({
+      repo,
+      status: {
+        app_installed: true,
+        ...(isRecord(repo?.status) ? repo.status : {}),
+      },
+    });
+    if (/^\/api\/organizations\/[^/]+\/members\/display_info$/.test(p) && method === "GET") {
+      return json(res, {
+        data: [{
+          account_uuid: account.uuid,
+          display_name: account.name,
+          full_name: account.name,
+          avatar_image_url: null,
+        }],
+      }), true;
+    }
+    if (/^\/api\/organizations\/[^/]+\/members_v2$/.test(p) && method === "GET") {
+      return json(res, {
+        data: [{
+          type: "member",
+          member: {
+            account: {
+              uuid: account.uuid,
+              full_name: account.name,
+              display_name: account.name,
+              email_address: account.email,
+            },
+          },
+        }],
+        has_more: false,
+      }), true;
+    }
     if (/^\/api\/organizations\/[^/]+\/sync\/github\/auth$/.test(p)) {
       if (method === "GET") {
         return json(res, {
@@ -2278,26 +2312,38 @@ export function createCodeProjectsService({
     }
     if (/^\/api\/organizations\/[^/]+\/(?:code\/repos|sync\/github\/repos)$/.test(p) && method === "GET") {
       const { repos } = discoverLocalRepos();
+      const rawPage = url.searchParams.get("page");
+      const rawPerPage = url.searchParams.get("per_page");
+      let slice = repos;
+      let isComplete = true;
+      if (rawPage !== null) {
+        const pageNum = Math.max(Number.parseInt(rawPage, 10) || 1, 1);
+        const perPage = Math.min(Math.max(Number.parseInt(rawPerPage, 10) || 100, 1), 200);
+        const start = (pageNum - 1) * perPage;
+        const end = start + perPage;
+        slice = repos.slice(start, end);
+        isComplete = end >= repos.length;
+      }
+      const wrapped = slice.map(wrapRepoWithStatus);
       return json(res, {
-        repos,
-        data: repos,
-        items: repos,
-        has_more: false,
+        repos: wrapped,
+        is_complete: isComplete,
+        has_more: !isComplete,
         next_cursor: null,
         source_warnings: [],
-        pagination: { has_more: false, next_cursor: null, total: repos.length, limit: Math.max(repos.length, 100), offset: 0 },
+        pagination: { has_more: !isComplete, next_cursor: null, total: repos.length, limit: Math.max(wrapped.length, 100), offset: 0 },
       }), true;
     }
     if (/^\/api\/organizations\/[^/]+\/code\/repos\/all$/.test(p) && method === "GET") {
       const { repos } = discoverLocalRepos();
+      const wrapped = repos.map(wrapRepoWithStatus);
       return json(res, {
-        repos,
-        data: repos,
-        items: repos,
+        repos: wrapped,
+        is_complete: true,
         has_more: false,
         next_cursor: null,
         source_warnings: [],
-        pagination: { has_more: false, next_cursor: null, total: repos.length, limit: Math.max(repos.length, 100), offset: 0 },
+        pagination: { has_more: false, next_cursor: null, total: repos.length, limit: Math.max(wrapped.length, 100), offset: 0 },
       }), true;
     }
     if (/^\/api\/organizations\/[^/]+\/code\/repos\/search$/.test(p) && method === "GET") {
@@ -2309,15 +2355,8 @@ export function createCodeProjectsService({
             r.name.toLowerCase().includes(q) ||
             r.owner.login.toLowerCase().includes(q))
         : repos;
-      return json(res, {
-        repos: filtered,
-        data: filtered,
-        items: filtered,
-        has_more: false,
-        next_cursor: null,
-        source_warnings: [],
-        pagination: { has_more: false, next_cursor: null, total: filtered.length, limit: Math.max(filtered.length, 100), offset: 0 },
-      }), true;
+      // 官方前端（c46118807 / cbf215181）要求搜索接口直接返回 Array<{ repo, status }>
+      return json(res, filtered.map(wrapRepoWithStatus)), true;
     }
     if (/^\/api\/organizations\/[^/]+\/code\/repos\/resync$/.test(p) && method === "POST") {
       localReposCache = null;
@@ -2337,22 +2376,25 @@ export function createCodeProjectsService({
       const slug = `${owner}/${repoName}`.toLowerCase();
       const { repos } = discoverLocalRepos();
       const hit = repos.find((r) => r.full_name.toLowerCase() === slug);
-      if (hit) return json(res, { repo: hit, ...hit }), true;
-      const syntheticUrl = `https://github.com/${sanitizeRepoSegment(owner, "local")}/${sanitizeRepoSegment(repoName, "repo")}`;
+      if (hit) return json(res, wrapRepoWithStatus(hit)), true;
+      const cleanOwner = sanitizeRepoSegment(owner, "local");
+      const cleanName = sanitizeRepoSegment(repoName, "repo");
+      const syntheticUrl = `https://github.com/${cleanOwner}/${cleanName}`;
       const fallback = {
         id: stableRepoNumericId(slug),
-        name: sanitizeRepoSegment(repoName, "repo"),
-        full_name: `${sanitizeRepoSegment(owner, "local")}/${sanitizeRepoSegment(repoName, "repo")}`,
-        owner: { login: sanitizeRepoSegment(owner, "local") },
+        name: cleanName,
+        full_name: `${cleanOwner}/${cleanName}`,
+        owner: { login: cleanOwner },
         default_branch: "main",
         private: true,
+        visibility: "private",
         html_url: syntheticUrl,
         clone_url: `${syntheticUrl}.git`,
         url: syntheticUrl,
         permissions: { admin: true, push: true, pull: true },
         status: { app_installed: true },
       };
-      return json(res, { repo: fallback, ...fallback }), true;
+      return json(res, wrapRepoWithStatus(fallback)), true;
     }
     if (p === "/v1/code/github/check-repository-access" && method === "POST") {
       readBody(req, (raw) => {

@@ -930,25 +930,53 @@ test("Settings audit: owner permissions, official /memories paths, local git rep
   });
   assert.equal(okDel.status, 200);
 
-  // 2. Local Git repo discovery & GitHub auth + access checks
+  // 2. Local Git repo discovery & GitHub auth + access checks (official { repo, status } wrapper & plain search array)
   const ghAuth = await reqJson(port, "/api/organizations/org-1/sync/github/auth");
   assert.equal(ghAuth.status, 200);
   assert.equal(ghAuth.json.is_authenticated, true);
 
-  const reposRes = await reqJson(port, "/api/organizations/org-1/code/repos");
+  const reposRes = await reqJson(port, "/api/organizations/org-1/code/repos?page=1&per_page=100&skip_status=true");
   assert.equal(reposRes.status, 200);
+  assert.equal(reposRes.json.is_complete, true);
   assert.ok(reposRes.json.repos.length >= 2);
-  const alphaRepo = reposRes.json.repos.find((r) => r.full_name === "demo-org/demo-alpha");
-  assert.ok(alphaRepo);
-  assert.equal(alphaRepo.default_branch, "main");
-  assert.equal(alphaRepo.status.app_installed, true);
-  assert.equal(alphaRepo.permissions.push, true);
-  assert.ok(reposRes.json.repos.some((r) => r.full_name === "local/sandbox-tool"));
+  // Mirror exact ca54c23ee / cbad31c92 destructuring (`{ repo, status }` -> `repo.owner.login/repo.name`)
+  const slugs = reposRes.json.repos.map(({ repo, status }) => {
+    assert.equal(status.app_installed, true);
+    return `${repo.owner.login}/${repo.name}`;
+  });
+  assert.ok(slugs.includes("demo-org/demo-alpha"));
+  assert.ok(slugs.includes("local/sandbox-tool"));
+  const alphaEntry = reposRes.json.repos.find((e) => e.repo.full_name === "demo-org/demo-alpha");
+  assert.equal(alphaEntry.repo.default_branch, "main");
+  assert.equal(alphaEntry.repo.visibility, "private");
+  assert.equal(alphaEntry.repo.permissions.push, true);
 
+  // Page 2 beyond total returns empty + is_complete=true
+  const reposPage2 = await reqJson(port, "/api/organizations/org-1/code/repos?page=2&per_page=100");
+  assert.equal(reposPage2.status, 200);
+  assert.deepEqual(reposPage2.json.repos, []);
+  assert.equal(reposPage2.json.is_complete, true);
+
+  // Search returns a plain Array<{ repo, status }> (matching c46118807 / cbf215181)
   const searchRes = await reqJson(port, "/api/organizations/org-1/code/repos/search?q=sandbox");
   assert.equal(searchRes.status, 200);
-  assert.equal(searchRes.json.repos.length, 1);
-  assert.equal(searchRes.json.repos[0].full_name, "local/sandbox-tool");
+  assert.equal(Array.isArray(searchRes.json), true);
+  assert.equal(searchRes.json.length, 1);
+  assert.equal(`${searchRes.json[0].repo.owner.login}/${searchRes.json[0].repo.name}`, "local/sandbox-tool");
+  assert.equal(searchRes.json[0].status.app_installed, true);
+
+  const singleRepo = await reqJson(port, "/api/organizations/org-1/code/repos/demo-org/demo-alpha");
+  assert.equal(singleRepo.status, 200);
+  assert.equal(singleRepo.json.repo.owner.login, "demo-org");
+  assert.equal(singleRepo.json.status.app_installed, true);
+
+  // Batched member lookup endpoints return valid { data: [...] } arrays
+  const dispInfo = await reqJson(port, "/api/organizations/org-1/members/display_info?account_uuids[]=11111111-1111-1111-1111-111111111111");
+  assert.equal(dispInfo.status, 200);
+  assert.equal(dispInfo.json.data[0].account_uuid, "11111111-1111-1111-1111-111111111111");
+  const membersV2 = await reqJson(port, "/api/organizations/org-1/members_v2?limit=1&types[]=member");
+  assert.equal(membersV2.status, 200);
+  assert.equal(membersV2.json.data[0].member.account.uuid, "11111111-1111-1111-1111-111111111111");
 
   const accessRes = await reqJson(port, "/v1/code/github/check-repository-access", {
     method: "POST",
