@@ -10,6 +10,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
+import { resolveProjectByKey } from "./code-projects.mjs";
 
 // 客户端自己也拦 30 MB（31457280）以上的文件。
 const MAX_UPLOAD_BYTES = 31457280;
@@ -267,28 +268,55 @@ export function withProjectContext(payload, context) {
 
 // ── 确认框文案 ───────────────────────────────────────────────
 
-// 删除、归档项目的确认框正文是服务端按账号下发的 gated 文案（bootstrap.gated_messages，键是 `secret:<id>`）；
-// 没有时确认按钮一直是灰的。录制模板里没有这几条，这里补上自己写的。
+// 删除、归档项目的确认框正文及 Code Projects 空态引导文案是服务端按账号下发的 gated 文案
+// （bootstrap.gated_messages，键是 `secret:<id>`）；缺失时确认按钮会灰掉或引导页只剩图标。
 const PROJECT_MESSAGES = {
   "zh-Hans": {
     "secret:1lztl35": "项目会被永久删除，连同它的知识和里面的所有对话。此操作无法撤销。",
     "secret:1rdcf6l": "这 {count} 个项目会被永久删除，连同它们的知识和里面的所有对话。此操作无法撤销。",
     "secret:nwsiqa": "归档后项目不再出现在项目列表里，可以在<link>已归档的项目</link>里找到并恢复。",
     "secret:1q9omgc": "归档后这 {count} 个项目不再出现在项目列表里，可以在<link>已归档的项目</link>里找到并恢复。",
+    "secret:1j4im34": "把同一件事的对话、线程与文件放进一个项目",
+    "secret:170h4fe": "在一个项目里统筹多个并行任务、共享记忆与工作区目录，无需每次重复说明背景。",
+    "secret:6a01jg": "在项目主频道下发目标，由总控按需拆出并行子线程执行",
+    "secret:1tkv8u6": "每个线程都能共享你的项目指令、文件与历史记忆",
+    "secret:c923ep": "支持在本地<link>项目工作区</link>中读写文件并隔离并行改动",
+    "secret:fupbv2": "直接在你的电脑上调用本地 Claude Code 与工具链运行",
+    "secret:1qn2xe8": "开始使用",
+    "secret:s786n9": "帮我重构认证模块，并补齐单元测试",
+    "secret:cg2851": "好的，我先在独立线程检查现有鉴权流程，再并行补齐测试。",
+    "secret:1aw1isg": "接口改造和回归用例都已通过验证",
+    "secret:12d694n": "给项目发一条消息…",
+    "secret:77s58e": "无法加载团队项目",
+    "secret:1cpsxcm": "暂无团队项目",
   },
   "en-US": {
     "secret:1lztl35": "This permanently deletes the project, its knowledge and all of its chats. This can’t be undone.",
     "secret:1rdcf6l": "This permanently deletes {count} projects, their knowledge and all of their chats. This can’t be undone.",
     "secret:nwsiqa": "Archived projects are hidden from your project list. You can find and restore them in <link>archived projects</link>.",
     "secret:1q9omgc": "These {count} projects will be hidden from your project list. You can find and restore them in <link>archived projects</link>.",
+    "secret:1j4im34": "Keep related threads, files, and work in one project",
+    "secret:170h4fe": "Coordinate parallel tasks, shared memory, and workspace folders in one place without repeating context.",
+    "secret:6a01jg": "Coordinate work from the main channel and spin up focused threads as needed",
+    "secret:1tkv8u6": "Every thread knows your instructions, files, and shared project memory",
+    "secret:c923ep": "Work across your <link>project workspace</link> with shared files and isolated threads",
+    "secret:fupbv2": "Runs directly on your computer with local Claude Code and project tools",
+    "secret:1qn2xe8": "Get started",
+    "secret:s786n9": "Refactor the auth module and add unit tests",
+    "secret:cg2851": "I’ll inspect the auth flow in a thread and add tests in parallel.",
+    "secret:1aw1isg": "Refactor and regression tests are all passing",
+    "secret:12d694n": "Message this project…",
+    "secret:77s58e": "Couldn’t load team projects",
+    "secret:1cpsxcm": "No team projects yet",
   },
 };
 
-/** 给 bootstrap 的 gated_messages 补上项目确认框的文案（已有的不动；打包格式的不动）。 */
-export function withProjectMessages(gated) {
+/** 给 bootstrap 的 gated_messages 补上官方缺失词条与项目文案（已有的不动；打包格式的不动）。 */
+export function withProjectMessages(gated, officialGatedMessages = null) {
   if (!isRecord(gated) || gated.packed || !isRecord(gated.messages)) return gated;
+  const official = isRecord(officialGatedMessages) ? officialGatedMessages : null;
   const extra = PROJECT_MESSAGES[gated.locale === "zh-Hans" ? "zh-Hans" : "en-US"];
-  return { ...gated, messages: { ...extra, ...gated.messages } };
+  return { ...gated, messages: { ...(official ?? {}), ...extra, ...gated.messages } };
 }
 
 // ── 接口 ─────────────────────────────────────────────────────
@@ -705,12 +733,14 @@ export function createProjectApi({ projects, blobs, account, changed, conversati
       readBody(req, (raw) => {
         const body = decodeJsonBody(req, raw);
         const target = typeof body.project_uuid === "string" && body.project_uuid ? body.project_uuid : null;
-        if (target !== null && !projects.has(target)) return notFound(res);
+        const targetProject = target !== null ? resolveProjectByKey(projects, target) : null;
+        if (target !== null && !targetProject) return notFound(res);
+        const resolvedTarget = targetProject ? targetProject.uuid : null;
         const ids = new Set(Array.isArray(body.conversation_uuids) ? body.conversation_uuids : []);
         const moved = [];
         for (const conv of conversations()) {
           if (!ids.has(conv.uuid)) continue;
-          conv.project_uuid = target;
+          conv.project_uuid = resolvedTarget;
           moved.push(conv.uuid);
         }
         changed();
@@ -777,7 +807,7 @@ export function createProjectApi({ projects, blobs, account, changed, conversati
 
     const match = /^projects\/([^/]+)(?:\/(.+))?$/.exec(route);
     if (!match) return false;
-    const project = projects.get(match[1]);
+    const project = resolveProjectByKey(projects, match[1]);
     const sub = match[2] ?? "";
     if (!project) {
       // 不认识的项目：列表类回空页，别的回 404。
@@ -1122,7 +1152,7 @@ export function createProjectApi({ projects, blobs, account, changed, conversati
    * 文本知识按添加顺序（最早的在前）拼成 documents，指令放在最后。
    */
   function context(projectUuid) {
-    const project = projectUuid ? projects.get(projectUuid) : null;
+    const project = projectUuid ? resolveProjectByKey(projects, projectUuid) : null;
     if (!project) return null;
     const parts = [];
     const docs = [...project.docs].reverse()
@@ -1297,7 +1327,8 @@ export function createProjectApi({ projects, blobs, account, changed, conversati
     describeMessageAttachments,
     createAttachmentBudget: () => ({ bytes: 0, limit: MAX_REQUEST_ATTACHMENT_BYTES }),
     forgetConversation,
-    has: (uuid) => projects.has(uuid),
+    has: (uuid) => Boolean(resolveProjectByKey(projects, uuid)),
+    resolve: (id) => resolveProjectByKey(projects, id),
     remove: deleteProject,
   };
 }

@@ -14,7 +14,7 @@ import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { after, before, test } from "node:test";
 import { all, asBool, asInt, asMsg, asStr, decode, frame, get, ld, vi } from "./rpc.mjs";
-import { createOfficialAssets, loadCoworkSystemPrompt } from "./official-assets.mjs";
+import { createOfficialAssets, loadCoworkSystemPrompt, loadGatedMessages } from "./official-assets.mjs";
 import { createGatewayStreamParser, createStateStore, dropUnroutedModels, estimateMessageTokens, gatewayBetaHeader, gatewayBody, gatewayHttpError, isLocalNetworkHost, isPrivateFile, gatewayModel, gatewayTarget, localSessionKey, mergePoolModels, modelLabel, modelSelectors, modelWindow, normalizeCurrentUserAccess, opencodeSessionHeaders, planProfile, requestSessionId, runtimeConfig, withConversationCache } from "./runtime.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -210,7 +210,7 @@ before(async () => {
     "audio/tone.mp3": Buffer.from([0x49, 0x44, 0x33]),
   });
   fs.mkdirSync(path.join(root, "runtime", "scripts"), { recursive: true });
-  for (const file of ["proxy.mjs", "conversation-service.mjs", "rpc.mjs", "runtime.mjs", "gateway.mjs", "responses.mjs", "webp.mjs", "webp-codec.wasm", "official-assets.mjs", "extensions.mjs", "page-api.mjs", "ext-backend.mjs", "ext-backend-runner.mjs", "plugins.mjs", "connectors.mjs", "projects.mjs", "memory.mjs", "magpie-artifacts.mjs", "session-handoff.mjs", "skills.mjs", "artifacts.mjs", "remote-bridge.mjs", "remote-ui.html", "scripts/dictation-cache.mjs", "scripts/patch-dictation-start.mjs"]) {
+  for (const file of ["proxy.mjs", "conversation-service.mjs", "rpc.mjs", "runtime.mjs", "gateway.mjs", "responses.mjs", "webp.mjs", "webp-codec.wasm", "official-assets.mjs", "extensions.mjs", "page-api.mjs", "ext-backend.mjs", "ext-backend-runner.mjs", "plugins.mjs", "connectors.mjs", "projects.mjs", "code-projects.mjs", "hearthbot-mcp.mjs", "memory.mjs", "magpie-artifacts.mjs", "session-handoff.mjs", "skills.mjs", "artifacts.mjs", "remote-bridge.mjs", "remote-ui.html", "scripts/dictation-cache.mjs", "scripts/patch-dictation-start.mjs"]) {
     fs.copyFileSync(path.join(here, file), path.join(root, "runtime", file));
   }
   fs.copyFileSync(
@@ -896,6 +896,28 @@ test("loadCoworkSystemPrompt returns an empty string when the prompt is unavaila
       fs.writeFileSync(path.join(dir, "app.asar"), prefix + tail);
       assert.equal(loadCoworkSystemPrompt(dir), "");
     }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("loadGatedMessages statically extracts secret:* messages from app.asar without executing code", () => {
+  assert.deepEqual(loadGatedMessages(""), {});
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "claude-local-gated-"));
+  try {
+    assert.deepEqual(loadGatedMessages(dir), {});
+    writeAsar(dir, {
+      ".vite/build/index.chunk-gated.js": [
+        '(function(exports){"use strict";',
+        'var e={"secret:1tkv8u6":"Every thread knows your instructions\\u2019 context","secret:demo_1":\'Line 1\\n"quoted"\'};',
+        'exports.gatedMessagesFor=async function(){throw new Error("must not execute");};',
+        "})(exports);",
+      ].join(""),
+    }, "app.asar");
+    assert.deepEqual(loadGatedMessages(dir), {
+      "secret:1tkv8u6": "Every thread knows your instructions’ context",
+      "secret:demo_1": 'Line 1\n"quoted"',
+    });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -3774,23 +3796,27 @@ test("Code Projects (/v1/code/channels) share projects.mjs storage, filter sessi
   });
   assert.equal(invalid.status, 400);
 
-  // 通过 /v1/code/channels 创建项目，同时在 /api/organizations/:org/projects/:id 可见
+  // 通过 /v1/code/channels 创建项目，返回规范 chan_<32hex> ID，同时在 /api/organizations/:org/projects/:id 可见
   const created = await request(service, "/v1/code/channels", {
     host: "claude.ai",
     body: { name: "Code Space", topic: "Workspace notes", icon: "Folder", color: "blue" },
   });
   assert.equal(created.status, 201);
   const channelId = created.json.channel.id;
+  const projectUuid = created.json.channel.uuid;
+  assert.match(channelId, /^chan_[0-9a-f]{32}$/);
+  assert.match(projectUuid, /^[0-9a-f-]{36}$/);
   assert.equal(created.json.channel.name, "Code Space");
   assert.equal(created.json.channel.icon, "Folder");
   assert.equal(created.json.channel.color, "blue");
 
   const projectView = await request(service, `/api/organizations/local/projects/${channelId}`, { host: "claude.ai" });
   assert.equal(projectView.status, 200);
+  assert.equal(projectView.json.uuid, projectUuid);
   assert.equal(projectView.json.name, "Code Space");
   assert.equal(projectView.json.description, "Workspace notes");
 
-  // 挂一份知识文档和一条会话（经 chat_project_id），并在 /v1/code/sessions?chat_project_id= 下可见
+  // 挂一份知识文档和一条会话（经 chat_project_id 传 chan_ ID），并在 /v1/code/sessions?chat_project_id= 下可见
   const docRes = await request(service, `/api/organizations/local/projects/${channelId}/docs`, {
     host: "claude.ai",
     body: { file_name: "spec.md", content: "Project spec body" },
@@ -3804,13 +3830,22 @@ test("Code Projects (/v1/code/channels) share projects.mjs storage, filter sessi
     body: { name: "Channel Task", chat_project_id: channelId },
   });
   assert.equal(convRes.status, 201);
-  assert.equal(convRes.json.project_uuid, channelId);
-  assert.equal(convRes.json.chat_project_id, channelId);
+  assert.equal(convRes.json.project_uuid, projectUuid);
+  assert.equal(convRes.json.chat_project_id, projectUuid);
 
   const sessions = await request(service, `/v1/code/sessions?chat_project_id=${channelId}`, { host: "claude.ai" });
   assert.equal(sessions.status, 200);
   assert.equal(sessions.json.sessions.length, 1);
   assert.equal(sessions.json.sessions[0].id, convRes.json.uuid);
+
+  // bootstrap gated_messages 补齐 Code Projects 空态引导文案（防只显示图标无文案）
+  const bs = await request(service, "/api/bootstrap", { host: "claude.ai" });
+  assert.equal(bs.status, 200);
+  assert.ok(bs.json.gated_messages?.messages?.["secret:1j4im34"]);
+  assert.ok(bs.json.gated_messages?.messages?.["secret:6a01jg"]);
+  assert.ok(bs.json.gated_messages?.messages?.["secret:1tkv8u6"]);
+  assert.ok(bs.json.gated_messages?.messages?.["secret:c923ep"]);
+  assert.ok(bs.json.gated_messages?.messages?.["secret:fupbv2"]);
 
   // 归档 / 取消归档
   const archived = await request(service, `/v1/code/channels/${channelId}/archive`, { host: "claude.ai", body: {} });

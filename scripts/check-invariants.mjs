@@ -183,6 +183,20 @@ export const PERSONAL_INVARIANTS = [
     fix: "检查 crates/claude-local/runtime/proxy.mjs 的 session-handoff 集成、静态资源内存 LRU、bootstrap 预压缩与关闭 4293378213 云端 Bridge 门控。",
   },
   {
+    id: "INV-CUSTOM-11",
+    title: "1P 本地 Code Projects（Hearth Phase 1+2）运行时引擎、hearthbot MCP 桥接与官方 gated_messages 静态提取",
+    file: "crates/claude-local/runtime/proxy.mjs",
+    mustContain: [
+      'from "./code-projects.mjs"',
+      "loadGatedMessages",
+      "createCodeProjectsService(",
+      "codeProjects.handleRequest(",
+      "codeProjects.handleHearthbotIpc(",
+      "codeProjects.shutdown()",
+    ],
+    fix: "检查 crates/claude-local/runtime/proxy.mjs、code-projects.mjs、hearthbot-mcp.mjs、official-assets.mjs、projects.mjs 及 backend.rs 中 1P 本地 Code Projects 集成。",
+  },
+  {
     id: "INV-FORK-01",
     title: "发版脚本具备个人 Fork 防误触保护",
     file: "scripts/release.mjs",

@@ -1,0 +1,3138 @@
+/**
+ * 本地 1P Code Projects（Hearth）完整运行时引擎（Phase 1 + Phase 2）。
+ *
+ * 在不改动 Claude.app app.asar 签名的前提下，于 1P 本地代理侧完整承接官方 Code Projects
+ * 协议（/v1/code/channels/*、/v1/code/sessions/*、/v1/code/memory/channel/*、/v1/code/triggers*、
+ * /v1/filestore/fs/* 与实时 SSE 流），并通过本机 Claude Code CLI + 内置 hearthbot MCP Server
+ * 驱动项目总控协调器（Coordinator）与并行本地工作线程（Threads，支持 git worktree 隔离）、
+ * 项目共享 Auto-Memory、项目文件、交互式决策卡片、工具权限审批卡片与定时 Routine。
+ */
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawn, execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const HEARTHBOT_MCP_SCRIPT = path.join(here, "hearthbot-mcp.mjs");
+
+const MAX_SYSTEM_PROMPT_BYTES = 32_768;
+const MAX_MEMORY_FILE_BYTES = 1024 * 1024;
+const MAX_MEMORY_FILES = 100;
+const MAX_PROJECT_FILE_BYTES = 16 * 1024 * 1024;
+const MAX_READ_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_PROJECT_FILES_COUNT = 2000;
+const MAX_MESSAGES_PER_SCOPE = 500;
+const PARTIAL_REPLY_THROTTLE_MS = 120;
+const SSE_KEEPALIVE_MS = 15_000;
+const PERMISSION_WAIT_TIMEOUT_MS = 10 * 60 * 1000;
+const ROUTINE_POLL_MS = 30_000;
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CHAN_HEX_RE = /^chan_([0-9a-f]{32})$/i;
+const SAFE_PERMISSION_MODES = new Set(["auto", "acceptEdits", "manual", "bypassPermissions", "dontAsk", "plan"]);
+const READ_ONLY_TOOLS = new Set(["Read", "Glob", "Grep", "LS", "TodoRead", "TodoWrite", "ListMcpResources", "ReadMcpResource"]);
+const EDIT_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
+
+const MIME_BY_EXT = new Map([
+  [".txt", "text/plain; charset=utf-8"],
+  [".md", "text/markdown; charset=utf-8"],
+  [".json", "application/json; charset=utf-8"],
+  [".js", "text/javascript; charset=utf-8"],
+  [".mjs", "text/javascript; charset=utf-8"],
+  [".ts", "text/typescript; charset=utf-8"],
+  [".tsx", "text/tsx; charset=utf-8"],
+  [".jsx", "text/jsx; charset=utf-8"],
+  [".html", "text/html; charset=utf-8"],
+  [".css", "text/css; charset=utf-8"],
+  [".svg", "image/svg+xml"],
+  [".png", "image/png"],
+  [".jpg", "image/jpeg"],
+  [".jpeg", "image/jpeg"],
+  [".webp", "image/webp"],
+  [".gif", "image/gif"],
+  [".pdf", "application/pdf"],
+  [".yaml", "text/yaml; charset=utf-8"],
+  [".yml", "text/yaml; charset=utf-8"],
+  [".toml", "text/plain; charset=utf-8"],
+  [".rs", "text/plain; charset=utf-8"],
+  [".py", "text/plain; charset=utf-8"],
+  [".sh", "text/plain; charset=utf-8"],
+]);
+
+const nowIso = () => new Date().toISOString();
+const isRecord = (v) => Boolean(v && typeof v === "object" && !Array.isArray(v));
+
+export function channelIdForUuid(uuid) {
+  const raw = String(uuid || "").trim();
+  if (!raw) return "";
+  if (CHAN_HEX_RE.test(raw)) return raw.toLowerCase();
+  if (UUID_RE.test(raw)) return `chan_${raw.replaceAll("-", "").toLowerCase()}`;
+  return raw.startsWith("chan_") ? raw : `chan_${raw}`;
+}
+
+export function uuidFromChannelId(rawId) {
+  const raw = String(rawId || "").trim();
+  const m = CHAN_HEX_RE.exec(raw);
+  if (!m) return raw;
+  const h = m[1].toLowerCase();
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+
+export function resolveProjectByKey(projects, rawId) {
+  if (!rawId || !projects) return null;
+  const direct = projects.get(rawId);
+  if (direct) return direct;
+  const asUuid = uuidFromChannelId(rawId);
+  if (asUuid !== rawId) {
+    const byUuid = projects.get(asUuid);
+    if (byUuid) return byUuid;
+  }
+  const asChan = channelIdForUuid(rawId);
+  if (asChan !== rawId) {
+    const byChan = projects.get(asChan);
+    if (byChan) return byChan;
+  }
+  return null;
+}
+
+function makeId(prefix) {
+  return `${prefix}_${crypto.randomBytes(16).toString("hex")}`;
+}
+
+function memoryIdForPath(relPath) {
+  return `mem_${crypto.createHash("sha256").update(relPath).digest("hex").slice(0, 24)}`;
+}
+
+function sanitizeRelativePath(raw, { allowEmpty = false } = {}) {
+  const text = String(raw ?? "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  if (!text) return allowEmpty ? "" : null;
+  if (text.includes("\0") || text.length > 512) return null;
+  const parts = text.split("/");
+  const clean = [];
+  for (const part of parts) {
+    if (!part || part === ".") continue;
+    if (part === "..") return null;
+    clean.push(part);
+  }
+  if (!clean.length) return allowEmpty ? "" : null;
+  return clean.join("/");
+}
+
+function mimeForPath(filePath) {
+  return MIME_BY_EXT.get(path.extname(filePath).toLowerCase()) || "application/octet-stream";
+}
+
+function isTextMime(mime) {
+  return /^text\/|json|javascript|typescript|xml|svg|yaml/i.test(mime);
+}
+
+function atomicWriteJson(filePath, data) {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
+  fs.renameSync(tmp, filePath);
+}
+
+function readJsonSafe(filePath, fallback) {
+  try {
+    if (!fs.existsSync(filePath)) return fallback;
+    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    return parsed && typeof parsed === "object" ? parsed : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function compareSemverParts(a, b) {
+  const pa = a.split(".").map((n) => Number.parseInt(n, 10) || 0);
+  const pb = b.split(".").map((n) => Number.parseInt(n, 10) || 0);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i += 1) {
+    const diff = (pa[i] || 0) - (pb[i] || 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+/** 查找本机可用的 Claude Code CLI（优先显式环境变量，其次桌面端内置最新版，再退回 ~/.local/bin 与 PATH）。 */
+export function resolveClaudeCliPath(overridePath = process.env.CLAUDE_LOCAL_CODE_CLI) {
+  if (overridePath && fs.existsSync(overridePath)) return overridePath;
+  const home = os.homedir();
+  const desktopCodeDir = path.join(home, "Library", "Application Support", "Claude", "claude-code");
+  try {
+    if (fs.existsSync(desktopCodeDir)) {
+      const versions = fs.readdirSync(desktopCodeDir)
+        .filter((name) => /^\d+\.\d+\.\d+/.test(name))
+        .sort(compareSemverParts)
+        .reverse();
+      for (const ver of versions) {
+        const candidate = path.join(desktopCodeDir, ver, "claude");
+        if (fs.existsSync(candidate)) return candidate;
+      }
+    }
+  } catch {}
+  for (const candidate of [
+    path.join(home, ".local", "bin", "claude"),
+    "/opt/homebrew/bin/claude",
+    "/usr/local/bin/claude",
+  ]) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return "claude";
+}
+
+function matchesCronField(expr, value) {
+  const clean = String(expr || "*").trim();
+  if (clean === "*") return true;
+  for (const part of clean.split(",")) {
+    const seg = part.trim();
+    if (!seg) continue;
+    if (seg.startsWith("*/")) {
+      const step = Number.parseInt(seg.slice(2), 10);
+      if (Number.isInteger(step) && step > 0 && value % step === 0) return true;
+      continue;
+    }
+    const range = /^(\d+)-(\d+)(?:\/(\d+))?$/.exec(seg);
+    if (range) {
+      const lo = Number.parseInt(range[1], 10);
+      const hi = Number.parseInt(range[2], 10);
+      const step = range[3] ? Number.parseInt(range[3], 10) : 1;
+      if (value >= lo && value <= hi && step > 0 && (value - lo) % step === 0) return true;
+      continue;
+    }
+    if (/^\d+$/.test(seg) && Number.parseInt(seg, 10) === value) return true;
+  }
+  return false;
+}
+
+/** 轻量 5 段 Cron 表达式匹配（忽略 CRON_TZ=... 前缀）。 */
+export function cronMatchesDate(cronExpr, date = new Date()) {
+  const cleaned = String(cronExpr || "").trim().replace(/^CRON_TZ=\S+\s+/i, "");
+  const fields = cleaned.split(/\s+/);
+  if (fields.length !== 5) return false;
+  const [min, hour, dom, mon, dow] = fields;
+  return (
+    matchesCronField(min, date.getMinutes()) &&
+    matchesCronField(hour, date.getHours()) &&
+    matchesCronField(dom, date.getDate()) &&
+    matchesCronField(mon, date.getMonth() + 1) &&
+    matchesCronField(dow, date.getDay())
+  );
+}
+
+function parseMultipartUpload(req, raw) {
+  const ct = String(req.headers["content-type"] || "");
+  const boundaryMatch = /boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(ct);
+  if (!boundaryMatch) {
+    return { params: {}, filename: "upload.bin", data: raw };
+  }
+  const boundary = boundaryMatch[1] || boundaryMatch[2];
+  const sep = Buffer.from(`--${boundary}`);
+  const headerEnd = Buffer.from("\r\n\r\n");
+  let params = {};
+  let filename = "upload.bin";
+  let fileData = Buffer.alloc(0);
+  let pos = raw.indexOf(sep);
+  while (pos !== -1) {
+    const start = pos + sep.length;
+    if (raw.slice(start, start + 2).toString("utf8") === "--") break;
+    const next = raw.indexOf(sep, start);
+    const partEnd = next === -1 ? raw.length : next;
+    let slice = raw.slice(start, partEnd);
+    if (slice.slice(0, 2).toString("utf8") === "\r\n") slice = slice.slice(2);
+    if (slice.slice(-2).toString("utf8") === "\r\n") slice = slice.slice(0, -2);
+    const hEnd = slice.indexOf(headerEnd);
+    if (hEnd !== -1) {
+      const headersText = slice.slice(0, hEnd).toString("utf8");
+      const content = slice.slice(hEnd + 4);
+      const nameMatch = /\bname="([^"]+)"/i.exec(headersText);
+      const fnMatch = /\bfilename="([^"]*)"/i.exec(headersText);
+      if (nameMatch?.[1] === "params") {
+        try { params = JSON.parse(content.toString("utf8")); } catch {}
+      } else if (fnMatch) {
+        try { filename = decodeURIComponent(fnMatch[1] || "upload.bin"); } catch { filename = fnMatch[1] || "upload.bin"; }
+        fileData = content;
+      } else if (!fileData.length && content.length) {
+        fileData = content;
+      }
+    }
+    pos = next;
+  }
+  return { params, filename, data: fileData };
+}
+
+function summarizePreview(text) {
+  const line = String(text || "")
+    .split("\n")
+    .map((s) => s.trim())
+    .find(Boolean) || "";
+  return line
+    .replace(/!?\[([^\][]*)\]\([^()\s]*\)/g, "$1")
+    .replace(/^[#>\s*`-]+|\*\*|`/g, "")
+    .trim()
+    .slice(0, 180);
+}
+
+/**
+ * 创建 1P 本地 Code Projects（Hearth）服务实例。
+ */
+export function createCodeProjectsService({
+  projects,
+  deleteProject,
+  account,
+  changed,
+  runtime,
+  getListeningPort,
+  stateDir,
+  codeConfigDir = "",
+  json,
+  readBody,
+  decodeJsonBody,
+  log = () => {},
+  cliPath = undefined,
+}) {
+  const rootDir = path.join(stateDir, "code-projects");
+  const defaultsFile = path.join(rootDir, "defaults.json");
+  const triggersFile = path.join(rootDir, "triggers.json");
+  const ipcToken = crypto.randomBytes(24).toString("hex");
+  const tempMcpFiles = new Set();
+
+  // 内存态缓存与实时连接管理
+  const projectStates = new Map(); // projectUuid -> state
+  const sseClients = new Set(); // { res, channelId, threadId, keepalive }
+  const activeRuns = new Map(); // sessionId -> { proc, aborted, startedAt, tools: Map, partialText, lastPartialAt }
+  const turnQueues = new Map(); // sessionId -> Promise chain
+  const pendingPermissions = new Map(); // requestId -> { request_id, session_id, channel_id, thread_root_id, tool_name, input, description, resolve, timer }
+  const sessionAlwaysAllow = new Map(); // sessionId -> Set<toolName>
+  const sessionEventLogs = new Map(); // sessionId -> Array<{ event_id, event_type, source, created_at, payload, sequence_num }>
+
+  let modelDefaults = readJsonSafe(defaultsFile, {
+    channel_session_model: null,
+    default_model: null,
+    default_effort_level: null,
+  });
+  let triggers = Array.isArray(readJsonSafe(triggersFile, [])) ? readJsonSafe(triggersFile, []) : [];
+  let closed = false;
+
+  const projectDir = (uuid) => path.join(rootDir, uuid);
+  const projectStateFile = (uuid) => path.join(projectDir(uuid), "state.json");
+  const projectMemoryDir = (uuid) => path.join(projectDir(uuid), "memory");
+  const projectFilesDir = (uuid) => path.join(projectDir(uuid), "files");
+  const projectStagedDir = (uuid) => path.join(projectDir(uuid), "staged");
+  const projectWorktreesDir = (uuid) => path.join(projectDir(uuid), "worktrees");
+
+  function saveDefaults() {
+    if (closed) return;
+    atomicWriteJson(defaultsFile, modelDefaults);
+  }
+
+  function saveTriggers() {
+    if (closed) return;
+    atomicWriteJson(triggersFile, triggers);
+  }
+
+  function ensureProjectState(project) {
+    let state = projectStates.get(project.uuid);
+    if (state) return state;
+    const disk = readJsonSafe(projectStateFile(project.uuid), null);
+    const coordinatorSessionId = disk?.coordinatorSessionId || makeId("cse");
+    const createdAt = project.created_at || nowIso();
+    const welcomeId = disk?.welcomeId || makeId("cmsg");
+    state = {
+      uuid: project.uuid,
+      coordinatorSessionId,
+      coordinatorCliSessionId: disk?.coordinatorCliSessionId || null,
+      welcomeId,
+      config: {
+        system_prompt_addendum: typeof disk?.config?.system_prompt_addendum === "string"
+          ? disk.config.system_prompt_addendum
+          : (project.prompt_template || ""),
+        channel_session_model: disk?.config?.channel_session_model ?? null,
+        default_model: disk?.config?.default_model ?? null,
+        default_effort_level: disk?.config?.default_effort_level ?? null,
+        workspace_dir: typeof disk?.config?.workspace_dir === "string" ? disk.config.workspace_dir : "",
+        permission_mode: SAFE_PERMISSION_MODES.has(disk?.config?.permission_mode)
+          ? disk.config.permission_mode
+          : "auto",
+        use_worktree: Boolean(disk?.config?.use_worktree),
+      },
+      membership: {
+        notify_settings: {
+          muted: Boolean(disk?.membership?.notify_settings?.muted),
+          muted_kinds: Array.isArray(disk?.membership?.notify_settings?.muted_kinds)
+            ? disk.membership.notify_settings.muted_kinds.map(String)
+            : [],
+        },
+      },
+      draft: disk?.draft && typeof disk.draft === "object" ? disk.draft : null,
+      readState: disk?.readState && typeof disk.readState === "object"
+        ? disk.readState
+        : { last_read_at: createdAt, threads: {} },
+      pausedAt: disk?.pausedAt || null,
+      messages: Array.isArray(disk?.messages) ? disk.messages : [],
+      threads: isRecord(disk?.threads) ? disk.threads : {},
+      decisions: isRecord(disk?.decisions) ? disk.decisions : {},
+      customViews: Array.isArray(disk?.customViews) ? disk.customViews : [],
+      idempotency: isRecord(disk?.idempotency) ? disk.idempotency : {},
+    };
+    projectStates.set(project.uuid, state);
+    return state;
+  }
+
+  function persistState(project) {
+    if (closed) return;
+    const state = ensureProjectState(project);
+    if (state.messages.length > MAX_MESSAGES_PER_SCOPE) {
+      state.messages = state.messages.slice(-MAX_MESSAGES_PER_SCOPE);
+    }
+    atomicWriteJson(projectStateFile(project.uuid), state);
+  }
+
+  // ── SSE 实时广播 ─────────────────────────────────────────
+  function emitSse(channelId, eventName, data, { threadRootId = null } = {}) {
+    const payload = `event: ${eventName}\ndata: ${JSON.stringify(data)}\n\n`;
+    for (const client of sseClients) {
+      if (client.channelId && client.channelId !== channelId) continue;
+      if (client.threadId && threadRootId && client.threadId !== threadRootId) continue;
+      try {
+        if (client.globalStream) {
+          client.res.write(`event: project\ndata: ${JSON.stringify({ channel_id: channelId, text: payload })}\n\n`);
+        } else {
+          client.res.write(payload);
+        }
+      } catch {
+        removeSseClient(client);
+      }
+    }
+  }
+
+  function removeSseClient(client) {
+    if (!sseClients.has(client)) return;
+    sseClients.delete(client);
+    clearInterval(client.keepalive);
+  }
+
+  // ── 数据视图构建（严格对齐官方 nitmoq02 / hwjuri0l 契约） ───
+  function findSessionOwner(sessionId) {
+    for (const project of projects.values()) {
+      const state = ensureProjectState(project);
+      if (state.coordinatorSessionId === sessionId) {
+        return { project, state, role: "coordinator", thread: null };
+      }
+      for (const thread of Object.values(state.threads)) {
+        if (thread.sessionId === sessionId) {
+          return { project, state, role: "thread", thread };
+        }
+      }
+    }
+    return null;
+  }
+
+  function pendingActionsForSession(sessionId) {
+    const list = [];
+    for (const item of pendingPermissions.values()) {
+      if (item.session_id !== sessionId) continue;
+      list.push({
+        request_id: item.request_id,
+        tool_name: item.tool_name,
+        display_tool_name: item.tool_name,
+        tool_use_id: item.tool_use_id || item.request_id,
+        input: item.input || {},
+        action_description: item.description || `Run ${item.tool_name}`,
+        decision_reason: item.decision_reason || undefined,
+      });
+    }
+    return list;
+  }
+
+  function effectiveModelFor(state, role, thread = null) {
+    if (role === "thread" && thread?.model) return thread.model;
+    if (role === "thread" && state.config.default_model) return state.config.default_model;
+    if (role === "coordinator" && state.config.channel_session_model) return state.config.channel_session_model;
+    if (role === "thread" && modelDefaults.default_model) return modelDefaults.default_model;
+    if (role === "coordinator" && modelDefaults.channel_session_model) return modelDefaults.channel_session_model;
+    return runtime.model;
+  }
+
+  function effectiveEffortFor(state, thread = null) {
+    return thread?.effortLevel || state.config.default_effort_level || modelDefaults.default_effort_level || undefined;
+  }
+
+  function sessionView(project, state, role, thread = null) {
+    const sessionId = role === "coordinator" ? state.coordinatorSessionId : thread.sessionId;
+    const active = activeRuns.get(sessionId);
+    const pending = pendingActionsForSession(sessionId);
+    const failed = Boolean(role === "thread" && thread?.lastError);
+    const workerStatus = pending.length > 0 ? "requires_action" : active ? "running" : "idle";
+    const createdAt = role === "coordinator" ? (project.created_at || nowIso()) : (thread.createdAt || nowIso());
+    const lastActivity = role === "coordinator"
+      ? (state.messages.at(-1)?.created_at || project.updated_at || createdAt)
+      : (thread.lastActivityAt || createdAt);
+    return {
+      id: sessionId,
+      title: role === "coordinator" ? `${project.name} chat` : (thread.title || "Thread"),
+      status: "active",
+      worker_status: workerStatus,
+      ...(failed ? { status_bucket: "failed" } : {}),
+      connection_status: "connected",
+      environment_kind: "byoc",
+      environment_id: "env_this_computer",
+      created_at: createdAt,
+      updated_at: lastActivity,
+      last_event_at: lastActivity,
+      config: {
+        model: effectiveModelFor(state, role, thread),
+        effort_level: effectiveEffortFor(state, thread),
+        mcp_connector_ids: [],
+        outcomes: [],
+        sources: [],
+      },
+      external_metadata: {
+        without_computer: false,
+        pending_actions: pending,
+        artifacts: [],
+        post_turn_summary: {
+          status_detail: pending.length > 0 ? "" : (failed ? thread.lastError : (thread?.preview || "")),
+        },
+      },
+      client_metadata: { project: { channel_id: channelIdForUuid(project.uuid) } },
+      participants: [],
+      relations: [],
+      unavailable_actions: [],
+      unread: false,
+      tags: ["config:hearth", role === "coordinator" ? "hearth-overview" : "hearth-thread"],
+    };
+  }
+
+  function threadRootView(project, state, thread, { includeSession = false } = {}) {
+    const chanId = channelIdForUuid(project.uuid);
+    const active = activeRuns.get(thread.sessionId);
+    const pending = pendingActionsForSession(thread.sessionId);
+    const openDecisions = Object.values(state.decisions)
+      .filter((d) => d.thread_root_id === thread.id && !d.answer && !d.withdrawn)
+      .length;
+    const threadStatus = thread.resolvedAt
+      ? "resolved"
+      : pending.length > 0
+        ? "waiting"
+        : active
+          ? "working"
+          : thread.lastError
+            ? "failed"
+            : "idle";
+    const lastRead = state.readState?.threads?.[thread.id]?.to || "";
+    const lastReplyAt = thread.messages?.at(-1)?.created_at || thread.lastActivityAt || thread.createdAt;
+    const hasUnread = Boolean(lastReplyAt && lastRead && lastReplyAt > lastRead);
+    return {
+      id: thread.id,
+      channel_id: chanId,
+      thread_root_id: thread.id,
+      in_timeline: false,
+      created_at: thread.createdAt,
+      body: thread.openingBody || thread.title,
+      display_name: thread.title,
+      author_account_id: thread.createdByAccount ? account.uuid : undefined,
+      author_session_id: thread.createdByAccount ? undefined : state.coordinatorSessionId,
+      thread_status: threadStatus,
+      thread_preview: active ? undefined : (thread.preview || undefined),
+      thread_waits_on_live_prompt: pending.length > 0,
+      thread_may_need_person: pending.length > 0 || openDecisions > 0,
+      thread_any_session_working: Boolean(active),
+      thread_own_session_id: thread.sessionId,
+      thread_own_session_at: thread.createdAt,
+      bound_sessions: [{
+        id: thread.sessionId,
+        status: "active",
+        status_bucket: thread.lastError ? "failed" : active ? "running" : "completed",
+        title: thread.title,
+        ...(includeSession ? { session: sessionView(project, state, "thread", thread) } : {}),
+      }],
+      last_reply_at: lastReplyAt,
+      reply_count: Array.isArray(thread.messages) ? thread.messages.length : 0,
+      has_unread: hasUnread,
+      open_decision_count: openDecisions,
+      resolved_at: thread.resolvedAt || null,
+      remind_at: thread.remindAt || null,
+      remind_later_offered: true,
+      attached_outputs: [],
+      cwd: thread.cwd || undefined,
+      worktree_branch: thread.worktreeBranch || undefined,
+    };
+  }
+
+  function channelView(project) {
+    const state = ensureProjectState(project);
+    const chanId = channelIdForUuid(project.uuid);
+    const createdAt = project.created_at || nowIso();
+    const threads = Object.values(state.threads);
+    const lastMessageAt = [
+      project.updated_at || createdAt,
+      state.messages.at(-1)?.created_at || "",
+      ...threads.map((t) => t.lastActivityAt || ""),
+    ].filter(Boolean).sort().at(-1) || createdAt;
+    const member = {
+      account_id: account.uuid,
+      joined_at: createdAt,
+      notify_settings: state.membership.notify_settings,
+      role: "member",
+    };
+    const needsAttention = threads.filter((t) => {
+      if (t.resolvedAt) return false;
+      const hasPending = pendingActionsForSession(t.sessionId).length > 0;
+      const hasDecision = Object.values(state.decisions).some(
+        (d) => d.thread_root_id === t.id && !d.answer && !d.withdrawn,
+      );
+      return hasPending || hasDecision;
+    }).length;
+    const lastRead = state.readState?.last_read_at || createdAt;
+    const unreadCount = state.messages.filter(
+      (m) => m.created_at > lastRead && m.author_account_id !== account.uuid && !m.server_notice,
+    ).length;
+    return {
+      id: chanId,
+      uuid: project.uuid,
+      name: project.name,
+      topic: project.description || "",
+      description: project.description || "",
+      icon: typeof project.settings?.channel_icon === "string" ? project.settings.channel_icon : "",
+      color: typeof project.settings?.channel_color === "string" ? project.settings.channel_color : "",
+      visibility: project.is_private === false ? "public" : "private",
+      archived: Boolean(project.archived_at),
+      archived_at: project.archived_at || null,
+      ...(state.pausedAt ? { disabled_at: state.pausedAt } : {}),
+      created_at: createdAt,
+      updated_at: project.updated_at || createdAt,
+      last_message_at: lastMessageAt,
+      last_activity_at: lastMessageAt,
+      created_by_account_id: account.uuid,
+      caller_own_project: true,
+      card_draft_edits_taken: true,
+      caller_relations: ["member"],
+      caller_through_group: true,
+      members: [member],
+      members_truncated: false,
+      membership: member,
+      unavailable_actions: ["CONVERSATION_USER_ACTION_MOVE_TO_PROJECT"],
+      overview_session_id: state.coordinatorSessionId,
+      system_prompt_addendum: state.config.system_prompt_addendum || "",
+      has_unread: unreadCount > 0,
+      unread_count: unreadCount,
+      needs_attention_thread_count: needsAttention,
+      read_state: { last_read_at: lastRead },
+      stats: {
+        message_count: state.messages.length,
+        thread_count: threads.length,
+        member_count: 1,
+      },
+    };
+  }
+
+  function welcomeNoticeRow(project, state) {
+    return {
+      id: state.welcomeId,
+      channel_id: channelIdForUuid(project.uuid),
+      thread_root_id: state.welcomeId,
+      in_timeline: true,
+      created_at: project.created_at || nowIso(),
+      author_session_id: state.coordinatorSessionId,
+      server_notice: true,
+      body: JSON.stringify({ text: "", kind: "onboarding", setup_turn: "skipped" }),
+    };
+  }
+
+  function recordSessionEvent(sessionId, eventType, payload) {
+    const list = sessionEventLogs.get(sessionId) || [];
+    const seq = list.length + 1;
+    list.push({
+      event_id: `evt_${seq}`,
+      event_type: eventType,
+      source: "worker",
+      created_at: nowIso(),
+      payload,
+      sequence_num: seq,
+    });
+    if (list.length > 1000) list.splice(0, list.length - 1000);
+    sessionEventLogs.set(sessionId, list);
+  }
+
+  // ── 项目 Auto-Memory（/v1/code/memory/channel/* & /memories） ─
+  function listMemoryFiles(uuid) {
+    const dir = projectMemoryDir(uuid);
+    if (!fs.existsSync(dir)) return [];
+    const out = [];
+    const walk = (curr, prefix = "") => {
+      for (const entry of fs.readdirSync(curr, { withFileTypes: true })) {
+        if (entry.name.startsWith(".") || out.length >= MAX_MEMORY_FILES) continue;
+        const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+        const full = path.join(curr, entry.name);
+        if (entry.isSymbolicLink()) continue;
+        if (entry.isDirectory()) {
+          walk(full, rel);
+        } else if (entry.isFile()) {
+          const stat = fs.statSync(full);
+          if (stat.size > MAX_MEMORY_FILE_BYTES) continue;
+          const content = fs.readFileSync(full);
+          out.push({
+            id: memoryIdForPath(rel),
+            path: `/${rel}`,
+            relPath: rel,
+            content_sha256: crypto.createHash("sha256").update(content).digest("hex"),
+            updated_at: new Date(stat.mtimeMs).toISOString(),
+            size_bytes: stat.size,
+          });
+        }
+      }
+    };
+    try { walk(dir); } catch {}
+    return out.sort((a, b) => a.path.localeCompare(b.path));
+  }
+
+  function readMemoryFile(uuid, idOrPath) {
+    const files = listMemoryFiles(uuid);
+    const norm = sanitizeRelativePath(idOrPath);
+    const hit = files.find((f) => f.id === idOrPath || (norm && f.relPath === norm));
+    if (!hit) return null;
+    const full = path.join(projectMemoryDir(uuid), hit.relPath);
+    const content = fs.readFileSync(full, "utf8");
+    return {
+      id: hit.id,
+      path: hit.path,
+      content,
+      content_sha256: hit.content_sha256,
+      updated_at: hit.updated_at,
+    };
+  }
+
+  function writeMemoryFile(uuid, rawPath, content, { mode = "replace", mustNotExist = false } = {}) {
+    const rel = sanitizeRelativePath(rawPath || "MEMORY.md");
+    if (!rel) return { error: "Invalid memory path", status: 400 };
+    const text = String(content ?? "");
+    const dir = projectMemoryDir(uuid);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const full = path.resolve(dir, rel);
+    if (!full.startsWith(path.resolve(dir) + path.sep)) {
+      return { error: "Path escapes memory directory", status: 400 };
+    }
+    if (mustNotExist && fs.existsSync(full)) {
+      return { error: "Memory file already exists", status: 409 };
+    }
+    let nextText = text;
+    if (mode === "append" && fs.existsSync(full)) {
+      const prev = fs.readFileSync(full, "utf8");
+      nextText = prev ? `${prev.trimEnd()}\n\n${text}` : text;
+    }
+    if (Buffer.byteLength(nextText, "utf8") > MAX_MEMORY_FILE_BYTES) {
+      return { error: "Memory file exceeds 1 MiB limit", status: 413 };
+    }
+    fs.mkdirSync(path.dirname(full), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(full, nextText, { mode: 0o600 });
+    return { item: readMemoryFile(uuid, rel) };
+  }
+
+  function deleteMemoryFile(uuid, idOrPath) {
+    const files = listMemoryFiles(uuid);
+    const norm = sanitizeRelativePath(idOrPath);
+    const hit = files.find((f) => f.id === idOrPath || (norm && f.relPath === norm));
+    if (!hit) return false;
+    fs.rmSync(path.join(projectMemoryDir(uuid), hit.relPath), { force: true });
+    return true;
+  }
+
+  function buildMemoryContextPrompt(uuid) {
+    const files = listMemoryFiles(uuid);
+    if (!files.length) return "";
+    const parts = [];
+    const mainMem = readMemoryFile(uuid, "MEMORY.md");
+    if (mainMem?.content?.trim()) {
+      parts.push(`### Shared Project Memory (/MEMORY.md)\n${mainMem.content.slice(0, 12_000)}`);
+    }
+    const others = files.filter((f) => f.relPath !== "MEMORY.md");
+    if (others.length) {
+      parts.push(
+        `### Other Project Memory Files (use hearthbot.read_memory to inspect)\n` +
+        others.map((f) => `- ${f.path}`).join("\n"),
+      );
+    }
+    return parts.join("\n\n");
+  }
+
+  // ── 项目文件管理（files:list / open / write / mkdir / move / delete） ─
+  function jailFilePath(uuid, relPath, { allowEmpty = false } = {}) {
+    const rel = sanitizeRelativePath(relPath, { allowEmpty });
+    if (rel === null) return null;
+    const base = path.resolve(projectFilesDir(uuid));
+    const full = rel ? path.resolve(base, rel) : base;
+    if (full !== base && !full.startsWith(base + path.sep)) return null;
+    return { rel, base, full };
+  }
+
+  function listProjectFiles(uuid, rawPath = "", recursive = false) {
+    const jailed = jailFilePath(uuid, rawPath, { allowEmpty: true });
+    if (!jailed) return { error: "invalid_path" };
+    if (!fs.existsSync(jailed.full)) return { entries: [], cursor: "" };
+    const stat = fs.lstatSync(jailed.full);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) return { entries: [], cursor: "" };
+    const entries = [];
+    const walk = (curr, prefix) => {
+      for (const entry of fs.readdirSync(curr, { withFileTypes: true })) {
+        if (entries.length >= MAX_PROJECT_FILES_COUNT) break;
+        if (entry.name.startsWith(".")) continue;
+        const full = path.join(curr, entry.name);
+        if (entry.isSymbolicLink()) continue;
+        const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+        const st = fs.statSync(full);
+        if (entry.isDirectory()) {
+          entries.push({
+            path: rel,
+            kind: "directory",
+            is_dir: true,
+            created_at: new Date(st.mtimeMs).toISOString(),
+            size_bytes: 0,
+          });
+          if (recursive) walk(full, rel);
+        } else if (entry.isFile()) {
+          entries.push({
+            path: rel,
+            kind: "file",
+            is_dir: false,
+            created_at: new Date(st.mtimeMs).toISOString(),
+            size_bytes: st.size,
+            mime_type: mimeForPath(rel),
+          });
+        }
+      }
+    };
+    walk(jailed.full, jailed.rel);
+    entries.sort((a, b) => a.path.localeCompare(b.path));
+    return { entries, cursor: "" };
+  }
+
+  function openProjectFile(uuid, rawPath) {
+    const jailed = jailFilePath(uuid, rawPath);
+    if (!jailed || !fs.existsSync(jailed.full)) return null;
+    const st = fs.lstatSync(jailed.full);
+    if (st.isSymbolicLink() || !st.isFile()) return null;
+    const mime = mimeForPath(jailed.rel);
+    if (st.size > MAX_READ_FILE_BYTES) {
+      return {
+        filename: path.basename(jailed.rel),
+        path: jailed.rel,
+        type: "too_large",
+        size_bytes: st.size,
+        mime_type: mime,
+      };
+    }
+    const buf = fs.readFileSync(jailed.full);
+    if (isTextMime(mime)) {
+      return {
+        filename: path.basename(jailed.rel),
+        path: jailed.rel,
+        type: "text",
+        content: buf.toString("utf8"),
+        data: buf.toString("base64"),
+        size_bytes: buf.length,
+        mime_type: mime,
+      };
+    }
+    return {
+      filename: path.basename(jailed.rel),
+      path: jailed.rel,
+      type: "content",
+      data: buf.toString("base64"),
+      size_bytes: buf.length,
+      mime_type: mime,
+    };
+  }
+
+  function writeProjectFiles(uuid, fileSpecs) {
+    const results = [];
+    fs.mkdirSync(projectFilesDir(uuid), { recursive: true, mode: 0o700 });
+    for (const spec of Array.isArray(fileSpecs) ? fileSpecs : []) {
+      const target = jailFilePath(uuid, spec?.path);
+      if (!target) {
+        results.push({ path: spec?.path || "", error_reason: "invalid_path" });
+        continue;
+      }
+      let dataBuf = null;
+      if (typeof spec.staged_upload_path === "string" && spec.staged_upload_path.trim()) {
+        const stagedName = sanitizeRelativePath(spec.staged_upload_path);
+        const stagedFull = stagedName ? path.resolve(projectStagedDir(uuid), stagedName) : null;
+        if (!stagedFull || !stagedFull.startsWith(path.resolve(projectStagedDir(uuid)) + path.sep) || !fs.existsSync(stagedFull)) {
+          results.push({ path: spec.path, error_reason: "staged_upload_not_found" });
+          continue;
+        }
+        dataBuf = fs.readFileSync(stagedFull);
+        fs.rmSync(stagedFull, { force: true });
+      } else if (typeof spec.content_base64 === "string") {
+        dataBuf = Buffer.from(spec.content_base64, "base64");
+      } else if (typeof spec.content === "string") {
+        dataBuf = Buffer.from(spec.content, "utf8");
+      }
+      if (!dataBuf) {
+        results.push({ path: spec.path, error_reason: "missing_content" });
+        continue;
+      }
+      if (dataBuf.length > MAX_PROJECT_FILE_BYTES) {
+        results.push({ path: spec.path, error_reason: "file_too_large" });
+        continue;
+      }
+      let finalFull = target.full;
+      let finalRel = target.rel;
+      if (fs.existsSync(finalFull) && !spec.overwrite) {
+        if (spec.keep_both) {
+          const parsed = path.posix.parse(finalRel);
+          for (let n = 2; n < 100; n += 1) {
+            const altRel = parsed.dir ? `${parsed.dir}/${parsed.name} ${n}${parsed.ext}` : `${parsed.name} ${n}${parsed.ext}`;
+            const alt = jailFilePath(uuid, altRel);
+            if (alt && !fs.existsSync(alt.full)) {
+              finalFull = alt.full;
+              finalRel = alt.rel;
+              break;
+            }
+          }
+        }
+      }
+      fs.mkdirSync(path.dirname(finalFull), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(finalFull, dataBuf, { mode: 0o600 });
+      results.push({ path: finalRel, ok: true, size_bytes: dataBuf.length });
+    }
+    return results;
+  }
+
+  // ── Git Worktree 管理（Phase 2：线程级仓库隔离） ───────────
+  function createManagedWorktree(project, threadId, baseCwd) {
+    if (!baseCwd || !fs.existsSync(baseCwd)) return null;
+    try {
+      const repoRoot = execFileSync("git", ["rev-parse", "--show-toplevel"], {
+        cwd: baseCwd,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      }).trim();
+      if (!repoRoot) return null;
+      const short = threadId.replace(/^cmsg_/, "").slice(0, 10);
+      const wtDir = path.join(projectWorktreesDir(project.uuid), `wt-${short}`);
+      const branch = `claude-project-${short}`;
+      fs.mkdirSync(path.dirname(wtDir), { recursive: true, mode: 0o700 });
+      execFileSync("git", ["worktree", "add", "-b", branch, wtDir, "HEAD"], {
+        cwd: repoRoot,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      return { cwd: wtDir, repoRoot, branch };
+    } catch (error) {
+      log(`code-projects worktree skipped: ${error.message}`);
+      return null;
+    }
+  }
+
+  function removeManagedWorktree(thread) {
+    if (!thread?.worktreeManaged || !thread.worktreeRepoRoot || !thread.cwd) return;
+    try {
+      execFileSync("git", ["worktree", "remove", "--force", thread.cwd], {
+        cwd: thread.worktreeRepoRoot,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch {
+      try { fs.rmSync(thread.cwd, { recursive: true, force: true }); } catch {}
+    }
+  }
+
+  // ── 本地 Claude Code 子进程执行器（Coordinator + Worker Threads） ─
+  function buildSystemPrompt(project, state, role, thread = null) {
+    const chanId = channelIdForUuid(project.uuid);
+    const filesPath = projectFilesDir(project.uuid);
+    const memoryBlock = buildMemoryContextPrompt(project.uuid);
+    const lines = [
+      `# Local Code Project: ${project.name} (${chanId})`,
+      project.description ? `Project goal / topic: ${project.description}` : "",
+      state.config.system_prompt_addendum
+        ? `## Project Instructions\n${state.config.system_prompt_addendum}`
+        : "",
+      `## Local Project Resources`,
+      `- Project files directory: ${filesPath}`,
+      state.config.workspace_dir ? `- Default workspace directory: ${state.config.workspace_dir}` : "",
+      memoryBlock,
+    ].filter(Boolean);
+
+    if (role === "coordinator") {
+      const threads = Object.values(state.threads);
+      if (threads.length) {
+        lines.push(
+          "## Current Project Threads",
+          ...threads.slice(-20).map((t) =>
+            `- [${t.resolvedAt ? "resolved" : activeRuns.has(t.sessionId) ? "working" : "idle"}] ${t.id} "${t.title}"${t.preview ? ` — ${t.preview}` : ""}`),
+        );
+      }
+      lines.push(
+        "## Your Role: Project Coordinator",
+        "You coordinate work in this project's main channel.",
+        "- Answer quick questions directly and concisely.",
+        "- For independent coding, debugging, or multi-step implementation subtasks, call `mcp__hearthbot__start_thread` to spin up parallel local worker threads (you can pass `cwd` and `worktree: true` for isolated git branches).",
+        "- Use `mcp__hearthbot__message_thread`, `list_threads`, `read_thread`, and `set_thread_resolved` to monitor and steer worker threads.",
+        "- Save durable project conventions, decisions, and discoveries with `mcp__hearthbot__update_memory` so every thread shares context.",
+        "- When the user must choose between clear alternatives, call `mcp__hearthbot__ask_decision` to show an interactive decision card.",
+      );
+    } else {
+      lines.push(
+        `## Your Role: Worker Thread "${thread?.title || "Thread"}" (${thread?.id || ""})`,
+        thread?.cwd ? `- Working directory: ${thread.cwd}${thread.worktreeBranch ? ` (git worktree branch: ${thread.worktreeBranch})` : ""}` : "",
+        "Execute the assigned task thoroughly on this local machine.",
+        "- Save durable project learnings via `mcp__hearthbot__update_memory`.",
+        "- If blocked on a user decision between options, call `mcp__hearthbot__ask_decision`.",
+        "- End with a clear, concrete summary of what changed and what was verified (your summary is automatically reported back to the Coordinator).",
+      );
+    }
+    return lines.filter(Boolean).join("\n\n");
+  }
+
+  function createTempMcpConfig({ channelId, sessionId, role, threadRootId }) {
+    const port = getListeningPort?.();
+    if (!port) return null;
+    const cfgDir = path.join(rootDir, ".mcp-configs");
+    fs.mkdirSync(cfgDir, { recursive: true, mode: 0o700 });
+    const cfgPath = path.join(cfgDir, `hearthbot-${sessionId}-${crypto.randomBytes(4).toString("hex")}.json`);
+    const cfg = {
+      mcpServers: {
+        hearthbot: {
+          command: process.execPath,
+          args: [HEARTHBOT_MCP_SCRIPT],
+          env: {
+            HEARTHBOT_IPC_URL: `http://127.0.0.1:${port}/__claude_local/hearthbot`,
+            HEARTHBOT_IPC_TOKEN: ipcToken,
+            HEARTHBOT_CHANNEL_ID: channelId,
+            HEARTHBOT_SESSION_ID: sessionId,
+            HEARTHBOT_ROLE: role,
+            HEARTHBOT_THREAD_ROOT_ID: threadRootId || "",
+          },
+        },
+      },
+    };
+    fs.writeFileSync(cfgPath, JSON.stringify(cfg), { mode: 0o600 });
+    tempMcpFiles.add(cfgPath);
+    return cfgPath;
+  }
+
+  function cleanupTempMcpConfig(cfgPath) {
+    if (!cfgPath) return;
+    tempMcpFiles.delete(cfgPath);
+    try { fs.rmSync(cfgPath, { force: true }); } catch {}
+  }
+
+  function scheduleSessionTurn(project, state, role, thread, promptText, { onComplete = null } = {}) {
+    const sessionId = role === "coordinator" ? state.coordinatorSessionId : thread.sessionId;
+    const prev = turnQueues.get(sessionId) || Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(() => executeSessionTurn(project, state, role, thread, promptText, { onComplete }))
+      .finally(() => {
+        if (turnQueues.get(sessionId) === next) turnQueues.delete(sessionId);
+      });
+    turnQueues.set(sessionId, next);
+    return next;
+  }
+
+  async function executeSessionTurn(project, state, role, thread, promptText, { onComplete = null } = {}) {
+    if (closed || !projects.has(project.uuid)) return;
+    if (state.pausedAt) return;
+
+    const chanId = channelIdForUuid(project.uuid);
+    const sessionId = role === "coordinator" ? state.coordinatorSessionId : thread.sessionId;
+    const threadRootId = role === "coordinator" ? null : thread.id;
+    const port = getListeningPort?.();
+    if (!port) {
+      log("code-projects: proxy listening port unavailable");
+      return;
+    }
+
+    const cliBin = resolveClaudeCliPath(cliPath);
+    const model = effectiveModelFor(state, role, thread);
+    const effort = effectiveEffortFor(state, thread);
+    const permissionMode = state.config.permission_mode || "auto";
+    const mcpConfigPath = createTempMcpConfig({
+      channelId: chanId,
+      sessionId,
+      role,
+      threadRootId,
+    });
+
+    const args = [
+      "-p",
+      "--output-format", "stream-json",
+      "--verbose",
+      "--include-partial-messages",
+    ];
+    if (model) args.push("--model", model);
+    if (effort) args.push("--effort", effort);
+
+    const existingCliSessionId = role === "coordinator"
+      ? state.coordinatorCliSessionId
+      : thread.cliSessionId;
+    if (existingCliSessionId) {
+      args.push("--resume", existingCliSessionId);
+    }
+
+    if (mcpConfigPath) {
+      args.push("--mcp-config", mcpConfigPath);
+      if (permissionMode === "bypassPermissions") {
+        args.push("--dangerously-skip-permissions");
+      } else {
+        args.push("--permission-prompt-tool", "mcp__hearthbot__approve_tool");
+      }
+    } else if (permissionMode === "bypassPermissions") {
+      args.push("--dangerously-skip-permissions");
+    }
+
+    const sysPrompt = buildSystemPrompt(project, state, role, thread);
+    if (sysPrompt) {
+      args.push("--append-system-prompt", sysPrompt);
+    }
+    args.push("--", promptText);
+
+    const runCwd = (role === "thread" && thread.cwd && fs.existsSync(thread.cwd))
+      ? thread.cwd
+      : (state.config.workspace_dir && fs.existsSync(state.config.workspace_dir))
+        ? state.config.workspace_dir
+        : projectFilesDir(project.uuid);
+    fs.mkdirSync(runCwd, { recursive: true, mode: 0o700 });
+
+    const childEnv = { ...process.env };
+    for (const key of [
+      "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy",
+      "ANTHROPIC_AUTH_TOKEN", "CLAUDECODE",
+    ]) {
+      delete childEnv[key];
+    }
+    childEnv.ANTHROPIC_BASE_URL = `http://127.0.0.1:${port}`;
+    childEnv.ANTHROPIC_API_KEY = runtime.key;
+    childEnv.DISABLE_AUTOUPDATER = "1";
+    if (codeConfigDir) {
+      childEnv.CLAUDE_CONFIG_DIR = codeConfigDir;
+    }
+
+    const startedAt = nowIso();
+    const runState = {
+      proc: null,
+      aborted: false,
+      startedAt,
+      tools: new Map(),
+      partialText: "",
+      lastPartialAt: 0,
+      assistantText: "",
+      postedBodies: new Set(),
+      errorText: "",
+    };
+    activeRuns.set(sessionId, runState);
+    if (role === "thread") {
+      thread.lastError = null;
+      thread.lastActivityAt = startedAt;
+      persistState(project);
+      emitSse(chanId, "channel_message_updated", threadRootView(project, state, thread), { threadRootId: thread.id });
+    }
+    emitSse(chanId, "session_activity", {
+      session_id: sessionId,
+      thread_root_id: threadRootId,
+      working: true,
+      turn_started_at: startedAt,
+      at: startedAt,
+    }, { threadRootId });
+
+    const flushPartial = (force = false) => {
+      const now = Date.now();
+      if (!force && now - runState.lastPartialAt < PARTIAL_REPLY_THROTTLE_MS) return;
+      runState.lastPartialAt = now;
+      emitSse(chanId, "session_partial_reply", {
+        session_id: sessionId,
+        thread_root_id: threadRootId,
+        text: runState.partialText,
+        shown_at: nowIso(),
+        at: nowIso(),
+      }, { threadRootId });
+    };
+
+    const emitRecentTools = () => {
+      emitSse(chanId, "session_recent_tools", {
+        session_id: sessionId,
+        thread_root_id: threadRootId,
+        tools: [...runState.tools.values()].slice(-6),
+        at: nowIso(),
+      }, { threadRootId });
+    };
+
+    try {
+      await new Promise((resolve) => {
+        const proc = spawn(cliBin, args, {
+          cwd: runCwd,
+          env: childEnv,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        runState.proc = proc;
+
+        let stdoutBuf = "";
+        let stderrText = "";
+
+        const handleEvent = (ev) => {
+          if (!ev || typeof ev !== "object") return;
+          recordSessionEvent(sessionId, ev.type || "event", ev);
+
+          if (ev.type === "system" && ev.subtype === "init" && typeof ev.session_id === "string" && ev.session_id) {
+            if (role === "coordinator") state.coordinatorCliSessionId = ev.session_id;
+            else thread.cliSessionId = ev.session_id;
+            persistState(project);
+            return;
+          }
+
+          if (ev.type === "stream_event" && ev.event) {
+            const inner = ev.event;
+            if (inner.type === "content_block_delta" && inner.delta?.type === "text_delta" && inner.delta.text) {
+              runState.partialText += inner.delta.text;
+              flushPartial(false);
+            } else if (inner.type === "message_start") {
+              runState.partialText = "";
+            }
+            return;
+          }
+
+          if (ev.type === "assistant" && ev.message) {
+            const blocks = Array.isArray(ev.message.content) ? ev.message.content : [];
+            let textParts = "";
+            let toolsTouched = false;
+            for (const block of blocks) {
+              if (block?.type === "text" && typeof block.text === "string") {
+                textParts += block.text;
+              } else if (block?.type === "tool_use" && block.id && block.name) {
+                runState.tools.set(block.id, {
+                  id: block.id,
+                  name: block.name,
+                  input: isRecord(block.input) ? block.input : {},
+                  status: "running",
+                  started_at: nowIso(),
+                });
+                toolsTouched = true;
+              }
+            }
+            if (textParts.trim()) {
+              runState.assistantText = textParts.trim();
+              runState.partialText = runState.assistantText;
+              flushPartial(true);
+            }
+            if (toolsTouched) emitRecentTools();
+            return;
+          }
+
+          if (ev.type === "user" && ev.message) {
+            const blocks = Array.isArray(ev.message.content) ? ev.message.content : [];
+            let toolsTouched = false;
+            for (const block of blocks) {
+              if (block?.type === "tool_result" && block.tool_use_id) {
+                const entry = runState.tools.get(block.tool_use_id);
+                if (entry) {
+                  entry.status = block.is_error ? "error" : "completed";
+                  entry.ended_at = nowIso();
+                  toolsTouched = true;
+                }
+              }
+            }
+            if (toolsTouched) emitRecentTools();
+            return;
+          }
+
+          if (ev.type === "result") {
+            if (typeof ev.session_id === "string" && ev.session_id) {
+              if (role === "coordinator") state.coordinatorCliSessionId = ev.session_id;
+              else thread.cliSessionId = ev.session_id;
+            }
+            if (typeof ev.result === "string" && ev.result.trim()) {
+              runState.assistantText = ev.result.trim();
+            }
+            if (ev.is_error) {
+              runState.errorText = typeof ev.result === "string" && ev.result.trim()
+                ? ev.result.trim()
+                : "Claude Code turn failed";
+            }
+          }
+        };
+
+        proc.stdout.on("data", (chunk) => {
+          stdoutBuf += chunk.toString("utf8");
+          let nl;
+          while ((nl = stdoutBuf.indexOf("\n")) !== -1) {
+            const line = stdoutBuf.slice(0, nl).trim();
+            stdoutBuf = stdoutBuf.slice(nl + 1);
+            if (!line) continue;
+            try { handleEvent(JSON.parse(line)); } catch {}
+          }
+        });
+        proc.stderr.on("data", (chunk) => {
+          if (stderrText.length < 8192) stderrText += chunk.toString("utf8");
+        });
+        proc.on("error", (error) => {
+          runState.errorText = `Failed to launch Claude Code CLI (${cliBin}): ${error.message}`;
+          resolve();
+        });
+        proc.on("close", (code) => {
+          if (stdoutBuf.trim()) {
+            try { handleEvent(JSON.parse(stdoutBuf.trim())); } catch {}
+          }
+          if (!runState.aborted && code !== 0 && !runState.errorText && !runState.assistantText) {
+            runState.errorText = stderrText.trim() || `Claude Code exited with code ${code}`;
+          }
+          resolve();
+        });
+      });
+    } finally {
+      cleanupTempMcpConfig(mcpConfigPath);
+      activeRuns.delete(sessionId);
+      // 取消此会话上仍在等待的权限卡片
+      for (const [reqId, waiter] of pendingPermissions.entries()) {
+        if (waiter.session_id === sessionId) {
+          clearTimeout(waiter.timer);
+          pendingPermissions.delete(reqId);
+          waiter.resolve({ behavior: "deny", message: "Session turn ended" });
+        }
+      }
+    }
+
+    const finishedAt = nowIso();
+    const finalText = runState.assistantText || (runState.aborted ? "" : runState.errorText);
+
+    if (finalText && !runState.postedBodies.has(finalText)) {
+      const msgId = makeId("cmsg");
+      const msgRow = {
+        id: msgId,
+        channel_id: chanId,
+        thread_root_id: role === "coordinator" ? msgId : thread.id,
+        in_timeline: role === "coordinator",
+        created_at: finishedAt,
+        author_session_id: sessionId,
+        ...(runState.errorText && !runState.assistantText
+          ? { server_notice: true, body: JSON.stringify({ kind: "error", text: runState.errorText }) }
+          : { body: finalText }),
+      };
+      if (role === "coordinator") {
+        state.messages.push(msgRow);
+      } else {
+        thread.messages.push(msgRow);
+        thread.lastActivityAt = finishedAt;
+        thread.preview = summarizePreview(finalText);
+        if (runState.errorText && !runState.assistantText) thread.lastError = runState.errorText;
+      }
+      project.updated_at = finishedAt;
+      persistState(project);
+      changed();
+      emitSse(chanId, "channel_message", msgRow, { threadRootId });
+    } else if (role === "thread") {
+      thread.lastActivityAt = finishedAt;
+      if (runState.errorText && !runState.assistantText) thread.lastError = runState.errorText;
+      persistState(project);
+    }
+
+    emitSse(chanId, "session_recent_tools", {
+      session_id: sessionId,
+      thread_root_id: threadRootId,
+      tools: [],
+      at: finishedAt,
+    }, { threadRootId });
+    emitSse(chanId, "session_activity", {
+      session_id: sessionId,
+      thread_root_id: threadRootId,
+      working: false,
+      at: finishedAt,
+    }, { threadRootId });
+
+    if (role === "thread") {
+      emitSse(chanId, "channel_message_updated", threadRootView(project, state, thread), { threadRootId: thread.id });
+    }
+    if (typeof onComplete === "function" && !runState.aborted) {
+      try {
+        await onComplete({ text: finalText, error: runState.errorText || null });
+      } catch {}
+    }
+  }
+
+  function interruptSession(sessionId) {
+    const active = activeRuns.get(sessionId);
+    if (!active) return false;
+    active.aborted = true;
+    try {
+      active.proc?.kill("SIGTERM");
+      setTimeout(() => {
+        try {
+          if (active.proc && active.proc.exitCode === null) active.proc.kill("SIGKILL");
+        } catch {}
+      }, 2500).unref?.();
+    } catch {}
+    return true;
+  }
+
+  // ── 线程创建与主频道回传 ───────────────────────────────────
+  function createWorkerThread(project, state, {
+    title,
+    prompt,
+    cwd = "",
+    worktree = false,
+    model = null,
+    effortLevel = null,
+    createdByAccount = false,
+    openingBody = "",
+  }) {
+    const chanId = channelIdForUuid(project.uuid);
+    const threadId = makeId("cmsg");
+    const sessionId = makeId("cse");
+    const createdAt = nowIso();
+
+    let resolvedCwd = cwd && fs.existsSync(cwd) ? path.resolve(cwd) : (state.config.workspace_dir || "");
+    let worktreeMeta = null;
+    if ((worktree || state.config.use_worktree) && resolvedCwd) {
+      worktreeMeta = createManagedWorktree(project, threadId, resolvedCwd);
+      if (worktreeMeta) resolvedCwd = worktreeMeta.cwd;
+    }
+
+    const thread = {
+      id: threadId,
+      sessionId,
+      cliSessionId: null,
+      title: String(title || "Thread").trim().slice(0, 200) || "Thread",
+      openingBody: String(openingBody || prompt || title || "").trim(),
+      createdAt,
+      lastActivityAt: createdAt,
+      createdByAccount,
+      cwd: resolvedCwd,
+      worktreeManaged: Boolean(worktreeMeta),
+      worktreeRepoRoot: worktreeMeta?.repoRoot || null,
+      worktreeBranch: worktreeMeta?.branch || null,
+      model: model || null,
+      effortLevel: effortLevel || null,
+      preview: "",
+      resolvedAt: null,
+      remindAt: null,
+      lastError: null,
+      messages: [],
+    };
+
+    // 线程首条用户/委派消息
+    if (prompt) {
+      const firstMsgId = makeId("cmsg");
+      thread.messages.push({
+        id: firstMsgId,
+        channel_id: chanId,
+        thread_root_id: threadId,
+        in_timeline: false,
+        created_at: createdAt,
+        ...(createdByAccount
+          ? { author_account_id: account.uuid, body: prompt }
+          : {
+              author_session_id: state.coordinatorSessionId,
+              server_notice: true,
+              body: JSON.stringify({
+                text: prompt,
+                kind: "activity",
+                tool: "send_message",
+                content: prompt,
+                direction: "received",
+              }),
+            }),
+      });
+    }
+
+    state.threads[threadId] = thread;
+
+    // 主频道写入 thread_started 卡片通知
+    const startedId = makeId("cmsg");
+    const startedRow = {
+      id: startedId,
+      channel_id: chanId,
+      thread_root_id: startedId,
+      in_timeline: true,
+      created_at: createdAt,
+      author_session_id: state.coordinatorSessionId,
+      server_notice: true,
+      body: JSON.stringify({
+        text: "",
+        kind: "thread_started",
+        thread_root_id: threadId,
+        session_id: sessionId,
+        title: thread.title,
+      }),
+    };
+    state.messages.push(startedRow);
+    project.updated_at = createdAt;
+    persistState(project);
+    changed();
+
+    emitSse(chanId, "thread_session_bound", {
+      thread_root_id: threadId,
+      session: { id: sessionId, status: "active", title: thread.title },
+      thread_own_session_id: sessionId,
+      thread_own_session_at: createdAt,
+    });
+    emitSse(chanId, "channel_message", startedRow);
+    emitSse(chanId, "channel_message_updated", threadRootView(project, state, thread), { threadRootId: threadId });
+
+    if (prompt) {
+      void scheduleSessionTurn(project, state, "thread", thread, prompt, {
+        onComplete: ({ text, error }) => {
+          if (closed || !projects.has(project.uuid)) return;
+          const summary = summarizePreview(text || error || "");
+          if (!summary) return;
+          const reportId = makeId("cmsg");
+          const reportRow = {
+            id: reportId,
+            channel_id: chanId,
+            thread_root_id: reportId,
+            in_timeline: true,
+            created_at: nowIso(),
+            author_session_id: state.coordinatorSessionId,
+            body: `**Thread "${thread.title}" completed:** ${summary}`,
+          };
+          state.messages.push(reportRow);
+          persistState(project);
+          emitSse(chanId, "channel_message", reportRow);
+        },
+      });
+    }
+
+    return thread;
+  }
+
+  // ── 决策卡片创建与选择（Phase 2） ───────────────────────────
+  function createDecisionCard(project, state, { sessionId, threadRootId, question, context, options }) {
+    const chanId = channelIdForUuid(project.uuid);
+    const normalizedOptions = (Array.isArray(options) ? options : [])
+      .slice(0, 6)
+      .map((opt) => ({
+        label: String(opt?.label || "").trim().slice(0, 200),
+        ...(typeof opt?.description === "string" && opt.description.trim() ? { description: opt.description.trim() } : {}),
+        ...(Array.isArray(opt?.pros) && opt.pros.length ? { pros: opt.pros.map(String) } : {}),
+        ...(Array.isArray(opt?.cons) && opt.cons.length ? { cons: opt.cons.map(String) } : {}),
+        ...(opt?.recommended === true ? { recommended: true } : {}),
+      }))
+      .filter((opt) => opt.label);
+    if (!question || normalizedOptions.length < 2) {
+      return { error: "Decision requires a question and at least 2 options" };
+    }
+    const decId = makeId("cmsg");
+    const createdAt = nowIso();
+    const cardPayload = {
+      kind: "activity",
+      tool: "ask_decision",
+      text: String(question),
+      decision: {
+        version: 1,
+        question: String(question),
+        ...(context ? { context: String(context) } : {}),
+        options: normalizedOptions,
+      },
+    };
+    const msgRow = {
+      id: decId,
+      channel_id: chanId,
+      thread_root_id: threadRootId || decId,
+      in_timeline: !threadRootId,
+      created_at: createdAt,
+      author_session_id: sessionId,
+      server_notice: true,
+      body: JSON.stringify(cardPayload),
+      card_state: { status: "open", option_index: null },
+    };
+    state.decisions[decId] = {
+      id: decId,
+      session_id: sessionId,
+      thread_root_id: threadRootId || null,
+      card: cardPayload.decision,
+      created_at: createdAt,
+      answer: null,
+      withdrawn: null,
+    };
+    if (threadRootId && state.threads[threadRootId]) {
+      state.threads[threadRootId].messages.push(msgRow);
+      state.threads[threadRootId].lastActivityAt = createdAt;
+    } else {
+      state.messages.push(msgRow);
+    }
+    persistState(project);
+    emitSse(chanId, "channel_message", msgRow, { threadRootId });
+    if (threadRootId && state.threads[threadRootId]) {
+      emitSse(chanId, "channel_message_updated", threadRootView(project, state, state.threads[threadRootId]), { threadRootId });
+    }
+    return { decision_id: decId, message: msgRow };
+  }
+
+  function resolveDecision(project, state, decId, { optionIndex, by = "person", withdraw = false }) {
+    const dec = state.decisions[decId];
+    if (!dec) return { error: "not_decision_card", status: 404 };
+    if (!withdraw) {
+      if (typeof optionIndex !== "number" || !Number.isInteger(optionIndex) || !dec.card.options[optionIndex]) {
+        return { error: "invalid_option_index", status: 400 };
+      }
+      if (dec.answer) {
+        return {
+          already_decided: true,
+          option_index: dec.answer.option,
+          decision: dec,
+        };
+      }
+      dec.answer = { option: optionIndex, by, at: nowIso() };
+    } else {
+      dec.withdrawn = { at: nowIso() };
+    }
+
+    const chanId = channelIdForUuid(project.uuid);
+    const thread = dec.thread_root_id ? state.threads[dec.thread_root_id] : null;
+    const targetList = thread ? thread.messages : state.messages;
+    const cardMsg = targetList.find((m) => m.id === decId);
+    if (cardMsg) {
+      cardMsg.card_state = withdraw
+        ? { status: "withdrawn", option_index: null }
+        : { status: "answered", option_index: optionIndex, chosen_by: by === "person" ? account.uuid : "session" };
+      emitSse(chanId, "channel_message_updated", cardMsg, { threadRootId: dec.thread_root_id });
+    }
+
+    const actId = makeId("cmsg");
+    const actBody = withdraw
+      ? { kind: "activity", tool: "decide", decision_id: decId, text: "Withdrew the card", closed_by: "session", close: "withdrawn" }
+      : by === "person"
+        ? { kind: "activity", tool: "decide", decision_id: decId, text: "Chose an option", option_index: optionIndex, chosen_by: account.uuid }
+        : { kind: "activity", tool: "decide", decision_id: decId, text: "Closed the card: answered in the conversation", option_index: optionIndex, closed_by: "session", close: "answered" };
+    const actMsg = {
+      id: actId,
+      channel_id: chanId,
+      thread_root_id: dec.thread_root_id || actId,
+      in_timeline: !dec.thread_root_id,
+      created_at: nowIso(),
+      author_session_id: dec.session_id,
+      server_notice: true,
+      body: JSON.stringify(actBody),
+    };
+    targetList.push(actMsg);
+    persistState(project);
+    emitSse(chanId, "channel_message", actMsg, { threadRootId: dec.thread_root_id });
+    if (thread) {
+      emitSse(chanId, "channel_message_updated", threadRootView(project, state, thread), { threadRootId: thread.id });
+    }
+
+    // 用户点击选项后，自动把选择结果续传给对应的 Coordinator 或 Thread 会话
+    if (by === "person" && !withdraw) {
+      const chosen = dec.card.options[optionIndex];
+      const letter = String.fromCharCode(65 + optionIndex);
+      const followUp = `<system-reminder>\nThe user answered your decision card ${decId} in the app by pressing option ${letter} ("${chosen.label}") for question "${dec.card.question}". Continue accordingly.\n</system-reminder>`;
+      if (thread) {
+        void scheduleSessionTurn(project, state, "thread", thread, followUp);
+      } else {
+        void scheduleSessionTurn(project, state, "coordinator", null, followUp);
+      }
+    }
+
+    return {
+      already_decided: false,
+      option_index: withdraw ? null : optionIndex,
+      message: actMsg,
+      decision: dec,
+    };
+  }
+
+  // ── 定时 Routine 调度器（Phase 2） ─────────────────────────
+  const routineTimer = setInterval(() => {
+    if (closed || !triggers.length) return;
+    const now = new Date();
+    const minuteKey = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}-${now.getHours()}-${now.getMinutes()}`;
+    let dirty = false;
+    for (const trig of triggers) {
+      if (!trig.enabled) continue;
+      const project = resolveProjectByKey(projects, trig.hearth_channel_id);
+      if (!project) continue;
+      const state = ensureProjectState(project);
+      if (state.pausedAt) continue;
+
+      let shouldFire = false;
+      if (trig.run_once_at) {
+        if (!trig.last_fired_at && Date.parse(trig.run_once_at) <= now.getTime()) {
+          shouldFire = true;
+          trig.enabled = false;
+          trig.ended_reason = "run_once_fired";
+        }
+      } else if (trig.cron_expression && trig._lastMinuteKey !== minuteKey && cronMatchesDate(trig.cron_expression, now)) {
+        shouldFire = true;
+        trig._lastMinuteKey = minuteKey;
+      }
+
+      if (shouldFire) {
+        trig.last_fired_at = now.toISOString();
+        trig.updated_at = trig.last_fired_at;
+        dirty = true;
+        const prompt = trig.prompt || trig.job_config?.ccr?.events?.[0]?.data?.message?.content || "";
+        if (prompt) {
+          void scheduleSessionTurn(project, state, "coordinator", null, `[Scheduled Routine: ${trig.name}]\n${prompt}`);
+        }
+      }
+    }
+    if (dirty) saveTriggers();
+  }, ROUTINE_POLL_MS);
+  routineTimer.unref?.();
+
+  // ── Hearthbot 内部回环 IPC 处理（仅限子进程 MCP 调用） ────────
+  function verifyIpcToken(req) {
+    if (req.headers.origin !== undefined) return false;
+    const auth = typeof req.headers.authorization === "string" ? req.headers.authorization : "";
+    if (!auth.startsWith("Bearer ")) return false;
+    const supplied = Buffer.from(auth.slice(7));
+    const expected = Buffer.from(ipcToken);
+    return supplied.length === expected.length && crypto.timingSafeEqual(supplied, expected);
+  }
+
+  function handleHearthbotIpc(req, res, url) {
+    if (!url.pathname.startsWith("/__claude_local/hearthbot/")) return false;
+    if (req.method !== "POST") return json(res, { error: "Method not allowed" }, 405), true;
+    if (!verifyIpcToken(req)) return json(res, { error: "Unauthorized" }, 403), true;
+
+    const action = decodeURIComponent(url.pathname.slice("/__claude_local/hearthbot/".length));
+    readBody(req, async (raw) => {
+      try {
+        const body = decodeJsonBody(req, raw);
+        const args = isRecord(body.arguments) ? body.arguments : {};
+        const project = resolveProjectByKey(projects, body.channel_id);
+        if (!project) return json(res, { error: "Project not found" }, 404);
+        const state = ensureProjectState(project);
+        const chanId = channelIdForUuid(project.uuid);
+        const callerSessionId = String(body.session_id || state.coordinatorSessionId);
+        const callerThreadId = body.thread_root_id ? String(body.thread_root_id) : null;
+
+        if (action === "start_thread") {
+          const title = String(args.title || "").trim();
+          const prompt = String(args.prompt || "").trim();
+          if (!title || !prompt) return json(res, { error: "title and prompt are required" }, 400);
+          const thread = createWorkerThread(project, state, {
+            title,
+            prompt,
+            cwd: typeof args.cwd === "string" ? args.cwd : "",
+            worktree: args.worktree === true,
+            model: typeof args.model === "string" ? args.model : null,
+            effortLevel: typeof args.effort_level === "string" ? args.effort_level : null,
+            createdByAccount: false,
+          });
+          return json(res, {
+            ok: true,
+            thread_id: thread.id,
+            session_id: thread.sessionId,
+            title: thread.title,
+            cwd: thread.cwd || null,
+            worktree_branch: thread.worktreeBranch || null,
+          });
+        }
+
+        if (action === "message_thread") {
+          const ref = String(args.thread_id || "").trim();
+          const text = String(args.message || "").trim();
+          const thread = state.threads[ref] || Object.values(state.threads).find((t) => t.sessionId === ref);
+          if (!thread) return json(res, { error: "Thread not found" }, 404);
+          if (!text) return json(res, { error: "message is required" }, 400);
+          const msgId = makeId("cmsg");
+          const msgRow = {
+            id: msgId,
+            channel_id: chanId,
+            thread_root_id: thread.id,
+            in_timeline: false,
+            created_at: nowIso(),
+            author_session_id: callerSessionId,
+            server_notice: true,
+            body: JSON.stringify({
+              text,
+              kind: "activity",
+              tool: "send_message",
+              content: text,
+              direction: "received",
+            }),
+          };
+          thread.messages.push(msgRow);
+          thread.lastActivityAt = msgRow.created_at;
+          persistState(project);
+          emitSse(chanId, "channel_message", msgRow, { threadRootId: thread.id });
+          void scheduleSessionTurn(project, state, "thread", thread, text);
+          return json(res, { ok: true, thread_id: thread.id, message_id: msgId });
+        }
+
+        if (action === "list_threads") {
+          const includeResolved = args.include_resolved !== false;
+          const items = Object.values(state.threads)
+            .filter((t) => includeResolved || !t.resolvedAt)
+            .sort((a, b) => String(b.lastActivityAt).localeCompare(String(a.lastActivityAt)))
+            .map((t) => ({
+              thread_id: t.id,
+              session_id: t.sessionId,
+              title: t.title,
+              status: t.resolvedAt ? "resolved" : activeRuns.has(t.sessionId) ? "working" : "idle",
+              preview: t.preview || "",
+              reply_count: t.messages.length,
+              cwd: t.cwd || null,
+              worktree_branch: t.worktreeBranch || null,
+              resolved_at: t.resolvedAt || null,
+            }));
+          return json(res, { threads: items });
+        }
+
+        if (action === "read_thread") {
+          const ref = String(args.thread_id || "").trim();
+          const thread = state.threads[ref] || Object.values(state.threads).find((t) => t.sessionId === ref);
+          if (!thread) return json(res, { error: "Thread not found" }, 404);
+          const limit = Math.min(Math.max(Number(args.limit) || 20, 1), 100);
+          return json(res, {
+            thread_id: thread.id,
+            title: thread.title,
+            status: thread.resolvedAt ? "resolved" : activeRuns.has(thread.sessionId) ? "working" : "idle",
+            messages: thread.messages.slice(-limit),
+          });
+        }
+
+        if (action === "rename_thread") {
+          const ref = String(args.thread_id || "").trim();
+          const title = String(args.title || "").trim().slice(0, 200);
+          const thread = state.threads[ref] || Object.values(state.threads).find((t) => t.sessionId === ref);
+          if (!thread || !title) return json(res, { error: "Thread or title invalid" }, 400);
+          thread.title = title;
+          persistState(project);
+          emitSse(chanId, "channel_message_updated", threadRootView(project, state, thread), { threadRootId: thread.id });
+          return json(res, { ok: true, thread_id: thread.id, title });
+        }
+
+        if (action === "set_thread_resolved") {
+          const ref = String(args.thread_id || "").trim();
+          const thread = state.threads[ref] || Object.values(state.threads).find((t) => t.sessionId === ref);
+          if (!thread) return json(res, { error: "Thread not found" }, 404);
+          thread.resolvedAt = args.resolved === false ? null : nowIso();
+          persistState(project);
+          emitSse(chanId, "thread_resolved", {
+            thread_root_id: thread.id,
+            resolved_at: thread.resolvedAt,
+          });
+          emitSse(chanId, "channel_message_updated", threadRootView(project, state, thread), { threadRootId: thread.id });
+          return json(res, { ok: true, thread_id: thread.id, resolved_at: thread.resolvedAt });
+        }
+
+        if (action === "post_message") {
+          const text = String(args.body || "").trim();
+          if (!text) return json(res, { error: "body is required" }, 400);
+          const targetThreadId = args.thread_id ? String(args.thread_id) : callerThreadId;
+          const targetThread = targetThreadId ? state.threads[targetThreadId] : null;
+          const msgId = makeId("cmsg");
+          const msgRow = {
+            id: msgId,
+            channel_id: chanId,
+            thread_root_id: targetThread ? targetThread.id : msgId,
+            in_timeline: !targetThread,
+            created_at: nowIso(),
+            author_session_id: callerSessionId,
+            body: text,
+          };
+          if (targetThread) {
+            targetThread.messages.push(msgRow);
+            targetThread.lastActivityAt = msgRow.created_at;
+            targetThread.preview = summarizePreview(text);
+          } else {
+            state.messages.push(msgRow);
+          }
+          const run = activeRuns.get(callerSessionId);
+          run?.postedBodies.add(text);
+          persistState(project);
+          emitSse(chanId, "channel_message", msgRow, { threadRootId: targetThread?.id || null });
+          return json(res, { ok: true, message_id: msgId });
+        }
+
+        if (action === "read_memory") {
+          if (args.path) {
+            const item = readMemoryFile(project.uuid, String(args.path));
+            if (!item) return json(res, { error: "Memory file not found" }, 404);
+            return json(res, item);
+          }
+          return json(res, { files: listMemoryFiles(project.uuid).map(({ relPath, ...rest }) => rest) });
+        }
+
+        if (action === "update_memory") {
+          const result = writeMemoryFile(project.uuid, args.path || "MEMORY.md", args.content, {
+            mode: args.mode === "append" ? "append" : "replace",
+          });
+          if (result.error) return json(res, { error: result.error }, result.status || 400);
+          return json(res, { ok: true, memory: result.item });
+        }
+
+        if (action === "ask_decision") {
+          const result = createDecisionCard(project, state, {
+            sessionId: callerSessionId,
+            threadRootId: callerThreadId,
+            question: args.question,
+            context: args.context,
+            options: args.options,
+          });
+          if (result.error) return json(res, { error: result.error }, 400);
+          return json(res, { ok: true, decision_id: result.decision_id });
+        }
+
+        if (action === "close_decision") {
+          const decId = String(args.decision_id || "").trim();
+          const result = resolveDecision(project, state, decId, {
+            optionIndex: typeof args.option_index === "number" ? args.option_index : undefined,
+            by: "session",
+            withdraw: args.withdraw === true || typeof args.option_index !== "number",
+          });
+          if (result.error) return json(res, { error: result.error }, result.status || 400);
+          return json(res, { ok: true, decision_id: decId });
+        }
+
+        if (action === "approve_tool") {
+          const toolName = String(args.tool_name || "");
+          const input = isRecord(args.input) ? args.input : {};
+          const mode = state.config.permission_mode || "auto";
+          const alwaysSet = sessionAlwaysAllow.get(callerSessionId);
+          const autoApproved =
+            toolName.startsWith("mcp__hearthbot__") ||
+            READ_ONLY_TOOLS.has(toolName) ||
+            mode === "bypassPermissions" ||
+            alwaysSet?.has(toolName) ||
+            ((mode === "auto" || mode === "acceptEdits") && EDIT_TOOLS.has(toolName));
+
+          if (autoApproved) {
+            return json(res, { behavior: "allow", updatedInput: input });
+          }
+
+          const requestId = makeId("perm");
+          const decisionPromise = new Promise((resolve) => {
+            const timer = setTimeout(() => {
+              pendingPermissions.delete(requestId);
+              emitSse(chanId, "session_requires_action", {
+                session_id: callerSessionId,
+                thread_root_id: callerThreadId,
+                pending_actions: pendingActionsForSession(callerSessionId),
+                at: nowIso(),
+              }, { threadRootId: callerThreadId });
+              resolve({ behavior: "deny", message: "Permission prompt timed out" });
+            }, PERMISSION_WAIT_TIMEOUT_MS);
+            timer.unref?.();
+            pendingPermissions.set(requestId, {
+              request_id: requestId,
+              tool_use_id: typeof args.tool_use_id === "string" ? args.tool_use_id : requestId,
+              session_id: callerSessionId,
+              channel_id: chanId,
+              thread_root_id: callerThreadId,
+              tool_name: toolName,
+              input,
+              description: typeof args.description === "string" ? args.description : `Allow ${toolName}`,
+              resolve,
+              timer,
+            });
+          });
+
+          emitSse(chanId, "session_requires_action", {
+            session_id: callerSessionId,
+            thread_root_id: callerThreadId,
+            pending_actions: pendingActionsForSession(callerSessionId),
+            at: nowIso(),
+          }, { threadRootId: callerThreadId });
+          if (callerThreadId && state.threads[callerThreadId]) {
+            emitSse(chanId, "channel_message_updated", threadRootView(project, state, state.threads[callerThreadId]), {
+              threadRootId: callerThreadId,
+            });
+          }
+
+          const verdict = await decisionPromise;
+          return json(res, verdict);
+        }
+
+        return json(res, { error: `Unknown hearthbot action: ${action}` }, 404);
+      } catch (error) {
+        return json(res, { error: error?.message || "Internal error" }, 500);
+      }
+    });
+    return true;
+  }
+
+  // ── 错误信封辅助（与官方前端解析器一致） ─────────────────────
+  function channelNotFound(res) {
+    return json(res, {
+      type: "error",
+      error: {
+        type: "not_found_error",
+        reason: "not_found",
+        resource_type: "channel",
+        message: "Project not found",
+      },
+    }, 404);
+  }
+
+  function invalidReason(res, status, reason, message = reason) {
+    return json(res, {
+      type: "error",
+      error: { type: "invalid_request_error", reason, message },
+    }, status);
+  }
+
+  // ── 主 HTTP / SSE 路由分发 ─────────────────────────────────
+  function handleRequest(req, res, url, p) {
+    const method = req.method;
+
+    // 1. 项目默认模型配置：/v1/code/channel_model_defaults
+    if (p === "/v1/code/channel_model_defaults") {
+      if (method === "GET") return json(res, { defaults: { ...modelDefaults } }), true;
+      if (method === "PUT" || method === "PATCH") {
+        readBody(req, (raw) => {
+          const body = decodeJsonBody(req, raw);
+          const next = isRecord(body.defaults) ? body.defaults : body;
+          for (const k of ["channel_session_model", "default_model", "default_effort_level"]) {
+            if (Object.hasOwn(next, k)) {
+              modelDefaults[k] = typeof next[k] === "string" && next[k].trim() ? next[k].trim() : null;
+            }
+          }
+          saveDefaults();
+          json(res, { defaults: { ...modelDefaults } });
+        });
+        return true;
+      }
+    }
+
+    // 2. 全局通知与全局频道 SSE：/v1/code/notifications、/v1/code/channels/stream
+    if (p === "/v1/code/notifications" && method === "GET") {
+      return json(res, { data: [], notifications: [], has_more: false, next_cursor: null }), true;
+    }
+
+    if (p === "/v1/code/channels/stream" && method === "GET") {
+      res.writeHead(200, {
+        "content-type": "text/event-stream",
+        "cache-control": "no-store",
+        connection: "keep-alive",
+      });
+      res.write(`event: caught_up\ndata: {}\n\n`);
+      const client = {
+        res,
+        channelId: null,
+        threadId: null,
+        globalStream: true,
+        keepalive: setInterval(() => {
+          try { res.write(":keepalive\n\n"); } catch { removeSseClient(client); }
+        }, SSE_KEEPALIVE_MS),
+      };
+      client.keepalive.unref?.();
+      sseClients.add(client);
+      req.on("close", () => removeSseClient(client));
+      return true;
+    }
+
+    // 3. 线程导入检查：/v1/code/channels/thread_import_check
+    if (p === "/v1/code/channels/thread_import_check") {
+      return json(res, { importable: false, supported: false, results: [] }), true;
+    }
+
+    // 4. 定时 Routine（全局 /v1/code/triggers*）
+    const triggerMatch = /^\/v1\/code\/triggers(?:\/([^/]+))?$/.exec(p);
+    if (triggerMatch) {
+      const tid = triggerMatch[1] ? decodeURIComponent(triggerMatch[1]) : null;
+      if (!tid && method === "GET") {
+        return json(res, { data: triggers.map(({ _lastMinuteKey, ...t }) => t), has_more: false }), true;
+      }
+      if (!tid && method === "POST") {
+        readBody(req, (raw) => {
+          const body = decodeJsonBody(req, raw);
+          const chanId = channelIdForUuid(body.hearth_channel_id || body.channel_id || "");
+          const project = resolveProjectByKey(projects, chanId);
+          if (!project) return channelNotFound(res);
+          const created = {
+            id: makeId("trig"),
+            name: String(body.name || "Scheduled task").trim().slice(0, 120),
+            enabled: body.enabled !== false,
+            hearth_channel_id: channelIdForUuid(project.uuid),
+            created_at: nowIso(),
+            updated_at: nowIso(),
+            last_fired_at: null,
+            cron_expression: typeof body.cron_expression === "string" ? body.cron_expression : undefined,
+            run_once_at: typeof body.run_once_at === "string" ? body.run_once_at : undefined,
+            prompt: typeof body.prompt === "string"
+              ? body.prompt
+              : (body.job_config?.ccr?.events?.[0]?.data?.message?.content || ""),
+            job_config: isRecord(body.job_config) ? body.job_config : undefined,
+          };
+          triggers.push(created);
+          saveTriggers();
+          json(res, { trigger: created }, 201);
+        });
+        return true;
+      }
+      if (tid && (method === "PATCH" || method === "PUT")) {
+        readBody(req, (raw) => {
+          const body = decodeJsonBody(req, raw);
+          const hit = triggers.find((t) => t.id === tid);
+          if (!hit) return json(res, { error: "Trigger not found" }, 404);
+          if (typeof body.enabled === "boolean") hit.enabled = body.enabled;
+          if (typeof body.name === "string" && body.name.trim()) hit.name = body.name.trim().slice(0, 120);
+          if (typeof body.cron_expression === "string") hit.cron_expression = body.cron_expression;
+          if (typeof body.prompt === "string") hit.prompt = body.prompt;
+          hit.updated_at = nowIso();
+          saveTriggers();
+          const { _lastMinuteKey, ...clean } = hit;
+          json(res, { trigger: clean });
+        });
+        return true;
+      }
+      if (tid && method === "DELETE") {
+        const before = triggers.length;
+        triggers = triggers.filter((t) => t.id !== tid);
+        if (triggers.length === before) return json(res, { error: "Trigger not found" }, 404), true;
+        saveTriggers();
+        return json(res, { ok: true }), true;
+      }
+    }
+
+    // 5. Filestore 暂存上传：/v1/filestore/fs/(create|remove)File
+    if (p === "/v1/filestore/fs/createFile" || p === "/v1/filestore/fs/removeFile") {
+      if (method !== "POST") return json(res, { error: "Method not allowed" }, 405), true;
+      const fetchSite = typeof req.headers?.["sec-fetch-site"] === "string"
+        ? req.headers["sec-fetch-site"].trim().toLowerCase()
+        : "";
+      const origin = typeof req.headers?.origin === "string" ? req.headers.origin.trim().toLowerCase() : "";
+      const allowedOrigins = new Set(["https://claude.ai", "https://www.claude.ai", "https://claude.com", "https://www.claude.com"]);
+      if (fetchSite === "cross-site" || (origin && !allowedOrigins.has(origin))) {
+        return json(res, { error: "Forbidden origin" }, 403), true;
+      }
+      const auth = String(req.headers.authorization || "");
+      const m = /^Bearer\s+(chan_\w+)$/i.exec(auth);
+      const project = m ? resolveProjectByKey(projects, m[1]) : null;
+      if (!project) return channelNotFound(res), true;
+      readBody(req, (raw) => {
+        if (p.endsWith("/removeFile")) {
+          const body = decodeJsonBody(req, raw);
+          const staged = sanitizeRelativePath(body.path);
+          if (staged) {
+            const full = path.resolve(projectStagedDir(project.uuid), staged);
+            if (full.startsWith(path.resolve(projectStagedDir(project.uuid)) + path.sep)) {
+              fs.rmSync(full, { force: true });
+            }
+          }
+          return json(res, {});
+        }
+        const { params, filename, data } = parseMultipartUpload(req, raw);
+        if (data.length > MAX_PROJECT_FILE_BYTES) {
+          return invalidReason(res, 413, "file_too_large", "File exceeds 16 MiB limit");
+        }
+        const stagedPath = sanitizeRelativePath(params?.path || `${crypto.randomUUID()}-${path.basename(filename)}`);
+        if (!stagedPath) return invalidReason(res, 400, "invalid_path");
+        const dir = projectStagedDir(project.uuid);
+        fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+        const full = path.resolve(dir, stagedPath);
+        if (!full.startsWith(path.resolve(dir) + path.sep)) return invalidReason(res, 400, "invalid_path");
+        fs.mkdirSync(path.dirname(full), { recursive: true, mode: 0o700 });
+        fs.writeFileSync(full, data, { mode: 0o600 });
+        json(res, { ok: true, path: stagedPath, size_bytes: data.length });
+      });
+      return true;
+    }
+
+    // 6. 项目 Auto-Memory 独立路由：/v1/code/memory/channel/:chanId(/:memId)?
+    const memRoute = /^\/v1\/code\/memory\/channel\/([^/]+)(?:\/([^/]+))?$/.exec(p);
+    if (memRoute) {
+      let rawChan;
+      let memId = null;
+      try {
+        rawChan = decodeURIComponent(memRoute[1]);
+        if (memRoute[2]) memId = decodeURIComponent(memRoute[2]);
+      } catch {
+        return channelNotFound(res), true;
+      }
+      const project = resolveProjectByKey(projects, rawChan);
+      if (!project) return channelNotFound(res), true;
+      if (!memId) {
+        if (method === "GET") {
+          return json(res, { data: listMemoryFiles(project.uuid).map(({ relPath, ...rest }) => rest) }), true;
+        }
+        if (method === "POST") {
+          readBody(req, (raw) => {
+            const body = decodeJsonBody(req, raw);
+            const mustNotExist = body?.precondition?.type === "not_exists";
+            const out = writeMemoryFile(project.uuid, body.path || "MEMORY.md", body.content, { mustNotExist });
+            if (out.error) return json(res, { error: out.error }, out.status || 400);
+            json(res, out.item, 201);
+          });
+          return true;
+        }
+      } else {
+        if (method === "GET") {
+          const item = readMemoryFile(project.uuid, memId);
+          return item ? json(res, item) : json(res, { error: "Memory not found" }, 404), true;
+        }
+        if (method === "PUT" || method === "PATCH") {
+          readBody(req, (raw) => {
+            const body = decodeJsonBody(req, raw);
+            const existing = readMemoryFile(project.uuid, memId);
+            const targetPath = existing ? existing.path : (body.path || memId);
+            const out = writeMemoryFile(project.uuid, targetPath, body.content);
+            if (out.error) return json(res, { error: out.error }, out.status || 400);
+            json(res, out.item);
+          });
+          return true;
+        }
+        if (method === "DELETE") {
+          const deleted = deleteMemoryFile(project.uuid, memId);
+          return deleted ? json(res, { ok: true }) : json(res, { error: "Memory not found" }, 404), true;
+        }
+      }
+      return false;
+    }
+
+    // 7. Hearth 会话控制路由：/v1/code/sessions/(cse_|session_)*（仅拦截归属本地项目的会话）
+    const sessMatch = /^\/v1\/code\/sessions\/((?:cse|session)_[A-Za-z0-9_-]+)(\/.*)?$/.exec(p);
+    if (sessMatch) {
+      const sid = sessMatch[1];
+      const sSub = sessMatch[2] || "";
+      const owner = findSessionOwner(sid);
+      if (!owner) return false;
+      const { project, state, role, thread } = owner;
+      const chanId = channelIdForUuid(project.uuid);
+      const threadRootId = role === "thread" ? thread.id : null;
+
+      if (!sSub && method === "GET") {
+        return json(res, { session: sessionView(project, state, role, thread) }), true;
+      }
+      if (sSub === "/ping") {
+        return json(res, {}), true;
+      }
+      if (sSub === "/events" && method === "GET") {
+        const all = sessionEventLogs.get(sid) || [];
+        const exclude = new Set(url.searchParams.getAll("exclude_types"));
+        const desc = url.searchParams.get("sort_order") === "desc";
+        const cursor = Number(url.searchParams.get("cursor") ?? (desc ? Infinity : 0));
+        const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 500, 1), 1000);
+        const filtered = all.filter((ev) => !exclude.has(ev.event_type) && (desc ? ev.sequence_num < cursor : ev.sequence_num > cursor));
+        if (desc) filtered.reverse();
+        const page = filtered.slice(0, limit);
+        return json(res, {
+          data: page,
+          next_cursor: page.length < filtered.length ? String(page.at(-1)?.sequence_num) : null,
+          resume_cursor: String(all.length),
+        }), true;
+      }
+      if (sSub === "/events" && method === "POST") {
+        readBody(req, (raw) => {
+          const body = decodeJsonBody(req, raw);
+          const events = Array.isArray(body.events) ? body.events : [];
+          for (const entry of events) {
+            const payload = entry?.payload || entry;
+            if (!isRecord(payload)) continue;
+            if (payload.type === "control_request" && isRecord(payload.request)) {
+              const reqObj = payload.request;
+              if (reqObj.subtype === "interrupt") {
+                interruptSession(sid);
+              } else if (reqObj.subtype === "set_model" && typeof reqObj.model === "string" && reqObj.model.trim()) {
+                if (role === "coordinator") state.config.channel_session_model = reqObj.model.trim();
+                else thread.model = reqObj.model.trim();
+                persistState(project);
+                emitSse(chanId, "session_model", {
+                  session_id: sid,
+                  thread_root_id: threadRootId,
+                  model: reqObj.model.trim(),
+                }, { threadRootId });
+              } else if (reqObj.subtype === "apply_flag_settings" && reqObj.settings?.effortLevel) {
+                if (role === "coordinator") state.config.default_effort_level = String(reqObj.settings.effortLevel);
+                else thread.effortLevel = String(reqObj.settings.effortLevel);
+                persistState(project);
+              }
+            } else if (payload.type === "control_response" && isRecord(payload.response)) {
+              const { request_id: reqId, response: resp } = payload.response;
+              const waiter = reqId ? pendingPermissions.get(reqId) : null;
+              if (waiter && waiter.session_id === sid) {
+                clearTimeout(waiter.timer);
+                pendingPermissions.delete(reqId);
+                const allow = resp?.behavior === "allow";
+                if (allow && Array.isArray(resp.updatedPermissions) && resp.updatedPermissions.length) {
+                  let set = sessionAlwaysAllow.get(sid);
+                  if (!set) { set = new Set(); sessionAlwaysAllow.set(sid, set); }
+                  set.add(waiter.tool_name);
+                }
+                waiter.resolve(allow
+                  ? { behavior: "allow", updatedInput: isRecord(resp.updatedInput) ? resp.updatedInput : waiter.input }
+                  : { behavior: "deny", message: typeof resp?.message === "string" ? resp.message : "Denied by user" });
+                emitSse(chanId, "session_requires_action", {
+                  session_id: sid,
+                  thread_root_id: threadRootId,
+                  pending_actions: pendingActionsForSession(sid),
+                  at: nowIso(),
+                }, { threadRootId });
+                if (thread) {
+                  emitSse(chanId, "channel_message_updated", threadRootView(project, state, thread), { threadRootId: thread.id });
+                }
+              }
+            }
+          }
+          json(res, {
+            results: events.map((_, idx) => ({ event_id: `evt_${idx + 1}`, sequence_num: idx + 1 })),
+          });
+        });
+        return true;
+      }
+      return false;
+    }
+
+    // 8. 频道主路由：/v1/code/channels(/:id(/...))?
+    const match = /^\/v1\/code\/channels(?:\/([^/]+))?(\/.*)?$/.exec(p);
+    if (!match) return false;
+    let rawId = null;
+    if (match[1]) {
+      try { rawId = decodeURIComponent(match[1]); } catch { return channelNotFound(res), true; }
+    }
+    const sub = match[2] || "";
+
+    // 列表与创建
+    if (!rawId) {
+      if (method === "GET") {
+        const includeArchived = url.searchParams.get("include_archived") === "true";
+        const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 200, 1), 500);
+        const cursor = Math.max(Number(url.searchParams.get("cursor")) || 0, 0);
+        const all = [...projects.values()]
+          .filter((proj) => includeArchived || !proj.archived_at)
+          .map(channelView)
+          .sort((a, b) => String(b.last_activity_at).localeCompare(String(a.last_activity_at)));
+        const page = all.slice(cursor, cursor + limit);
+        const nextCursor = cursor + limit < all.length ? String(cursor + limit) : null;
+        return json(res, {
+          channels: page,
+          data: page,
+          items: page,
+          has_more: nextCursor !== null,
+          next_cursor: nextCursor,
+        }), true;
+      }
+      if (method === "POST") {
+        readBody(req, (raw) => {
+          const body = decodeJsonBody(req, raw);
+          const idempKey = String(body.client_request_id || req.headers["idempotency-key"] || "").trim();
+          if (idempKey) {
+            for (const proj of projects.values()) {
+              const st = ensureProjectState(proj);
+              if (st.idempotency[idempKey]) {
+                return json(res, { channel: channelView(proj), already_created: true }, 200);
+              }
+            }
+          }
+          const name = typeof body.name === "string" ? body.name.trim().slice(0, 1024) : "";
+          if (!name) {
+            return invalidReason(res, 400, "invalid_name", "Project name is required");
+          }
+          const at = nowIso();
+          const settings = {};
+          if (typeof body.icon === "string" && body.icon.length <= 64) settings.channel_icon = body.icon;
+          if (typeof body.color === "string" && body.color.length <= 64) settings.channel_color = body.color;
+          const project = {
+            uuid: crypto.randomUUID(),
+            name,
+            description: typeof body.topic === "string" ? body.topic.trim().slice(0, 4096)
+              : typeof body.description === "string" ? body.description.trim().slice(0, 4096) : "",
+            prompt_template: typeof body.system_prompt_addendum === "string"
+              ? body.system_prompt_addendum.slice(0, MAX_SYSTEM_PROMPT_BYTES) : "",
+            is_private: body.visibility !== "public",
+            is_starred: false,
+            type: null,
+            subtype: null,
+            created_at: at,
+            updated_at: at,
+            archived_at: null,
+            settings,
+            docs: [],
+            files: [],
+          };
+          projects.set(project.uuid, project);
+          const state = ensureProjectState(project);
+          if (typeof body.system_prompt_addendum === "string") {
+            state.config.system_prompt_addendum = body.system_prompt_addendum.slice(0, MAX_SYSTEM_PROMPT_BYTES);
+          }
+          if (typeof body.workspace_dir === "string" && body.workspace_dir.trim()) {
+            state.config.workspace_dir = body.workspace_dir.trim();
+          }
+          if (idempKey) state.idempotency[idempKey] = true;
+          persistState(project);
+          changed();
+          json(res, { channel: channelView(project) }, 201);
+        });
+        return true;
+      }
+      return false;
+    }
+
+    const project = resolveProjectByKey(projects, rawId);
+    if (!project) return channelNotFound(res), true;
+    const state = ensureProjectState(project);
+    const chanId = channelIdForUuid(project.uuid);
+
+    // 频道根资源 GET / PATCH / DELETE
+    if (!sub) {
+      if (method === "GET") {
+        const view = channelView(project);
+        return json(res, { ...view, channel: view }), true;
+      }
+      if (method === "PATCH" || method === "PUT") {
+        readBody(req, (raw) => {
+          const body = decodeJsonBody(req, raw);
+          if (body.name !== undefined) {
+            const name = typeof body.name === "string" ? body.name.trim().slice(0, 1024) : "";
+            if (!name) return invalidReason(res, 400, "invalid_name", "Project name is required");
+            project.name = name;
+          }
+          if (typeof body.topic === "string") project.description = body.topic.trim().slice(0, 4096);
+          else if (typeof body.description === "string") project.description = body.description.trim().slice(0, 4096);
+          if (typeof body.icon === "string" && body.icon.length <= 64) {
+            project.settings = { ...(project.settings || {}), channel_icon: body.icon };
+          }
+          if (typeof body.color === "string" && body.color.length <= 64) {
+            project.settings = { ...(project.settings || {}), channel_color: body.color };
+          }
+          if (typeof body.disabled === "boolean") {
+            state.pausedAt = body.disabled ? nowIso() : null;
+            if (body.disabled) {
+              interruptSession(state.coordinatorSessionId);
+              for (const t of Object.values(state.threads)) interruptSession(t.sessionId);
+            }
+          }
+          project.updated_at = nowIso();
+          persistState(project);
+          changed();
+          const view = channelView(project);
+          json(res, { ...view, channel: view });
+        });
+        return true;
+      }
+      if (method === "DELETE") {
+        interruptSession(state.coordinatorSessionId);
+        for (const t of Object.values(state.threads)) {
+          interruptSession(t.sessionId);
+          removeManagedWorktree(t);
+        }
+        triggers = triggers.filter((t) => t.hearth_channel_id !== chanId);
+        saveTriggers();
+        projectStates.delete(project.uuid);
+        try { fs.rmSync(projectDir(project.uuid), { recursive: true, force: true }); } catch {}
+        deleteProject(project.uuid);
+        res.writeHead(204, { "cache-control": "no-store" });
+        res.end();
+        return true;
+      }
+      return false;
+    }
+
+    // 归档 / 取消归档 / 加入 / 退出
+    if (sub === "/archive" || sub === "/unarchive") {
+      if (method !== "POST") return false;
+      readBody(req, () => {
+        project.archived_at = sub === "/archive" ? nowIso() : null;
+        if (sub === "/archive") project.is_starred = false;
+        project.updated_at = nowIso();
+        persistState(project);
+        changed();
+        json(res, { channel: channelView(project) });
+      });
+      return true;
+    }
+    if (sub === "/join" && method === "POST") {
+      return json(res, { channel: channelView(project) }), true;
+    }
+    if (sub === "/leave" && method === "POST") {
+      return invalidReason(res, 400, "cannot_leave_own_project", "Local single-user project cannot be left"), true;
+    }
+
+    // 项目配置：/config
+    if (sub === "/config") {
+      const configPayload = (threadsOffCount = undefined) => ({
+        channel_id: chanId,
+        default_environment_id: "env_this_computer",
+        config: {
+          system_prompt_addendum: state.config.system_prompt_addendum || "",
+          system_prompt_addendum_max_bytes: MAX_SYSTEM_PROMPT_BYTES,
+          channel_session_model: state.config.channel_session_model || undefined,
+          inherited_channel_session_model: effectiveModelFor(state, "coordinator"),
+          default_model: state.config.default_model || undefined,
+          default_effort_level: state.config.default_effort_level || undefined,
+          inherited_default_model: effectiveModelFor(state, "thread"),
+          workspace_dir: state.config.workspace_dir || "",
+          permission_mode: state.config.permission_mode || "auto",
+          use_worktree: Boolean(state.config.use_worktree),
+        },
+        ...(threadsOffCount !== undefined ? { threads_off_model_count: threadsOffCount } : {}),
+      });
+      if (method === "GET") return json(res, configPayload()), true;
+      if (method === "PATCH" || method === "PUT") {
+        readBody(req, (raw) => {
+          const body = decodeJsonBody(req, raw);
+          if (body.clear_system_prompt_addendum === true) {
+            state.config.system_prompt_addendum = "";
+            project.prompt_template = "";
+          } else if (typeof body.system_prompt_addendum === "string") {
+            if (Buffer.byteLength(body.system_prompt_addendum, "utf8") > MAX_SYSTEM_PROMPT_BYTES) {
+              return invalidReason(res, 400, "system_prompt_too_large", "Instructions exceed 32 KiB limit");
+            }
+            state.config.system_prompt_addendum = body.system_prompt_addendum;
+            project.prompt_template = body.system_prompt_addendum;
+          }
+          if (body.clear_channel_session_model) state.config.channel_session_model = null;
+          else if (typeof body.channel_session_model === "string") state.config.channel_session_model = body.channel_session_model.trim() || null;
+          if (body.clear_default_model) state.config.default_model = null;
+          else if (typeof body.default_model === "string") state.config.default_model = body.default_model.trim() || null;
+          if (body.clear_default_effort_level) state.config.default_effort_level = null;
+          else if (typeof body.default_effort_level === "string") state.config.default_effort_level = body.default_effort_level.trim() || null;
+          if (typeof body.workspace_dir === "string") state.config.workspace_dir = body.workspace_dir.trim();
+          if (typeof body.permission_mode === "string" && SAFE_PERMISSION_MODES.has(body.permission_mode)) {
+            state.config.permission_mode = body.permission_mode;
+          }
+          if (typeof body.use_worktree === "boolean") state.config.use_worktree = body.use_worktree;
+
+          let offCount;
+          const targetThreadModel = typeof body.reset_threads_to_model === "string"
+            ? body.reset_threads_to_model
+            : body.switch_threads_to_model === true
+              ? state.config.default_model
+              : null;
+          if (targetThreadModel) {
+            let count = 0;
+            for (const t of Object.values(state.threads)) {
+              if (!t.resolvedAt && t.model !== targetThreadModel) {
+                t.model = targetThreadModel;
+                count += 1;
+              }
+            }
+            offCount = count;
+          }
+          project.updated_at = nowIso();
+          persistState(project);
+          changed();
+          json(res, configPayload(offCount));
+        });
+        return true;
+      }
+      return false;
+    }
+
+    // 时间线：/timeline
+    if (sub === "/timeline" && method === "GET") {
+      const threadsOnly = url.searchParams.has("thread_roots_only") || url.searchParams.has("bound_only");
+      const includeBound = url.searchParams.has("include_bound_session_rows");
+      if (threadsOnly) {
+        const data = Object.values(state.threads)
+          .sort((a, b) => String(b.lastActivityAt).localeCompare(String(a.lastActivityAt)))
+          .map((t) => threadRootView(project, state, t, { includeSession: includeBound }));
+        return json(res, { data, items: data, threads: data, has_more: false, next_cursor: null }), true;
+      }
+      const rows = [...state.messages, welcomeNoticeRow(project, state)]
+        .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
+      return json(res, { data: rows, items: rows, has_more: false, next_cursor: null }), true;
+    }
+
+    // 消息流（SSE）：/messages/stream
+    if (sub === "/messages/stream" && method === "GET") {
+      const threadId = url.searchParams.get("thread_id") || null;
+      const fromId = url.searchParams.get("from_id") || null;
+      res.writeHead(200, {
+        "content-type": "text/event-stream",
+        "cache-control": "no-store",
+        connection: "keep-alive",
+      });
+      res.write(`event: session_snapshot_start\ndata: ${JSON.stringify({ at: nowIso() })}\n\n`);
+
+      // 回放增量消息（如有 from_id）
+      if (fromId) {
+        const sourceList = threadId && state.threads[threadId]
+          ? state.threads[threadId].messages
+          : state.messages;
+        const idx = sourceList.findIndex((m) => m.id === fromId);
+        if (idx >= 0) {
+          for (const row of sourceList.slice(idx + 1)) {
+            res.write(`event: channel_message\ndata: ${JSON.stringify(row)}\n\n`);
+          }
+        }
+      }
+
+      // 发送当前活跃状态与等待审批动作
+      const sessionsToReport = threadId && state.threads[threadId]
+        ? [{ sid: state.threads[threadId].sessionId, tid: threadId }]
+        : [
+            { sid: state.coordinatorSessionId, tid: null },
+            ...Object.values(state.threads).map((t) => ({ sid: t.sessionId, tid: t.id })),
+          ];
+      for (const { sid, tid } of sessionsToReport) {
+        const active = activeRuns.get(sid);
+        res.write(`event: session_activity\ndata: ${JSON.stringify({
+          session_id: sid,
+          thread_root_id: tid,
+          working: Boolean(active),
+          ...(active ? { turn_started_at: active.startedAt } : {}),
+          at: nowIso(),
+        })}\n\n`);
+        const pending = pendingActionsForSession(sid);
+        if (pending.length) {
+          res.write(`event: session_requires_action\ndata: ${JSON.stringify({
+            session_id: sid,
+            thread_root_id: tid,
+            pending_actions: pending,
+            at: nowIso(),
+          })}\n\n`);
+        }
+      }
+      res.write(`event: caught_up\ndata: {}\n\n`);
+
+      const client = {
+        res,
+        channelId: chanId,
+        threadId,
+        globalStream: false,
+        keepalive: setInterval(() => {
+          try { res.write(":keepalive\n\n"); } catch { removeSseClient(client); }
+        }, SSE_KEEPALIVE_MS),
+      };
+      client.keepalive.unref?.();
+      sseClients.add(client);
+      req.on("close", () => removeSseClient(client));
+      return true;
+    }
+
+    // 消息列表与发消息：/messages
+    if (sub === "/messages") {
+      if (method === "GET") {
+        const threadId = url.searchParams.get("thread_id");
+        const rows = threadId && state.threads[threadId]
+          ? state.threads[threadId].messages
+          : state.messages;
+        return json(res, { data: rows, messages: rows, has_more: false, next_cursor: null }), true;
+      }
+      if (method === "POST") {
+        readBody(req, (raw) => {
+          if (state.pausedAt) return invalidReason(res, 409, "channel_disabled", "Project is paused");
+          const body = decodeJsonBody(req, raw);
+          const text = typeof body.body === "string" ? body.body.trim() : "";
+          const attachments = Array.isArray(body.attachments) ? body.attachments : [];
+          if (!text && !attachments.length) {
+            return invalidReason(res, 400, "empty_message", "Message body is required");
+          }
+          const clientMsgId = typeof body.client_message_id === "string" ? body.client_message_id : undefined;
+          const replyTo = typeof body.reply_to_message_id === "string"
+            ? body.reply_to_message_id
+            : typeof body.thread_root_id === "string"
+              ? body.thread_root_id
+              : null;
+
+          // client_message_id 幂等去重
+          if (clientMsgId) {
+            const dupMain = state.messages.find((m) => m.client_message_id === clientMsgId);
+            if (dupMain) return json(res, { message_id: dupMain.id, message: dupMain, thread_root_id: dupMain.thread_root_id });
+            for (const t of Object.values(state.threads)) {
+              const dupT = t.messages.find((m) => m.client_message_id === clientMsgId);
+              if (dupT) return json(res, { message_id: dupT.id, message: dupT, thread_root_id: t.id });
+            }
+          }
+
+          // 若用户显式回复某条线程（或带 thread_name 新建线程）
+          if (replyTo && state.threads[replyTo]) {
+            const thread = state.threads[replyTo];
+            const msgId = makeId("cmsg");
+            const createdAt = nowIso();
+            const msgRow = {
+              id: msgId,
+              channel_id: chanId,
+              thread_root_id: thread.id,
+              in_timeline: false,
+              created_at: createdAt,
+              author_account_id: account.uuid,
+              ...(clientMsgId ? { client_message_id: clientMsgId } : {}),
+              ...(attachments.length ? { attachments } : {}),
+              body: text,
+            };
+            thread.messages.push(msgRow);
+            thread.lastActivityAt = createdAt;
+            if (thread.resolvedAt) thread.resolvedAt = null;
+            project.updated_at = createdAt;
+            persistState(project);
+            changed();
+            emitSse(chanId, "channel_message", msgRow, { threadRootId: thread.id });
+            emitSse(chanId, "channel_message_updated", threadRootView(project, state, thread), { threadRootId: thread.id });
+            void scheduleSessionTurn(project, state, "thread", thread, text);
+            return json(res, { message_id: msgId, message: msgRow, thread_root_id: thread.id });
+          }
+
+          if (replyTo || (typeof body.thread_name === "string" && body.thread_name.trim())) {
+            const parentMsg = replyTo ? state.messages.find((m) => m.id === replyTo) : null;
+            const title = (typeof body.thread_name === "string" && body.thread_name.trim())
+              || summarizePreview(parentMsg?.body || text)
+              || "Thread";
+            const thread = createWorkerThread(project, state, {
+              title,
+              prompt: parentMsg ? `Context: ${parentMsg.body}\n\nUser request: ${text}` : text,
+              createdByAccount: true,
+              openingBody: text,
+            });
+            return json(res, {
+              message_id: thread.messages[0]?.id || thread.id,
+              message: thread.messages[0] || threadRootView(project, state, thread),
+              thread_root_id: thread.id,
+            });
+          }
+
+          // 默认：发到主频道 Coordinator
+          const msgId = makeId("cmsg");
+          const createdAt = nowIso();
+          const msgRow = {
+            id: msgId,
+            channel_id: chanId,
+            thread_root_id: msgId,
+            in_timeline: true,
+            created_at: createdAt,
+            author_account_id: account.uuid,
+            ...(clientMsgId ? { client_message_id: clientMsgId } : {}),
+            ...(attachments.length ? { attachments } : {}),
+            body: text,
+          };
+          state.messages.push(msgRow);
+          project.updated_at = createdAt;
+          persistState(project);
+          changed();
+          emitSse(chanId, "channel_message", msgRow);
+          void scheduleSessionTurn(project, state, "coordinator", null, text);
+          json(res, { message_id: msgId, message: msgRow, thread_root_id: msgId });
+        });
+        return true;
+      }
+      return false;
+    }
+
+    // 单条消息编辑 / 删除 / 表情回应：/messages/:msgId(/reactions)?
+    const msgSub = /^\/messages\/([^/]+)(\/reactions)?$/.exec(sub);
+    if (msgSub) {
+      const msgId = decodeURIComponent(msgSub[1]);
+      const isReactions = Boolean(msgSub[2]);
+
+      const locateMsg = () => {
+        const idx = state.messages.findIndex((m) => m.id === msgId);
+        if (idx >= 0) return { list: state.messages, idx, msg: state.messages[idx], thread: null };
+        for (const t of Object.values(state.threads)) {
+          const ti = t.messages.findIndex((m) => m.id === msgId);
+          if (ti >= 0) return { list: t.messages, idx: ti, msg: t.messages[ti], thread: t };
+        }
+        return null;
+      };
+
+      if (isReactions && method === "POST") {
+        readBody(req, (raw) => {
+          const body = decodeJsonBody(req, raw);
+          const found = locateMsg();
+          if (!found) return invalidReason(res, 404, "message_not_found");
+          const emoji = String(body.emoji || body.reaction || "").trim().slice(0, 32);
+          if (!emoji) return invalidReason(res, 400, "invalid_reaction");
+          const reactions = Array.isArray(found.msg.reactions) ? [...found.msg.reactions] : [];
+          const hit = reactions.find((r) => r.emoji === emoji);
+          if (hit) {
+            const hasMe = hit.account_ids.includes(account.uuid);
+            hit.account_ids = hasMe
+              ? hit.account_ids.filter((a) => a !== account.uuid)
+              : [...hit.account_ids, account.uuid];
+            hit.count = hit.account_ids.length;
+          } else {
+            reactions.push({ emoji, count: 1, account_ids: [account.uuid] });
+          }
+          found.msg.reactions = reactions.filter((r) => r.count > 0);
+          persistState(project);
+          emitSse(chanId, "channel_message_reactions", {
+            message_id: msgId,
+            thread_root_id: found.msg.thread_root_id,
+            reactions: found.msg.reactions,
+          }, { threadRootId: found.thread?.id || null });
+          json(res, { reactions: found.msg.reactions });
+        });
+        return true;
+      }
+
+      if (!isReactions && method === "PATCH") {
+        readBody(req, (raw) => {
+          if (state.pausedAt) return invalidReason(res, 409, "channel_disabled");
+          const body = decodeJsonBody(req, raw);
+          const found = locateMsg();
+          if (!found) return invalidReason(res, 404, "message_not_found");
+          if (body.dismiss_card === true) {
+            found.list.splice(found.idx, 1);
+            persistState(project);
+            emitSse(chanId, "channel_message_deleted", {
+              message_id: msgId,
+              thread_root_id: found.msg.thread_root_id,
+            }, { threadRootId: found.thread?.id || null });
+            return json(res, {});
+          }
+          const nextText = typeof body.body === "string" ? body.body.trim() : "";
+          if (!nextText) return invalidReason(res, 400, "empty_message", "Message text required");
+          const prevText = found.msg.body;
+          found.msg.body = nextText;
+          found.msg.edited_at = nowIso();
+          persistState(project);
+          emitSse(chanId, "channel_message_updated", found.msg, { threadRootId: found.thread?.id || null });
+          if (prevText !== nextText) {
+            const editNotice = `[The user edited their previous message ${msgId} from "${prevText}" to "${nextText}".]`;
+            if (found.thread) void scheduleSessionTurn(project, state, "thread", found.thread, editNotice);
+            else void scheduleSessionTurn(project, state, "coordinator", null, editNotice);
+          }
+          json(res, { message: found.msg });
+        });
+        return true;
+      }
+
+      if (!isReactions && method === "DELETE") {
+        if (state.threads[msgId]) {
+          return invalidReason(res, 400, "message_has_thread"), true;
+        }
+        const found = locateMsg();
+        if (!found) return invalidReason(res, 404, "message_not_found"), true;
+        if (found.msg.server_notice) return invalidReason(res, 400, "message_not_deletable"), true;
+        found.list.splice(found.idx, 1);
+        persistState(project);
+        emitSse(chanId, "channel_message_deleted", {
+          message_id: msgId,
+          thread_root_id: found.msg.thread_root_id,
+        }, { threadRootId: found.thread?.id || null });
+        return json(res, {}), true;
+      }
+      return false;
+    }
+
+    // 线程管理：/threads(/:tid(/session/leave)?)?
+    const threadSub = /^\/threads(?:\/([^/]+)(\/session\/leave)?)?$/.exec(sub);
+    if (threadSub) {
+      const tid = threadSub[1] ? decodeURIComponent(threadSub[1]) : null;
+      const isLeave = Boolean(threadSub[2]);
+      if (!tid && method === "GET") {
+        const data = Object.values(state.threads)
+          .sort((a, b) => String(b.lastActivityAt).localeCompare(String(a.lastActivityAt)))
+          .map((t) => threadRootView(project, state, t));
+        return json(res, { data, threads: data, items: data, has_more: false, next_cursor: null }), true;
+      }
+      if (!tid) return false;
+      const thread = state.threads[tid] || Object.values(state.threads).find((t) => t.sessionId === tid);
+      if (!thread) return invalidReason(res, 404, "thread_not_found"), true;
+
+      if (isLeave && method === "POST") {
+        interruptSession(thread.sessionId);
+        return json(res, { ok: true }), true;
+      }
+      if (method === "GET") {
+        const rootRow = threadRootView(project, state, thread, { includeSession: true });
+        return json(res, {
+          data: [rootRow, ...thread.messages],
+          thread: rootRow,
+          messages: thread.messages,
+          has_more: false,
+          next_cursor: null,
+        }), true;
+      }
+      if (method === "PATCH" || method === "PUT") {
+        readBody(req, (raw) => {
+          const body = decodeJsonBody(req, raw);
+          if (typeof body.resolved === "boolean") {
+            thread.resolvedAt = body.resolved ? nowIso() : null;
+            emitSse(chanId, "thread_resolved", { thread_root_id: thread.id, resolved_at: thread.resolvedAt });
+          }
+          if (typeof body.display_name === "string" && body.display_name.trim()) {
+            thread.title = body.display_name.trim().slice(0, 200);
+          }
+          if (typeof body.remind_until === "string") {
+            thread.remindAt = body.remind_until || null;
+          } else if (typeof body.remind_in_days === "number") {
+            thread.remindAt = body.remind_in_days > 0
+              ? new Date(Date.now() + body.remind_in_days * 86_400_000).toISOString()
+              : null;
+          }
+          persistState(project);
+          const rootRow = threadRootView(project, state, thread);
+          emitSse(chanId, "channel_message_updated", rootRow, { threadRootId: thread.id });
+          json(res, { message: rootRow });
+        });
+        return true;
+      }
+      if (method === "DELETE") {
+        interruptSession(thread.sessionId);
+        removeManagedWorktree(thread);
+        delete state.threads[thread.id];
+        persistState(project);
+        emitSse(chanId, "thread_deleted", { thread_root_id: thread.id });
+        return json(res, {}), true;
+      }
+      return false;
+    }
+
+    // 决策卡片选择：/decisions/:decId/choose
+    const decSub = /^\/decisions\/([^/]+)\/choose$/.exec(sub);
+    if (decSub && method === "POST") {
+      const decId = decodeURIComponent(decSub[1]);
+      readBody(req, (raw) => {
+        if (state.pausedAt) return invalidReason(res, 409, "channel_disabled");
+        const body = decodeJsonBody(req, raw);
+        const result = resolveDecision(project, state, decId, {
+          optionIndex: body.option_index,
+          by: "person",
+        });
+        if (result.error) return invalidReason(res, result.status || 400, result.error);
+        json(res, {
+          option_index: result.option_index,
+          already_decided: result.already_decided,
+          message: result.message,
+        });
+      });
+      return true;
+    }
+
+    // 频道内 Auto-Memory 视图：/memories(/:memId)?
+    const memSub = /^\/memories(?:\/([^/]+))?$/.exec(sub);
+    if (memSub && method === "GET") {
+      const memId = memSub[1] ? decodeURIComponent(memSub[1]) : null;
+      if (!memId) {
+        return json(res, { data: listMemoryFiles(project.uuid).map(({ relPath, ...rest }) => rest) }), true;
+      }
+      const item = readMemoryFile(project.uuid, memId);
+      return item ? json(res, item) : json(res, { error: "Memory not found" }, 404), true;
+    }
+
+    // 项目文件 CRUD：/files:*
+    if (sub === "/files:list" && (method === "POST" || method === "GET")) {
+      readBody(req, (raw) => {
+        const body = method === "POST" ? decodeJsonBody(req, raw) : {};
+        const result = listProjectFiles(project.uuid, body.path || "", body.recursive === true);
+        if (result.error) return invalidReason(res, 400, result.error);
+        json(res, result);
+      });
+      return true;
+    }
+    if (sub === "/files:open" && method === "POST") {
+      readBody(req, (raw) => {
+        const body = decodeJsonBody(req, raw);
+        const item = openProjectFile(project.uuid, body.path);
+        if (!item) return invalidReason(res, 404, "file_not_found");
+        json(res, item);
+      });
+      return true;
+    }
+    if (sub === "/files:beginUpload" && method === "POST") {
+      readBody(req, (raw) => {
+        const body = decodeJsonBody(req, raw);
+        const sid = body.reply_to_message_id && state.threads[body.reply_to_message_id]
+          ? state.threads[body.reply_to_message_id].sessionId
+          : state.coordinatorSessionId;
+        json(res, {
+          filesystem_id: sid,
+          upload_token: chanId,
+          session_upload: Boolean(body.session_upload),
+        });
+      });
+      return true;
+    }
+    if (sub === "/files:write" && method === "POST") {
+      readBody(req, (raw) => {
+        const body = decodeJsonBody(req, raw);
+        const results = writeProjectFiles(project.uuid, body.files);
+        json(res, { results });
+      });
+      return true;
+    }
+    if (sub === "/files:mkdir" && method === "POST") {
+      readBody(req, (raw) => {
+        const body = decodeJsonBody(req, raw);
+        const target = jailFilePath(project.uuid, body.path);
+        if (!target) return invalidReason(res, 400, "invalid_path");
+        if (fs.existsSync(target.full)) return invalidReason(res, 409, "exists");
+        fs.mkdirSync(target.full, { recursive: true, mode: 0o700 });
+        json(res, {});
+      });
+      return true;
+    }
+    if (sub === "/files:move" && method === "POST") {
+      readBody(req, (raw) => {
+        const body = decodeJsonBody(req, raw);
+        const from = jailFilePath(project.uuid, body.from_path || body.from || body.source_path);
+        const to = jailFilePath(project.uuid, body.to_path || body.to || body.destination_path);
+        if (!from || !to) return invalidReason(res, 400, "invalid_path");
+        if (!fs.existsSync(from.full)) return invalidReason(res, 404, "file_not_found");
+        fs.mkdirSync(path.dirname(to.full), { recursive: true, mode: 0o700 });
+        fs.renameSync(from.full, to.full);
+        json(res, { ok: true, path: to.rel });
+      });
+      return true;
+    }
+    if (sub === "/files:delete" && method === "POST") {
+      readBody(req, (raw) => {
+        const body = decodeJsonBody(req, raw);
+        const target = jailFilePath(project.uuid, body.path);
+        if (!target) return invalidReason(res, 400, "invalid_path");
+        if (!fs.existsSync(target.full)) return invalidReason(res, 404, "file_not_found");
+        fs.rmSync(target.full, { recursive: body.recursive === true, force: true });
+        json(res, {});
+      });
+      return true;
+    }
+    if (sub === "/files/place" && method === "GET") {
+      const target = jailFilePath(project.uuid, url.searchParams.get("path") || "");
+      return target && fs.existsSync(target.full)
+        ? json(res, { session_id: state.coordinatorSessionId, path: target.full })
+        : invalidReason(res, 404, "file_not_found"), true;
+    }
+    if (sub === "/files/usage" && method === "GET") {
+      const listed = listProjectFiles(project.uuid, "", true);
+      const filesOnly = (listed.entries || []).filter((e) => !e.is_dir);
+      const totalBytes = filesOnly.reduce((sum, e) => sum + (e.size_bytes || 0), 0);
+      return json(res, { total_bytes: totalBytes, file_count: filesOnly.length, limit_bytes: 512 * 1024 * 1024 }), true;
+    }
+
+    // 频道内定时 Routine：/routines(/:rid)?
+    const routineSub = /^\/routines(?:\/([^/]+))?$/.exec(sub);
+    if (routineSub) {
+      const rid = routineSub[1] ? decodeURIComponent(routineSub[1]) : null;
+      if (!rid && method === "GET") {
+        const data = triggers.filter((t) => t.hearth_channel_id === chanId).map(({ _lastMinuteKey, ...t }) => t);
+        return json(res, { data, routines: data, has_more: false }), true;
+      }
+      if (!rid && method === "POST") {
+        readBody(req, (raw) => {
+          const body = decodeJsonBody(req, raw);
+          const created = {
+            id: makeId("trig"),
+            name: String(body.name || "Routine").trim().slice(0, 120),
+            enabled: body.enabled !== false,
+            hearth_channel_id: chanId,
+            created_at: nowIso(),
+            updated_at: nowIso(),
+            last_fired_at: null,
+            cron_expression: typeof body.cron_expression === "string" ? body.cron_expression : undefined,
+            run_once_at: typeof body.run_once_at === "string" ? body.run_once_at : undefined,
+            prompt: typeof body.prompt === "string"
+              ? body.prompt
+              : (body.job_config?.ccr?.events?.[0]?.data?.message?.content || ""),
+            job_config: isRecord(body.job_config) ? body.job_config : undefined,
+          };
+          triggers.push(created);
+          saveTriggers();
+          json(res, { routine: created, trigger: created }, 201);
+        });
+        return true;
+      }
+      if (rid && method === "DELETE") {
+        triggers = triggers.filter((t) => !(t.id === rid && t.hearth_channel_id === chanId));
+        saveTriggers();
+        return json(res, { ok: true }), true;
+      }
+    }
+
+    // 成员、通知、已读、草稿、在线状态及辅助页面端点
+    if (sub === "/membership") {
+      if (method === "GET") return json(res, { notify_settings: state.membership.notify_settings }), true;
+      if (method === "PATCH" || method === "PUT") {
+        readBody(req, (raw) => {
+          const body = decodeJsonBody(req, raw);
+          if (isRecord(body.notify_settings)) {
+            state.membership.notify_settings = {
+              muted: body.notify_settings.muted === true,
+              muted_kinds: Array.isArray(body.notify_settings.muted_kinds)
+                ? body.notify_settings.muted_kinds.map(String)
+                : [],
+            };
+          }
+          persistState(project);
+          json(res, { notify_settings: state.membership.notify_settings });
+        });
+        return true;
+      }
+    }
+    if (sub === "/members" && method === "GET") {
+      return json(res, {
+        data: [{ account_id: account.uuid, joined_at: project.created_at || nowIso(), role: "member", notify_settings: state.membership.notify_settings }],
+        members_truncated: false,
+      }), true;
+    }
+    if (sub === "/mark_read" && method === "POST") {
+      readBody(req, (raw) => {
+        const body = decodeJsonBody(req, raw);
+        const at = nowIso();
+        if (body.thread_id) {
+          state.readState.threads = { ...(state.readState.threads || {}), [body.thread_id]: { to: at } };
+        } else {
+          state.readState.last_read_at = at;
+        }
+        persistState(project);
+        json(res, { read_state: { last_read_at: at, acked_at: at } });
+      });
+      return true;
+    }
+    if (sub === "/draft") {
+      if (method === "GET") return json(res, { draft: state.draft }), true;
+      if (method === "PUT" || method === "PATCH" || method === "POST") {
+        readBody(req, (raw) => {
+          state.draft = decodeJsonBody(req, raw);
+          persistState(project);
+          json(res, { draft: state.draft });
+        });
+        return true;
+      }
+      if (method === "DELETE") {
+        state.draft = null;
+        persistState(project);
+        return json(res, { ok: true }), true;
+      }
+    }
+    if (sub === "/client/presence") return json(res, { ok: true }), true;
+    if (sub === "/headroom") return json(res, { allowed: true, remaining: 999 }), true;
+    if (sub === "/custom_views") {
+      if (method === "GET") return json(res, { data: state.customViews }), true;
+      if (method === "POST") {
+        readBody(req, (raw) => {
+          const view = { id: makeId("view"), ...decodeJsonBody(req, raw), created_at: nowIso() };
+          state.customViews.push(view);
+          persistState(project);
+          json(res, { custom_view: view }, 201);
+        });
+        return true;
+      }
+    }
+    if (sub === "/pull_requests") return json(res, { data: [] }), true;
+    if (sub === "/home_sections") return json(res, { data: [] }), true;
+    if (sub === "/plugins") return json(res, { data: [] }), true;
+    if (sub === "/artifacts") return json(res, { data: [] }), true;
+    if (sub === "/attachments" || sub.startsWith("/attachments/")) return json(res, { data: [] }), true;
+    if (sub.startsWith("/attached_outputs/")) return invalidReason(res, 404, "output_not_found"), true;
+    if (sub === "/private_notices") return json(res, { data: [] }), true;
+    if (sub === "/status_page/refresh") return json(res, { ok: true }), true;
+    if (sub === "/remote-control-preapproval" || sub.startsWith("/remote-control-preapproval/")) {
+      return json(res, {
+        folders: state.config.workspace_dir ? [state.config.workspace_dir] : [],
+        paths: state.config.workspace_dir ? [state.config.workspace_dir] : [],
+      }), true;
+    }
+    if (sub === "/connector-sign-ins:report") return json(res, { outcome: "skipped" }), true;
+
+    return false;
+  }
+
+  function shutdown() {
+    closed = true;
+    clearInterval(routineTimer);
+    for (const sid of [...activeRuns.keys()]) {
+      interruptSession(sid);
+    }
+    for (const [reqId, waiter] of pendingPermissions.entries()) {
+      clearTimeout(waiter.timer);
+      pendingPermissions.delete(reqId);
+      waiter.resolve({ behavior: "deny", message: "Proxy shutting down" });
+    }
+    for (const client of [...sseClients]) {
+      removeSseClient(client);
+      try { client.res.end(); } catch {}
+    }
+    for (const cfgPath of [...tempMcpFiles]) {
+      cleanupTempMcpConfig(cfgPath);
+    }
+  }
+
+  return {
+    ipcToken,
+    handleRequest,
+    handleHearthbotIpc,
+    shutdown,
+    // 供单测与内部调用检查
+    _debug: {
+      channelIdForUuid,
+      uuidFromChannelId,
+      listMemoryFiles,
+      readMemoryFile,
+      writeMemoryFile,
+      listProjectFiles,
+    },
+  };
+}
