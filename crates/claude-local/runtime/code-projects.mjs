@@ -2412,6 +2412,10 @@ export function createCodeProjectsService({
     }
     if (p === "/v1/code/github/org-connection/installations-status" && method === "GET") {
       return json(res, {
+        any_active: true,
+        has_active_installation: true,
+        setup_step: "ready",
+        sso_hidden: false,
         installations: [{
           installation_id: "local",
           github_account_login: "local",
