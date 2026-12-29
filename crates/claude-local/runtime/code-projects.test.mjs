@@ -986,6 +986,14 @@ test("Settings audit: owner permissions, official /memories paths, local git rep
   assert.equal(accessRes.json.github_account_linked, true);
   assert.equal(accessRes.json.results[0].outcome, "REPOSITORY_ACCESS_OUTCOME_ALLOWED");
 
+  // Installations status must report any_active=true & setup_step="ready" so the Finish GitHub Setup modal never pops up
+  const installStatus = await reqJson(port, "/v1/code/github/org-connection/installations-status?include_viewer_install_probe=true");
+  assert.equal(installStatus.status, 200);
+  assert.equal(installStatus.json.any_active, true);
+  assert.equal(installStatus.json.setup_step, "ready");
+  assert.equal(installStatus.json.sso_hidden, false);
+  assert.equal(installStatus.json.installations[0].status, "active");
+
   // 3. Binding default_source_urls via /config persists inside response.config AND binds workspace_dir to disk repo
   const cfgPatch = await reqJson(port, `/v1/code/channels/${chanId}/config`, {
     method: "PATCH",
