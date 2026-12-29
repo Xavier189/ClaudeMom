@@ -28,6 +28,8 @@ const PARTIAL_REPLY_THROTTLE_MS = 120;
 const SSE_KEEPALIVE_MS = 15_000;
 const PERMISSION_WAIT_TIMEOUT_MS = 10 * 60 * 1000;
 const ROUTINE_POLL_MS = 30_000;
+const LOCAL_REPO_CACHE_TTL_MS = 30_000;
+const DEFAULT_LOCAL_ENV_ID = "env_this_computer";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CHAN_HEX_RE = /^chan_([0-9a-f]{32})$/i;
@@ -262,6 +264,99 @@ function parseMultipartUpload(req, raw) {
   return { params, filename, data: fileData };
 }
 
+function sanitizeRepoSegment(raw, fallback = "repo") {
+  const cleaned = String(raw || "")
+    .trim()
+    .replace(/\.git$/i, "")
+    .replace(/[^A-Za-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return cleaned || fallback;
+}
+
+function parseGitRemoteSlug(remoteUrl) {
+  const raw = String(remoteUrl || "").trim();
+  if (!raw) return null;
+  let pathPart = "";
+  const sshScp = /^[^@/\s]+@[^:/\s]+:(.+)$/.exec(raw);
+  if (sshScp) {
+    pathPart = sshScp[1];
+  } else {
+    try {
+      const u = new URL(raw);
+      pathPart = u.pathname.replace(/^\/+/, "");
+    } catch {
+      return null;
+    }
+  }
+  const segs = pathPart
+    .replace(/\.git$/i, "")
+    .split("/")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (segs.length < 2) return null;
+  const repo = sanitizeRepoSegment(segs.at(-1));
+  const owner = sanitizeRepoSegment(segs.slice(0, -1).join("-"), "local");
+  return { owner, name: repo };
+}
+
+function readGitMetadata(dir) {
+  try {
+    const dotGit = path.join(dir, ".git");
+    if (!fs.existsSync(dotGit)) return null;
+    let gitDir = dotGit;
+    const st = fs.statSync(dotGit);
+    if (st.isFile()) {
+      const content = fs.readFileSync(dotGit, "utf8");
+      const m = /^gitdir:\s*(.+)$/mi.exec(content);
+      if (!m) return null;
+      gitDir = path.resolve(dir, m[1].trim());
+    } else if (!st.isDirectory()) {
+      return null;
+    }
+
+    let remoteUrl = "";
+    const cfgPath = path.join(gitDir, "config");
+    if (fs.existsSync(cfgPath)) {
+      const cfg = fs.readFileSync(cfgPath, "utf8");
+      const originSection = /\[remote\s+"origin"\]([\s\S]*?)(?:\n\[|$)/.exec(cfg);
+      const originUrl = originSection && /^\s*url\s*=\s*(.+)$/m.exec(originSection[1]);
+      if (originUrl) {
+        remoteUrl = originUrl[1].trim();
+      } else {
+        const anyUrl = /^\s*url\s*=\s*(.+)$/m.exec(cfg);
+        if (anyUrl) remoteUrl = anyUrl[1].trim();
+      }
+    }
+
+    let branch = "main";
+    const headPath = path.join(gitDir, "HEAD");
+    if (fs.existsSync(headPath)) {
+      const head = fs.readFileSync(headPath, "utf8").trim();
+      const refM = /^ref:\s*refs\/heads\/(.+)$/.exec(head);
+      if (refM) branch = refM[1].trim();
+    }
+
+    const parsed = parseGitRemoteSlug(remoteUrl);
+    const owner = parsed?.owner || "local";
+    const name = parsed?.name || sanitizeRepoSegment(path.basename(dir), "repo");
+    const mtimeIso = new Date(st.mtimeMs).toISOString();
+    return { owner, name, branch, mtimeIso };
+  } catch {
+    return null;
+  }
+}
+
+function stableRepoNumericId(fullName) {
+  const hash = crypto.createHash("sha256").update(fullName.toLowerCase()).digest();
+  return (hash.readUInt32BE(0) & 0x7fffffff) || 1;
+}
+
+function normalizeSourceRepoUrl(rawUrl) {
+  const raw = String(rawUrl || "").trim();
+  if (!raw) return "";
+  return raw.replace(/\.git$/i, "").replace(/\/+$/, "").toLowerCase();
+}
+
 function summarizePreview(text) {
   const line = String(text || "")
     .split("\n")
@@ -286,6 +381,8 @@ export function createCodeProjectsService({
   getListeningPort,
   stateDir,
   codeConfigDir = "",
+  claudeJsonPath = path.join(os.homedir(), ".claude.json"),
+  localReposProvider = null,
   json,
   readBody,
   decodeJsonBody,
@@ -295,6 +392,7 @@ export function createCodeProjectsService({
   const rootDir = path.join(stateDir, "code-projects");
   const defaultsFile = path.join(rootDir, "defaults.json");
   const triggersFile = path.join(rootDir, "triggers.json");
+  const environmentsFile = path.join(rootDir, "environments.json");
   const ipcToken = crypto.randomBytes(24).toString("hex");
   const tempMcpFiles = new Set();
 
@@ -306,6 +404,7 @@ export function createCodeProjectsService({
   const pendingPermissions = new Map(); // requestId -> { request_id, session_id, channel_id, thread_root_id, tool_name, input, description, resolve, timer }
   const sessionAlwaysAllow = new Map(); // sessionId -> Set<toolName>
   const sessionEventLogs = new Map(); // sessionId -> Array<{ event_id, event_type, source, created_at, payload, sequence_num }>
+  let localReposCache = null; // { at, repos, urlToPath }
 
   let modelDefaults = readJsonSafe(defaultsFile, {
     channel_session_model: null,
@@ -313,11 +412,13 @@ export function createCodeProjectsService({
     default_effort_level: null,
   });
   let triggers = Array.isArray(readJsonSafe(triggersFile, [])) ? readJsonSafe(triggersFile, []) : [];
+  let customEnvironments = Array.isArray(readJsonSafe(environmentsFile, [])) ? readJsonSafe(environmentsFile, []) : [];
   let closed = false;
 
   const projectDir = (uuid) => path.join(rootDir, uuid);
   const projectStateFile = (uuid) => path.join(projectDir(uuid), "state.json");
-  const projectMemoryDir = (uuid) => path.join(projectDir(uuid), "memory");
+  const projectMemoryDir = (uuid, scope = "shared") =>
+    path.join(projectDir(uuid), scope === "member" ? "member-memory" : "memory");
   const projectFilesDir = (uuid) => path.join(projectDir(uuid), "files");
   const projectStagedDir = (uuid) => path.join(projectDir(uuid), "staged");
   const projectWorktreesDir = (uuid) => path.join(projectDir(uuid), "worktrees");
@@ -330,6 +431,129 @@ export function createCodeProjectsService({
   function saveTriggers() {
     if (closed) return;
     atomicWriteJson(triggersFile, triggers);
+  }
+
+  function saveEnvironments() {
+    if (closed) return;
+    atomicWriteJson(environmentsFile, customEnvironments);
+  }
+
+  function builtInLocalEnvironment() {
+    return {
+      id: DEFAULT_LOCAL_ENV_ID,
+      environment_id: DEFAULT_LOCAL_ENV_ID,
+      name: runtime?.localization === false ? "This computer (Local Claude Code)" : "本机 Claude Code (This computer)",
+      kind: "byoc",
+      state: "active",
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+      config: {},
+    };
+  }
+
+  function listLocalEnvironments({ includeArchived = false } = {}) {
+    const builtIn = builtInLocalEnvironment();
+    const list = [
+      builtIn,
+      ...customEnvironments
+        .filter((e) => e && e.environment_id && e.environment_id !== DEFAULT_LOCAL_ENV_ID)
+        .filter((e) => includeArchived || e.state !== "archived"),
+    ];
+    return list;
+  }
+
+  /** 自动发现本机已通过 Claude Code 使用过的 Git 仓库，并映射 canonical URL ↔ 本机目录。 */
+  function discoverLocalRepos({ force = false } = {}) {
+    if (!force && localReposCache && Date.now() - localReposCache.at < LOCAL_REPO_CACHE_TTL_MS) {
+      return localReposCache;
+    }
+    const repos = [];
+    const urlToPath = new Map();
+    const seenSlugs = new Set();
+
+    const addEntry = ({ dir, owner, name, branch = "main", mtimeIso = nowIso() }) => {
+      if (!dir) return;
+      const cleanOwner = sanitizeRepoSegment(owner, "local");
+      let cleanName = sanitizeRepoSegment(name, sanitizeRepoSegment(path.basename(dir), "repo"));
+      let fullName = `${cleanOwner}/${cleanName}`;
+      if (seenSlugs.has(fullName.toLowerCase())) {
+        const parentHint = sanitizeRepoSegment(path.basename(path.dirname(dir)), "");
+        const altName = parentHint ? `${cleanName}-${parentHint}` : `${cleanName}-${seenSlugs.size + 1}`;
+        fullName = `${cleanOwner}/${altName}`;
+        if (seenSlugs.has(fullName.toLowerCase())) return;
+        cleanName = altName;
+      }
+      seenSlugs.add(fullName.toLowerCase());
+      const htmlUrl = `https://github.com/${cleanOwner}/${cleanName}`;
+      const repoObj = {
+        id: stableRepoNumericId(fullName),
+        name: cleanName,
+        full_name: fullName,
+        owner: { login: cleanOwner },
+        default_branch: branch || "main",
+        private: true,
+        archived: false,
+        disabled: false,
+        html_url: htmlUrl,
+        clone_url: `${htmlUrl}.git`,
+        url: htmlUrl,
+        permissions: { admin: true, push: true, pull: true },
+        status: { app_installed: true },
+        pushed_at: mtimeIso,
+        updated_at: mtimeIso,
+      };
+      repos.push(repoObj);
+      urlToPath.set(normalizeSourceRepoUrl(htmlUrl), dir);
+      urlToPath.set(fullName.toLowerCase(), dir);
+    };
+
+    if (typeof localReposProvider === "function") {
+      for (const item of localReposProvider() || []) {
+        if (item && typeof item === "object") addEntry(item);
+      }
+    } else {
+      const candidateDirs = new Set();
+      const claudeJson = readJsonSafe(claudeJsonPath, null);
+      if (isRecord(claudeJson?.projects)) {
+        for (const dir of Object.keys(claudeJson.projects)) {
+          if (typeof dir === "string" && dir.trim()) candidateDirs.add(dir.trim());
+        }
+      }
+      // 纳入当前已绑定到项目工作区的目录，确保已选目录始终可见
+      for (const proj of projects.values()) {
+        const st = projectStates.get(proj.uuid);
+        if (st?.config?.workspace_dir) candidateDirs.add(st.config.workspace_dir);
+      }
+      const managedWorktreesPrefix = path.resolve(rootDir) + path.sep;
+      for (const dir of candidateDirs) {
+        const resolved = path.resolve(dir);
+        if (resolved.startsWith(managedWorktreesPrefix)) continue;
+        const meta = readGitMetadata(resolved);
+        if (!meta) continue;
+        addEntry({ dir: resolved, ...meta });
+      }
+    }
+
+    repos.sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)) || a.full_name.localeCompare(b.full_name));
+    localReposCache = { at: Date.now(), repos, urlToPath };
+    return localReposCache;
+  }
+
+  function resolveLocalWorkspaceForSourceUrls(sourceUrls) {
+    if (!Array.isArray(sourceUrls) || !sourceUrls.length) return "";
+    const { urlToPath } = discoverLocalRepos();
+    for (const raw of sourceUrls) {
+      const norm = normalizeSourceRepoUrl(raw);
+      if (!norm) continue;
+      const direct = urlToPath.get(norm);
+      if (direct && fs.existsSync(direct)) return direct;
+      const m = /^https?:\/\/[^/]+\/([^/]+\/[^/]+)$/.exec(norm);
+      if (m) {
+        const bySlug = urlToPath.get(m[1]);
+        if (bySlug && fs.existsSync(bySlug)) return bySlug;
+      }
+    }
+    return "";
   }
 
   function ensureProjectState(project) {
@@ -349,13 +573,33 @@ export function createCodeProjectsService({
           ? disk.config.system_prompt_addendum
           : (project.prompt_template || ""),
         channel_session_model: disk?.config?.channel_session_model ?? null,
+        channel_session_effort_level: disk?.config?.channel_session_effort_level ?? null,
         default_model: disk?.config?.default_model ?? null,
         default_effort_level: disk?.config?.default_effort_level ?? null,
+        default_environment_id: disk?.config?.default_environment_id !== undefined
+          ? disk.config.default_environment_id
+          : DEFAULT_LOCAL_ENV_ID,
+        default_source_urls: Array.isArray(disk?.config?.default_source_urls)
+          ? disk.config.default_source_urls.filter((u) => typeof u === "string" && u.trim())
+          : [],
+        memory_sensitive_filter: Boolean(disk?.config?.memory_sensitive_filter),
+        use_account_memory: disk?.config?.use_account_memory !== false,
+        limit_auto_continue: Boolean(disk?.config?.limit_auto_continue),
+        allow_worker_chrome: Boolean(disk?.config?.allow_worker_chrome),
+        thread_lifecycle: isRecord(disk?.config?.thread_lifecycle)
+          ? {
+              quiet_after_days: typeof disk.config.thread_lifecycle.quiet_after_days === "number"
+                ? disk.config.thread_lifecycle.quiet_after_days : null,
+              auto_resolve_days: typeof disk.config.thread_lifecycle.auto_resolve_days === "number"
+                ? disk.config.thread_lifecycle.auto_resolve_days : null,
+            }
+          : { quiet_after_days: null, auto_resolve_days: null },
         workspace_dir: typeof disk?.config?.workspace_dir === "string" ? disk.config.workspace_dir : "",
         permission_mode: SAFE_PERMISSION_MODES.has(disk?.config?.permission_mode)
           ? disk.config.permission_mode
           : "auto",
         use_worktree: Boolean(disk?.config?.use_worktree),
+        owner_device_disabled: Boolean(disk?.config?.owner_device_disabled),
       },
       membership: {
         notify_settings: {
@@ -364,7 +608,25 @@ export function createCodeProjectsService({
             ? disk.membership.notify_settings.muted_kinds.map(String)
             : [],
         },
+        own_settings: isRecord(disk?.membership?.own_settings) ? disk.membership.own_settings : {},
       },
+      usage: isRecord(disk?.usage)
+        ? {
+            input_tokens: Number(disk.usage.input_tokens) || 0,
+            output_tokens: Number(disk.usage.output_tokens) || 0,
+            cache_read_tokens: Number(disk.usage.cache_read_tokens) || 0,
+            cache_write_tokens: Number(disk.usage.cache_write_tokens) || 0,
+            cost_usd: Number(disk.usage.cost_usd) || 0,
+            recent_running_ms: Number(disk.usage.recent_running_ms) || 0,
+          }
+        : {
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cost_usd: 0,
+            recent_running_ms: 0,
+          },
       draft: disk?.draft && typeof disk.draft === "object" ? disk.draft : null,
       readState: disk?.readState && typeof disk.readState === "object"
         ? disk.readState
@@ -469,24 +731,33 @@ export function createCodeProjectsService({
     const lastActivity = role === "coordinator"
       ? (state.messages.at(-1)?.created_at || project.updated_at || createdAt)
       : (thread.lastActivityAt || createdAt);
+    const model = effectiveModelFor(state, role, thread);
+    const sources = (state.config.default_source_urls || []).map((url) => ({ type: "git_repository", url }));
     return {
       id: sessionId,
       title: role === "coordinator" ? `${project.name} chat` : (thread.title || "Thread"),
       status: "active",
+      session_status: workerStatus,
+      lifecycle_status: "active",
       worker_status: workerStatus,
       ...(failed ? { status_bucket: "failed" } : {}),
       connection_status: "connected",
       environment_kind: "byoc",
-      environment_id: "env_this_computer",
+      environment_id: state.config.default_environment_id || DEFAULT_LOCAL_ENV_ID,
       created_at: createdAt,
       updated_at: lastActivity,
       last_event_at: lastActivity,
       config: {
-        model: effectiveModelFor(state, role, thread),
+        model,
         effort_level: effectiveEffortFor(state, thread),
         mcp_connector_ids: [],
         outcomes: [],
-        sources: [],
+        sources,
+      },
+      session_context: {
+        model,
+        outcomes: [],
+        sources,
       },
       external_metadata: {
         without_computer: false,
@@ -575,7 +846,7 @@ export function createCodeProjectsService({
       account_id: account.uuid,
       joined_at: createdAt,
       notify_settings: state.membership.notify_settings,
-      role: "member",
+      role: "owner",
     };
     const needsAttention = threads.filter((t) => {
       if (t.resolvedAt) return false;
@@ -600,6 +871,7 @@ export function createCodeProjectsService({
       visibility: project.is_private === false ? "public" : "private",
       archived: Boolean(project.archived_at),
       archived_at: project.archived_at || null,
+      disabled_by_plan: false,
       ...(state.pausedAt ? { disabled_at: state.pausedAt } : {}),
       created_at: createdAt,
       updated_at: project.updated_at || createdAt,
@@ -608,7 +880,7 @@ export function createCodeProjectsService({
       created_by_account_id: account.uuid,
       caller_own_project: true,
       card_draft_edits_taken: true,
-      caller_relations: ["member"],
+      caller_relations: ["owner", "member"],
       caller_through_group: true,
       members: [member],
       members_truncated: false,
@@ -657,19 +929,21 @@ export function createCodeProjectsService({
   }
 
   // ── 项目 Auto-Memory（/v1/code/memory/channel/* & /memories） ─
-  function listMemoryFiles(uuid) {
-    const dir = projectMemoryDir(uuid);
+  function listMemoryFiles(uuid, { scope = "shared", pathPrefix = "", depth = null } = {}) {
+    const dir = projectMemoryDir(uuid, scope);
     if (!fs.existsSync(dir)) return [];
     const out = [];
-    const walk = (curr, prefix = "") => {
+    const normPrefix = pathPrefix ? sanitizeRelativePath(pathPrefix, { allowEmpty: true }) : "";
+    const walk = (curr, prefix = "", level = 1) => {
       for (const entry of fs.readdirSync(curr, { withFileTypes: true })) {
         if (entry.name.startsWith(".") || out.length >= MAX_MEMORY_FILES) continue;
         const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
         const full = path.join(curr, entry.name);
         if (entry.isSymbolicLink()) continue;
         if (entry.isDirectory()) {
-          walk(full, rel);
+          if (depth === null || level < depth) walk(full, rel, level + 1);
         } else if (entry.isFile()) {
+          if (normPrefix && rel !== normPrefix && !rel.startsWith(`${normPrefix}/`)) continue;
           const stat = fs.statSync(full);
           if (stat.size > MAX_MEMORY_FILE_BYTES) continue;
           const content = fs.readFileSync(full);
@@ -688,12 +962,12 @@ export function createCodeProjectsService({
     return out.sort((a, b) => a.path.localeCompare(b.path));
   }
 
-  function readMemoryFile(uuid, idOrPath) {
-    const files = listMemoryFiles(uuid);
+  function readMemoryFile(uuid, idOrPath, { scope = "shared" } = {}) {
+    const files = listMemoryFiles(uuid, { scope });
     const norm = sanitizeRelativePath(idOrPath);
     const hit = files.find((f) => f.id === idOrPath || (norm && f.relPath === norm));
     if (!hit) return null;
-    const full = path.join(projectMemoryDir(uuid), hit.relPath);
+    const full = path.join(projectMemoryDir(uuid, scope), hit.relPath);
     const content = fs.readFileSync(full, "utf8");
     return {
       id: hit.id,
@@ -704,11 +978,11 @@ export function createCodeProjectsService({
     };
   }
 
-  function writeMemoryFile(uuid, rawPath, content, { mode = "replace", mustNotExist = false } = {}) {
+  function writeMemoryFile(uuid, rawPath, content, { scope = "shared", mode = "replace", mustNotExist = false, expectedSha = null } = {}) {
     const rel = sanitizeRelativePath(rawPath || "MEMORY.md");
     if (!rel) return { error: "Invalid memory path", status: 400 };
     const text = String(content ?? "");
-    const dir = projectMemoryDir(uuid);
+    const dir = projectMemoryDir(uuid, scope);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     const full = path.resolve(dir, rel);
     if (!full.startsWith(path.resolve(dir) + path.sep)) {
@@ -716,6 +990,12 @@ export function createCodeProjectsService({
     }
     if (mustNotExist && fs.existsSync(full)) {
       return { error: "Memory file already exists", status: 409 };
+    }
+    if (expectedSha && fs.existsSync(full)) {
+      const currentSha = crypto.createHash("sha256").update(fs.readFileSync(full)).digest("hex");
+      if (currentSha !== expectedSha) {
+        return { error: "Memory content conflict", status: 409 };
+      }
     }
     let nextText = text;
     if (mode === "append" && fs.existsSync(full)) {
@@ -727,16 +1007,19 @@ export function createCodeProjectsService({
     }
     fs.mkdirSync(path.dirname(full), { recursive: true, mode: 0o700 });
     fs.writeFileSync(full, nextText, { mode: 0o600 });
-    return { item: readMemoryFile(uuid, rel) };
+    return { item: readMemoryFile(uuid, rel, { scope }) };
   }
 
-  function deleteMemoryFile(uuid, idOrPath) {
-    const files = listMemoryFiles(uuid);
+  function deleteMemoryFile(uuid, idOrPath, { scope = "shared", expectedSha = null } = {}) {
+    const files = listMemoryFiles(uuid, { scope });
     const norm = sanitizeRelativePath(idOrPath);
     const hit = files.find((f) => f.id === idOrPath || (norm && f.relPath === norm));
-    if (!hit) return false;
-    fs.rmSync(path.join(projectMemoryDir(uuid), hit.relPath), { force: true });
-    return true;
+    if (!hit) return { deleted: false, status: 404 };
+    if (expectedSha && hit.content_sha256 !== expectedSha) {
+      return { deleted: false, status: 409, error: "Memory content conflict" };
+    }
+    fs.rmSync(path.join(projectMemoryDir(uuid, scope), hit.relPath), { force: true });
+    return { deleted: true, status: 200 };
   }
 
   function buildMemoryContextPrompt(uuid) {
@@ -1240,6 +1523,18 @@ export function createCodeProjectsService({
             if (typeof ev.session_id === "string" && ev.session_id) {
               if (role === "coordinator") state.coordinatorCliSessionId = ev.session_id;
               else thread.cliSessionId = ev.session_id;
+            }
+            if (isRecord(ev.usage)) {
+              state.usage.input_tokens += Number(ev.usage.input_tokens) || 0;
+              state.usage.output_tokens += Number(ev.usage.output_tokens) || 0;
+              state.usage.cache_read_tokens += Number(ev.usage.cache_read_input_tokens ?? ev.usage.cache_read_tokens) || 0;
+              state.usage.cache_write_tokens += Number(ev.usage.cache_creation_input_tokens ?? ev.usage.cache_write_tokens) || 0;
+            }
+            if (typeof ev.total_cost_usd === "number" && Number.isFinite(ev.total_cost_usd)) {
+              state.usage.cost_usd += ev.total_cost_usd;
+            }
+            if (typeof ev.duration_ms === "number" && Number.isFinite(ev.duration_ms)) {
+              state.usage.recent_running_ms += ev.duration_ms;
             }
             if (typeof ev.result === "string" && ev.result.trim()) {
               runState.assistantText = ev.result.trim();
@@ -1967,6 +2262,237 @@ export function createCodeProjectsService({
   function handleRequest(req, res, url, p) {
     const method = req.method;
 
+    // 0. 本机 Git 仓库发现、GitHub 认证模拟与仓库权限核验（供项目设置「资源」标签使用）
+    if (/^\/api\/organizations\/[^/]+\/sync\/github\/auth$/.test(p)) {
+      if (method === "GET") {
+        return json(res, {
+          is_authenticated: true,
+          connected: true,
+          github_account_linked: true,
+          user_login: "local",
+          login: "local",
+          ghe_connections: [],
+        }), true;
+      }
+      if (method === "DELETE") return json(res, { ok: true }), true;
+    }
+    if (/^\/api\/organizations\/[^/]+\/(?:code\/repos|sync\/github\/repos)$/.test(p) && method === "GET") {
+      const { repos } = discoverLocalRepos();
+      return json(res, {
+        repos,
+        data: repos,
+        items: repos,
+        has_more: false,
+        next_cursor: null,
+        source_warnings: [],
+        pagination: { has_more: false, next_cursor: null, total: repos.length, limit: Math.max(repos.length, 100), offset: 0 },
+      }), true;
+    }
+    if (/^\/api\/organizations\/[^/]+\/code\/repos\/all$/.test(p) && method === "GET") {
+      const { repos } = discoverLocalRepos();
+      return json(res, {
+        repos,
+        data: repos,
+        items: repos,
+        has_more: false,
+        next_cursor: null,
+        source_warnings: [],
+        pagination: { has_more: false, next_cursor: null, total: repos.length, limit: Math.max(repos.length, 100), offset: 0 },
+      }), true;
+    }
+    if (/^\/api\/organizations\/[^/]+\/code\/repos\/search$/.test(p) && method === "GET") {
+      const q = String(url.searchParams.get("q") || "").trim().toLowerCase();
+      const { repos } = discoverLocalRepos();
+      const filtered = q
+        ? repos.filter((r) =>
+            r.full_name.toLowerCase().includes(q) ||
+            r.name.toLowerCase().includes(q) ||
+            r.owner.login.toLowerCase().includes(q))
+        : repos;
+      return json(res, {
+        repos: filtered,
+        data: filtered,
+        items: filtered,
+        has_more: false,
+        next_cursor: null,
+        source_warnings: [],
+        pagination: { has_more: false, next_cursor: null, total: filtered.length, limit: Math.max(filtered.length, 100), offset: 0 },
+      }), true;
+    }
+    if (/^\/api\/organizations\/[^/]+\/code\/repos\/resync$/.test(p) && method === "POST") {
+      localReposCache = null;
+      const { repos } = discoverLocalRepos({ force: true });
+      return json(res, { ok: true, count: repos.length }), true;
+    }
+    const singleRepoMatch = /^\/api\/organizations\/[^/]+\/code\/repos\/([^/]+)\/([^/]+)$/.exec(p);
+    if (singleRepoMatch && method === "GET") {
+      let owner = "";
+      let repoName = "";
+      try {
+        owner = decodeURIComponent(singleRepoMatch[1]);
+        repoName = decodeURIComponent(singleRepoMatch[2]);
+      } catch {
+        return json(res, { error: "Invalid repo slug" }, 400), true;
+      }
+      const slug = `${owner}/${repoName}`.toLowerCase();
+      const { repos } = discoverLocalRepos();
+      const hit = repos.find((r) => r.full_name.toLowerCase() === slug);
+      if (hit) return json(res, { repo: hit, ...hit }), true;
+      const syntheticUrl = `https://github.com/${sanitizeRepoSegment(owner, "local")}/${sanitizeRepoSegment(repoName, "repo")}`;
+      const fallback = {
+        id: stableRepoNumericId(slug),
+        name: sanitizeRepoSegment(repoName, "repo"),
+        full_name: `${sanitizeRepoSegment(owner, "local")}/${sanitizeRepoSegment(repoName, "repo")}`,
+        owner: { login: sanitizeRepoSegment(owner, "local") },
+        default_branch: "main",
+        private: true,
+        html_url: syntheticUrl,
+        clone_url: `${syntheticUrl}.git`,
+        url: syntheticUrl,
+        permissions: { admin: true, push: true, pull: true },
+        status: { app_installed: true },
+      };
+      return json(res, { repo: fallback, ...fallback }), true;
+    }
+    if (p === "/v1/code/github/check-repository-access" && method === "POST") {
+      readBody(req, (raw) => {
+        const body = decodeJsonBody(req, raw);
+        const list = Array.isArray(body.repos) ? body.repos : [];
+        json(res, {
+          github_account_linked: true,
+          results: list.map((repo) => ({
+            repo: String(repo),
+            outcome: "REPOSITORY_ACCESS_OUTCOME_ALLOWED",
+          })),
+        });
+      });
+      return true;
+    }
+    if (p === "/v1/code/github/org-connection/installations-status" && method === "GET") {
+      return json(res, {
+        installations: [{
+          installation_id: "local",
+          github_account_login: "local",
+          github_account_type: "User",
+          status: "active",
+        }],
+        ghe_configurations: [],
+        org_connection: { status: "active" },
+        connected: true,
+        viewer: { login: "local" },
+        viewer_github_token_missing: false,
+      }), true;
+    }
+    if (p === "/v1/code/github/org-connection/link-check" && method === "POST") {
+      return readBody(req, () => json(res, { linked: true, can_link: true, status: "linked" })), true;
+    }
+    if (p === "/v1/code/github/get-batch-branch-status" && method === "POST") {
+      return readBody(req, () => json(res, { results: [], statuses: [] })), true;
+    }
+    if (p === "/v1/code/repository-trust" && method === "GET") {
+      const { repos } = discoverLocalRepos();
+      return json(res, {
+        repositories: repos.map((r) => ({ repository: r.full_name, url: r.html_url, trusted: true })),
+      }), true;
+    }
+
+    // 0.5 本机 BYOC 环境接口（/v1/environment_providers/* 与 /v1/environments*）
+    if (/^\/v1\/environment_providers\/private\/organizations\/[^/]+\/environments$/.test(p) && method === "GET") {
+      const envs = listLocalEnvironments({ includeArchived: false });
+      return json(res, { environments: envs, data: envs, has_more: false }), true;
+    }
+    if (/^\/v1\/environment_providers\/private\/organizations\/[^/]+\/cloud\/create$/.test(p) && method === "POST") {
+      readBody(req, (raw) => {
+        const body = decodeJsonBody(req, raw);
+        const id = makeId("env");
+        const at = nowIso();
+        const created = {
+          id,
+          environment_id: id,
+          name: typeof body.name === "string" && body.name.trim() ? body.name.trim().slice(0, 120) : "Local Environment",
+          kind: "byoc",
+          state: "active",
+          created_at: at,
+          updated_at: at,
+          config: isRecord(body.config) ? body.config : {},
+        };
+        customEnvironments.push(created);
+        saveEnvironments();
+        json(res, { environment: created, ...created }, 201);
+      });
+      return true;
+    }
+    if (p === "/v1/environments") {
+      if (method === "GET") {
+        const includeArchived = url.searchParams.get("include_archived") === "true";
+        const envs = listLocalEnvironments({ includeArchived });
+        return json(res, { environments: envs, data: envs, has_more: false }), true;
+      }
+      if (method === "POST") {
+        readBody(req, (raw) => {
+          const body = decodeJsonBody(req, raw);
+          const id = makeId("env");
+          const at = nowIso();
+          const created = {
+            id,
+            environment_id: id,
+            name: typeof body.name === "string" && body.name.trim() ? body.name.trim().slice(0, 120) : "Local Environment",
+            kind: "byoc",
+            state: "active",
+            created_at: at,
+            updated_at: at,
+            config: isRecord(body.config) ? body.config : {},
+          };
+          customEnvironments.push(created);
+          saveEnvironments();
+          json(res, { environment: created, ...created }, 201);
+        });
+        return true;
+      }
+    }
+    const envItemMatch = /^\/v1\/environments\/([^/]+)(\/archive|\/work\/stats)?$/.exec(p);
+    if (envItemMatch) {
+      let envId = "";
+      try { envId = decodeURIComponent(envItemMatch[1]); } catch { return json(res, { error: "Invalid environment id" }, 400), true; }
+      if (envId === "bridge") return false;
+      const envSub = envItemMatch[2] || "";
+      const allEnvs = listLocalEnvironments({ includeArchived: true });
+      const hit = allEnvs.find((e) => e.environment_id === envId || e.id === envId);
+      if (!hit) return false;
+      if (envSub === "/work/stats" && method === "GET") {
+        return json(res, { active_sessions: activeRuns.size, queued_sessions: 0 }), true;
+      }
+      if (envSub === "/archive" && method === "POST") {
+        if (envId !== DEFAULT_LOCAL_ENV_ID) {
+          hit.state = "archived";
+          hit.updated_at = nowIso();
+          saveEnvironments();
+        }
+        return json(res, { environment: hit, ...hit }), true;
+      }
+      if (!envSub && method === "GET") return json(res, { environment: hit, ...hit }), true;
+      if (!envSub && (method === "POST" || method === "PATCH")) {
+        readBody(req, (raw) => {
+          const body = decodeJsonBody(req, raw);
+          if (envId !== DEFAULT_LOCAL_ENV_ID) {
+            if (typeof body.name === "string" && body.name.trim()) hit.name = body.name.trim().slice(0, 120);
+            if (isRecord(body.config)) hit.config = { ...(hit.config || {}), ...body.config };
+            hit.updated_at = nowIso();
+            saveEnvironments();
+          }
+          json(res, { environment: hit, ...hit });
+        });
+        return true;
+      }
+      if (!envSub && method === "DELETE") {
+        if (envId !== DEFAULT_LOCAL_ENV_ID) {
+          customEnvironments = customEnvironments.filter((e) => e.environment_id !== envId);
+          saveEnvironments();
+        }
+        return json(res, { ok: true }), true;
+      }
+    }
+
     // 1. 项目默认模型配置：/v1/code/channel_model_defaults
     if (p === "/v1/code/channel_model_defaults") {
       if (method === "GET") return json(res, { defaults: { ...modelDefaults } }), true;
@@ -1986,9 +2512,48 @@ export function createCodeProjectsService({
       }
     }
 
-    // 2. 全局通知与全局频道 SSE：/v1/code/notifications、/v1/code/channels/stream
+    // 2. 全局通知、辅助列表、心跳与全局频道 SSE
     if (p === "/v1/code/notifications" && method === "GET") {
       return json(res, { data: [], notifications: [], has_more: false, next_cursor: null }), true;
+    }
+    if (p === "/v1/code/notifications/summary" && method === "GET") {
+      return json(res, { unread_count: 0, total_unread: 0, channels: {} }), true;
+    }
+    if (p === "/v1/code/notifications/mark_seen" && method === "POST") {
+      return readBody(req, () => json(res, { ok: true })), true;
+    }
+    if (p === "/v1/code/connector-sign-ins:report" && method === "POST") {
+      return readBody(req, () => json(res, { outcome: "skipped" })), true;
+    }
+    if (p === "/v1/code/sessions/heartbeat_check" && method === "POST") {
+      return readBody(req, () => json(res, { alive: true, sessions: {} })), true;
+    }
+    if (p === "/v1/code/sessions/watch" && method === "GET") {
+      res.writeHead(200, {
+        "content-type": "text/event-stream",
+        "cache-control": "no-store",
+        connection: "keep-alive",
+      });
+      res.write(`event: caught_up\ndata: {}\n\n`);
+      const ka = setInterval(() => {
+        if (res.writableEnded || res.destroyed) return clearInterval(ka);
+        try { res.write(":keepalive\n\n"); } catch { clearInterval(ka); }
+      }, SSE_KEEPALIVE_MS);
+      ka.unref?.();
+      req.on("close", () => clearInterval(ka));
+      return true;
+    }
+    if (p === "/v1/code/spaces" && method === "GET") {
+      return json(res, { data: [], spaces: [], has_more: false, next_cursor: null }), true;
+    }
+    if (p === "/v1/code/project-templates" && method === "GET") {
+      return json(res, { data: [], templates: [], has_more: false }), true;
+    }
+    if (p === "/v1/code/runners/self-hosted/pools" && method === "GET") {
+      return json(res, { data: [], pools: [], has_more: false, next_cursor: null }), true;
+    }
+    if (p === "/v1/code/environment-repositories" && method === "GET") {
+      return json(res, { data: [], repositories: [], has_more: false }), true;
     }
 
     if (p === "/v1/code/channels/stream" && method === "GET") {
@@ -2121,14 +2686,17 @@ export function createCodeProjectsService({
       return true;
     }
 
-    // 6. 项目 Auto-Memory 独立路由：/v1/code/memory/channel/:chanId(/:memId)?
-    const memRoute = /^\/v1\/code\/memory\/channel\/([^/]+)(?:\/([^/]+))?$/.exec(p);
+    // 6. 项目 Auto-Memory 独立路由：
+    //    官方客户端调用 /v1/code/memory/channel/:chanId(/member)?/memories(/:memId)?，同时兼容旧路径
+    const memRoute = /^\/v1\/code\/memory\/channel\/([^/]+)(?:\/(member))?(?:\/(memories)(?:\/([^/]+))?|\/([^/]+))?$/.exec(p);
     if (memRoute) {
       let rawChan;
       let memId = null;
+      const scope = memRoute[2] === "member" ? "member" : "shared";
       try {
         rawChan = decodeURIComponent(memRoute[1]);
-        if (memRoute[2]) memId = decodeURIComponent(memRoute[2]);
+        if (memRoute[4]) memId = decodeURIComponent(memRoute[4]);
+        else if (memRoute[5]) memId = decodeURIComponent(memRoute[5]);
       } catch {
         return channelNotFound(res), true;
       }
@@ -2136,13 +2704,23 @@ export function createCodeProjectsService({
       if (!project) return channelNotFound(res), true;
       if (!memId) {
         if (method === "GET") {
-          return json(res, { data: listMemoryFiles(project.uuid).map(({ relPath, ...rest }) => rest) }), true;
+          const pathPrefix = url.searchParams.get("path_prefix") || "";
+          const rawDepth = url.searchParams.get("depth");
+          const depth = rawDepth !== null && /^\d+$/.test(rawDepth) ? Number.parseInt(rawDepth, 10) : null;
+          const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 100, 1), 200);
+          const offset = Math.max(Number(url.searchParams.get("page")) || 0, 0);
+          const all = listMemoryFiles(project.uuid, { scope, pathPrefix, depth })
+            .map(({ relPath, ...rest }) => rest);
+          const page = all.slice(offset, offset + limit);
+          const hasMore = offset + limit < all.length;
+          // 注意：官方前端按 `while (page !== undefined)` 翻页，无下一页时绝不能返回 next_page: null
+          return json(res, hasMore ? { data: page, next_page: String(offset + limit) } : { data: page }), true;
         }
         if (method === "POST") {
           readBody(req, (raw) => {
             const body = decodeJsonBody(req, raw);
             const mustNotExist = body?.precondition?.type === "not_exists";
-            const out = writeMemoryFile(project.uuid, body.path || "MEMORY.md", body.content, { mustNotExist });
+            const out = writeMemoryFile(project.uuid, body.path || "MEMORY.md", body.content, { scope, mustNotExist });
             if (out.error) return json(res, { error: out.error }, out.status || 400);
             json(res, out.item, 201);
           });
@@ -2150,23 +2728,28 @@ export function createCodeProjectsService({
         }
       } else {
         if (method === "GET") {
-          const item = readMemoryFile(project.uuid, memId);
+          const item = readMemoryFile(project.uuid, memId, { scope });
           return item ? json(res, item) : json(res, { error: "Memory not found" }, 404), true;
         }
-        if (method === "PUT" || method === "PATCH") {
+        if (method === "POST" || method === "PUT" || method === "PATCH") {
           readBody(req, (raw) => {
             const body = decodeJsonBody(req, raw);
-            const existing = readMemoryFile(project.uuid, memId);
+            const existing = readMemoryFile(project.uuid, memId, { scope });
             const targetPath = existing ? existing.path : (body.path || memId);
-            const out = writeMemoryFile(project.uuid, targetPath, body.content);
+            const expectedSha = body?.precondition?.type === "content_sha256" && typeof body.precondition.content_sha256 === "string"
+              ? body.precondition.content_sha256
+              : null;
+            const out = writeMemoryFile(project.uuid, targetPath, body.content, { scope, expectedSha });
             if (out.error) return json(res, { error: out.error }, out.status || 400);
             json(res, out.item);
           });
           return true;
         }
         if (method === "DELETE") {
-          const deleted = deleteMemoryFile(project.uuid, memId);
-          return deleted ? json(res, { ok: true }) : json(res, { error: "Memory not found" }, 404), true;
+          const expectedSha = url.searchParams.get("expected_content_sha256") || null;
+          const result = deleteMemoryFile(project.uuid, memId, { scope, expectedSha });
+          if (result.deleted) return json(res, { ok: true }), true;
+          return json(res, { error: result.error || "Memory not found" }, result.status || 404), true;
         }
       }
       return false;
@@ -2184,7 +2767,8 @@ export function createCodeProjectsService({
       const threadRootId = role === "thread" ? thread.id : null;
 
       if (!sSub && method === "GET") {
-        return json(res, { session: sessionView(project, state, role, thread) }), true;
+        const view = sessionView(project, state, role, thread);
+        return json(res, { ...view, session: view }), true;
       }
       if (sSub === "/ping") {
         return json(res, {}), true;
@@ -2337,8 +2921,19 @@ export function createCodeProjectsService({
           if (typeof body.system_prompt_addendum === "string") {
             state.config.system_prompt_addendum = body.system_prompt_addendum.slice(0, MAX_SYSTEM_PROMPT_BYTES);
           }
+          if (typeof body.default_environment_id === "string" && body.default_environment_id.trim()) {
+            state.config.default_environment_id = body.default_environment_id.trim();
+          }
+          if (Array.isArray(body.default_source_urls)) {
+            state.config.default_source_urls = [...new Set(
+              body.default_source_urls.map((u) => String(u || "").trim()).filter(Boolean),
+            )];
+          }
           if (typeof body.workspace_dir === "string" && body.workspace_dir.trim()) {
             state.config.workspace_dir = body.workspace_dir.trim();
+          } else if (state.config.default_source_urls.length) {
+            const mapped = resolveLocalWorkspaceForSourceUrls(state.config.default_source_urls);
+            if (mapped) state.config.workspace_dir = mapped;
           }
           if (idempKey) state.idempotency[idempKey] = true;
           persistState(project);
@@ -2430,25 +3025,43 @@ export function createCodeProjectsService({
       return invalidReason(res, 400, "cannot_leave_own_project", "Local single-user project cannot be left"), true;
     }
 
-    // 项目配置：/config
+    // 项目配置：/config（所有字段均位于 config 对象内以对齐 c2be7acad，并保留顶层 default_environment_id 兼容）
     if (sub === "/config") {
-      const configPayload = (threadsOffCount = undefined) => ({
-        channel_id: chanId,
-        default_environment_id: "env_this_computer",
-        config: {
-          system_prompt_addendum: state.config.system_prompt_addendum || "",
-          system_prompt_addendum_max_bytes: MAX_SYSTEM_PROMPT_BYTES,
-          channel_session_model: state.config.channel_session_model || undefined,
-          inherited_channel_session_model: effectiveModelFor(state, "coordinator"),
-          default_model: state.config.default_model || undefined,
-          default_effort_level: state.config.default_effort_level || undefined,
-          inherited_default_model: effectiveModelFor(state, "thread"),
-          workspace_dir: state.config.workspace_dir || "",
-          permission_mode: state.config.permission_mode || "auto",
-          use_worktree: Boolean(state.config.use_worktree),
-        },
-        ...(threadsOffCount !== undefined ? { threads_off_model_count: threadsOffCount } : {}),
-      });
+      const configPayload = (threadsOffCount = undefined) => {
+        const envId = state.config.default_environment_id || undefined;
+        const lifecycle = state.config.thread_lifecycle || { quiet_after_days: null, auto_resolve_days: null };
+        return {
+          channel_id: chanId,
+          default_environment_id: envId || DEFAULT_LOCAL_ENV_ID,
+          config: {
+            ...(envId ? { default_environment_id: envId } : {}),
+            default_source_urls: Array.isArray(state.config.default_source_urls) ? state.config.default_source_urls : [],
+            system_prompt_addendum: state.config.system_prompt_addendum || "",
+            system_prompt_addendum_max_bytes: MAX_SYSTEM_PROMPT_BYTES,
+            channel_session_model: state.config.channel_session_model || undefined,
+            inherited_channel_session_model: effectiveModelFor(state, "coordinator"),
+            channel_session_effort_level: state.config.channel_session_effort_level || undefined,
+            channel_session_effort_offered: true,
+            default_model: state.config.default_model || undefined,
+            default_effort_level: state.config.default_effort_level || undefined,
+            inherited_default_model: effectiveModelFor(state, "thread"),
+            memory_sensitive_filter: Boolean(state.config.memory_sensitive_filter),
+            use_account_memory: state.config.use_account_memory !== false,
+            limit_auto_continue: Boolean(state.config.limit_auto_continue),
+            allow_worker_chrome: Boolean(state.config.allow_worker_chrome),
+            thread_lifecycle: {
+              quiet_after_days: lifecycle.quiet_after_days ?? 7,
+              auto_resolve_days: lifecycle.auto_resolve_days ?? 30,
+              quiet_after_days_is_default: lifecycle.quiet_after_days === null,
+              auto_resolve_days_is_default: lifecycle.auto_resolve_days === null,
+            },
+            workspace_dir: state.config.workspace_dir || "",
+            permission_mode: state.config.permission_mode || "auto",
+            use_worktree: Boolean(state.config.use_worktree),
+          },
+          ...(threadsOffCount !== undefined ? { threads_off_model_count: threadsOffCount } : {}),
+        };
+      };
       if (method === "GET") return json(res, configPayload()), true;
       if (method === "PATCH" || method === "PUT") {
         readBody(req, (raw) => {
@@ -2463,13 +3076,62 @@ export function createCodeProjectsService({
             state.config.system_prompt_addendum = body.system_prompt_addendum;
             project.prompt_template = body.system_prompt_addendum;
           }
+          if (body.clear_default_environment_id === true) state.config.default_environment_id = null;
+          else if (typeof body.default_environment_id === "string") {
+            state.config.default_environment_id = body.default_environment_id.trim() || null;
+          }
+          let reposTouched = false;
+          if (body.clear_default_source_urls === true) {
+            state.config.default_source_urls = [];
+            reposTouched = true;
+          } else if (Array.isArray(body.default_source_urls)) {
+            state.config.default_source_urls = [...new Set(
+              body.default_source_urls.map((u) => String(u || "").trim()).filter(Boolean),
+            )];
+            reposTouched = true;
+          }
+          if (Array.isArray(body.add_source_urls) && body.add_source_urls.length) {
+            const merged = new Set(state.config.default_source_urls || []);
+            for (const u of body.add_source_urls) {
+              const s = String(u || "").trim();
+              if (s) merged.add(s);
+            }
+            state.config.default_source_urls = [...merged];
+            reposTouched = true;
+          }
+          if (Array.isArray(body.remove_source_urls) && body.remove_source_urls.length) {
+            const drop = new Set(body.remove_source_urls.map((u) => String(u || "").trim().toLowerCase()));
+            state.config.default_source_urls = (state.config.default_source_urls || []).filter(
+              (u) => !drop.has(u.toLowerCase()),
+            );
+            reposTouched = true;
+          }
           if (body.clear_channel_session_model) state.config.channel_session_model = null;
           else if (typeof body.channel_session_model === "string") state.config.channel_session_model = body.channel_session_model.trim() || null;
+          if (body.clear_channel_session_effort_level) state.config.channel_session_effort_level = null;
+          else if (typeof body.channel_session_effort_level === "string") state.config.channel_session_effort_level = body.channel_session_effort_level.trim() || null;
           if (body.clear_default_model) state.config.default_model = null;
           else if (typeof body.default_model === "string") state.config.default_model = body.default_model.trim() || null;
           if (body.clear_default_effort_level) state.config.default_effort_level = null;
           else if (typeof body.default_effort_level === "string") state.config.default_effort_level = body.default_effort_level.trim() || null;
-          if (typeof body.workspace_dir === "string") state.config.workspace_dir = body.workspace_dir.trim();
+          if (typeof body.memory_sensitive_filter === "boolean") state.config.memory_sensitive_filter = body.memory_sensitive_filter;
+          if (typeof body.use_account_memory === "boolean") state.config.use_account_memory = body.use_account_memory;
+          if (typeof body.limit_auto_continue === "boolean") state.config.limit_auto_continue = body.limit_auto_continue;
+          if (typeof body.allow_worker_chrome === "boolean") state.config.allow_worker_chrome = body.allow_worker_chrome;
+          if (!isRecord(state.config.thread_lifecycle)) {
+            state.config.thread_lifecycle = { quiet_after_days: null, auto_resolve_days: null };
+          }
+          if (body.clear_quiet_after_days === true) state.config.thread_lifecycle.quiet_after_days = null;
+          else if (typeof body.quiet_after_days === "number") state.config.thread_lifecycle.quiet_after_days = body.quiet_after_days;
+          if (body.clear_auto_resolve_days === true) state.config.thread_lifecycle.auto_resolve_days = null;
+          else if (typeof body.auto_resolve_days === "number") state.config.thread_lifecycle.auto_resolve_days = body.auto_resolve_days;
+
+          if (typeof body.workspace_dir === "string") {
+            state.config.workspace_dir = body.workspace_dir.trim();
+          } else if (reposTouched) {
+            const mapped = resolveLocalWorkspaceForSourceUrls(state.config.default_source_urls);
+            if (mapped) state.config.workspace_dir = mapped;
+          }
           if (typeof body.permission_mode === "string" && SAFE_PERMISSION_MODES.has(body.permission_mode)) {
             state.config.permission_mode = body.permission_mode;
           }
@@ -2499,6 +3161,83 @@ export function createCodeProjectsService({
         return true;
       }
       return false;
+    }
+
+    // 重启总控 Worker：/worker/restart
+    if (sub === "/worker/restart" && method === "POST") {
+      readBody(req, () => {
+        interruptSession(state.coordinatorSessionId);
+        state.coordinatorCliSessionId = null;
+        project.updated_at = nowIso();
+        persistState(project);
+        emitSse(chanId, "session_activity", {
+          session_id: state.coordinatorSessionId,
+          thread_root_id: null,
+          working: false,
+          at: nowIso(),
+        });
+        json(res, {
+          ok: true,
+          recycled: true,
+          overview_session_id: state.coordinatorSessionId,
+        });
+      });
+      return true;
+    }
+
+    // 项目用量汇总：/usage
+    if (sub === "/usage" && method === "GET") {
+      const u = state.usage || {};
+      return json(res, {
+        totals: {
+          input_tokens: Number(u.input_tokens) || 0,
+          output_tokens: Number(u.output_tokens) || 0,
+          cache_read_tokens: Number(u.cache_read_tokens) || 0,
+          cache_write_tokens: Number(u.cache_write_tokens) || 0,
+        },
+        recent_running_ms: Number(u.recent_running_ms) || 0,
+        cost_usd: Number(u.cost_usd) || 0,
+        truncated: false,
+      }), true;
+    }
+
+    // 消息搜索与提及：/messages:search、/mentions
+    if (sub === "/messages:search" && method === "POST") {
+      readBody(req, (raw) => {
+        const body = decodeJsonBody(req, raw);
+        const q = String(body.query || body.q || "").trim().toLowerCase();
+        const limit = Math.min(Math.max(Number(body.limit) || 50, 1), 200);
+        const allMsgs = [
+          ...state.messages,
+          ...Object.values(state.threads).flatMap((t) => t.messages || []),
+        ].filter((m) => !m.server_notice);
+        const hits = q
+          ? allMsgs.filter((m) => String(m.body || "").toLowerCase().includes(q)).slice(-limit).reverse()
+          : allMsgs.slice(-limit).reverse();
+        json(res, { data: hits, messages: hits, has_more: false, next_cursor: null });
+      });
+      return true;
+    }
+    if (sub === "/mentions" && method === "GET") {
+      return json(res, { data: [], has_more: false, next_cursor: null }), true;
+    }
+
+    // 从已有会话创建线程：/session_threads
+    if (sub === "/session_threads" && method === "POST") {
+      readBody(req, (raw) => {
+        const body = decodeJsonBody(req, raw);
+        const thread = createWorkerThread(project, state, {
+          title: typeof body.title === "string" && body.title.trim() ? body.title.trim() : "Session thread",
+          prompt: typeof body.prompt === "string" ? body.prompt.trim() : "",
+          createdByAccount: true,
+        });
+        json(res, {
+          thread_root_id: thread.id,
+          session_id: thread.sessionId,
+          message: threadRootView(project, state, thread),
+        }, 201);
+      });
+      return true;
     }
 
     // 时间线：/timeline
@@ -3013,7 +3752,12 @@ export function createCodeProjectsService({
 
     // 成员、通知、已读、草稿、在线状态及辅助页面端点
     if (sub === "/membership") {
-      if (method === "GET") return json(res, { notify_settings: state.membership.notify_settings }), true;
+      if (method === "GET") {
+        return json(res, {
+          notify_settings: state.membership.notify_settings,
+          own_settings: state.membership.own_settings || {},
+        }), true;
+      }
       if (method === "PATCH" || method === "PUT") {
         readBody(req, (raw) => {
           const body = decodeJsonBody(req, raw);
@@ -3025,15 +3769,21 @@ export function createCodeProjectsService({
                 : [],
             };
           }
+          if (isRecord(body.own_settings)) {
+            state.membership.own_settings = { ...(state.membership.own_settings || {}), ...body.own_settings };
+          }
           persistState(project);
-          json(res, { notify_settings: state.membership.notify_settings });
+          json(res, {
+            notify_settings: state.membership.notify_settings,
+            own_settings: state.membership.own_settings || {},
+          });
         });
         return true;
       }
     }
     if (sub === "/members" && method === "GET") {
       return json(res, {
-        data: [{ account_id: account.uuid, joined_at: project.created_at || nowIso(), role: "member", notify_settings: state.membership.notify_settings }],
+        data: [{ account_id: account.uuid, joined_at: project.created_at || nowIso(), role: "owner", notify_settings: state.membership.notify_settings }],
         members_truncated: false,
       }), true;
     }
@@ -3069,9 +3819,11 @@ export function createCodeProjectsService({
     }
     if (sub === "/client/presence") return json(res, { ok: true }), true;
     if (sub === "/headroom") return json(res, { allowed: true, remaining: 999 }), true;
-    if (sub === "/custom_views") {
-      if (method === "GET") return json(res, { data: state.customViews }), true;
-      if (method === "POST") {
+    const customViewSub = /^\/custom_views(?:\/([^/]+))?$/.exec(sub);
+    if (customViewSub) {
+      const viewId = customViewSub[1] ? decodeURIComponent(customViewSub[1]) : null;
+      if (!viewId && method === "GET") return json(res, { data: state.customViews }), true;
+      if (!viewId && method === "POST") {
         readBody(req, (raw) => {
           const view = { id: makeId("view"), ...decodeJsonBody(req, raw), created_at: nowIso() };
           state.customViews.push(view);
@@ -3080,24 +3832,64 @@ export function createCodeProjectsService({
         });
         return true;
       }
+      if (viewId && (method === "PATCH" || method === "PUT")) {
+        readBody(req, (raw) => {
+          const body = decodeJsonBody(req, raw);
+          const hit = state.customViews.find((v) => v.id === viewId);
+          if (!hit) return json(res, { error: "Custom view not found" }, 404);
+          if (typeof body.title === "string" && body.title.trim()) hit.title = body.title.trim().slice(0, 200);
+          persistState(project);
+          json(res, { custom_view: hit });
+        });
+        return true;
+      }
+      if (viewId && method === "DELETE") {
+        state.customViews = state.customViews.filter((v) => v.id !== viewId);
+        persistState(project);
+        return json(res, { ok: true }), true;
+      }
     }
     if (sub === "/pull_requests") return json(res, { data: [] }), true;
     if (sub === "/home_sections") return json(res, { data: [] }), true;
-    if (sub === "/plugins") return json(res, { data: [] }), true;
+    if (sub === "/plugins") {
+      if (method === "POST") return readBody(req, () => json(res, { ok: true, data: [] })), true;
+      return json(res, { data: [] }), true;
+    }
     if (sub === "/artifacts") return json(res, { data: [] }), true;
     if (sub === "/attachments" || sub.startsWith("/attachments/")) return json(res, { data: [] }), true;
     if (sub.startsWith("/attached_outputs/")) return invalidReason(res, 404, "output_not_found"), true;
     if (sub === "/private_notices") return json(res, { data: [] }), true;
     if (sub === "/status_page/refresh") return json(res, { ok: true }), true;
+    if (sub === "/owner-device-disabled" && method === "POST") {
+      readBody(req, (raw) => {
+        const body = decodeJsonBody(req, raw);
+        state.config.owner_device_disabled = body.disabled === true;
+        persistState(project);
+        json(res, { disabled: state.config.owner_device_disabled });
+      });
+      return true;
+    }
+    if (sub === "/remote-control-worktree" && method === "POST") {
+      readBody(req, (raw) => {
+        const body = decodeJsonBody(req, raw);
+        state.config.use_worktree = body.worktree === true;
+        persistState(project);
+        json(res, { worktree: state.config.use_worktree });
+      });
+      return true;
+    }
     if (sub === "/remote-control-preapproval" || sub.startsWith("/remote-control-preapproval/")) {
       const preapprovalView = () => {
         const folder = state.config.workspace_dir || "";
         const folderRows = folder ? [{ path: folder, confirmed: true }] : [];
         return {
-          enabled: Boolean(folder),
+          state: state.config.owner_device_disabled ? "inactive" : "active",
+          enabled: !state.config.owner_device_disabled && Boolean(folder),
+          worktree: Boolean(state.config.use_worktree),
+          machines: [{ environment_id: DEFAULT_LOCAL_ENV_ID, name: builtInLocalEnvironment().name, online: true }],
           preapproval: {
-            enabled: Boolean(folder),
-            environment_id: "env_this_computer",
+            enabled: !state.config.owner_device_disabled && Boolean(folder),
+            environment_id: state.config.default_environment_id || DEFAULT_LOCAL_ENV_ID,
             folders: folderRows,
           },
           folders: folderRows,
@@ -3107,17 +3899,23 @@ export function createCodeProjectsService({
       if (method === "POST" || method === "PUT" || method === "PATCH") {
         readBody(req, (raw) => {
           const body = decodeJsonBody(req, raw);
-          const candidate = typeof body.folder_path === "string" ? body.folder_path
-            : typeof body.folderPath === "string" ? body.folderPath
-              : typeof body.path === "string" ? body.path : "";
-          if (candidate.trim()) {
-            state.config.workspace_dir = candidate.trim();
-            persistState(project);
-            changed();
-          } else if (body.enabled === false) {
+          if (body.remove_all === true || body.enabled === false) {
             state.config.workspace_dir = "";
             persistState(project);
             changed();
+          } else {
+            const firstFromArray = Array.isArray(body.folders) && body.folders.length
+              ? (typeof body.folders[0] === "string" ? body.folders[0] : body.folders[0]?.path)
+              : Array.isArray(body.paths) && body.paths.length ? body.paths[0] : "";
+            const candidate = typeof body.folder_path === "string" ? body.folder_path
+              : typeof body.folderPath === "string" ? body.folderPath
+                : typeof body.path === "string" ? body.path
+                  : typeof firstFromArray === "string" ? firstFromArray : "";
+            if (candidate.trim()) {
+              state.config.workspace_dir = candidate.trim();
+              persistState(project);
+              changed();
+            }
           }
           json(res, preapprovalView());
         });
@@ -3130,6 +3928,12 @@ export function createCodeProjectsService({
         return json(res, preapprovalView()), true;
       }
       return json(res, preapprovalView()), true;
+    }
+    if (/^\/(?:setup-proposals|project-proposals|skill-proposals)\/[^/]+\/(?:resolve|items(?::apply|\/[^/]+\/apply))$/.test(sub) && method === "POST") {
+      return readBody(req, () => json(res, { ok: true, applied: { result: {} } })), true;
+    }
+    if (/^\/issue-reports\/[^/]+\/dismiss$/.test(sub) && method === "POST") {
+      return readBody(req, () => json(res, { ok: true })), true;
     }
     if (sub === "/connector-sign-ins:report") return json(res, { outcome: "skipped" }), true;
 
