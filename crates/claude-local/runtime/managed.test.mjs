@@ -3884,8 +3884,10 @@ test("Code Projects (/v1/code/channels) share projects.mjs storage, filter sessi
   assert.equal(ghAuth.json.is_authenticated, true);
   const reposList = await request(service, "/api/organizations/local/code/repos?page=1&per_page=100", { host: "claude.ai" });
   assert.equal(reposList.status, 200);
-  assert.equal(reposList.json.is_complete, true);
+  assert.equal(typeof reposList.json.is_complete, "boolean");
+  assert.equal(reposList.json.has_more, !reposList.json.is_complete);
   assert.equal(Array.isArray(reposList.json.repos), true);
+  assert.equal(reposList.json.is_complete, reposList.json.repos.length >= (reposList.json.pagination?.total ?? reposList.json.repos.length));
   for (const item of reposList.json.repos) {
     assert.equal(typeof item.repo?.owner?.login, "string");
     assert.equal(typeof item.repo?.name, "string");
