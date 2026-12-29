@@ -31,6 +31,7 @@ let model = null;
 let effort = null;
 let systemPrompt = "";
 let permissionTool = null;
+const addDirs = [];
 let prompt = "";
 
 for (let i = 0; i < argv.length; i += 1) {
@@ -40,6 +41,7 @@ for (let i = 0; i < argv.length; i += 1) {
   if (a === "--resume") { resumeId = argv[++i]; continue; }
   if (a === "--model") { model = argv[++i]; continue; }
   if (a === "--effort") { effort = argv[++i]; continue; }
+  if (a === "--add-dir") { addDirs.push(argv[++i]); continue; }
   if (a === "--append-system-prompt") { systemPrompt = argv[++i]; continue; }
   if (a === "--permission-prompt-tool") { permissionTool = argv[++i]; continue; }
   if (a === "--output-format") { i += 1; continue; }
@@ -49,6 +51,7 @@ for (let i = 0; i < argv.length; i += 1) {
 
 const logEntry = {
   cwd: process.cwd(),
+  addDirs,
   resumeId,
   model,
   effort,
@@ -331,10 +334,18 @@ before(async () => {
   const fakeRepoLocal = path.join(tmpDir, "repos", "sandbox-tool");
   fs.mkdirSync(fakeRepoLocal, { recursive: true });
   execFileSync("git", ["init", "-b", "dev"], { cwd: fakeRepoLocal, stdio: "ignore" });
+  const fakePlainDir = path.join(tmpDir, "notes", "plain-notes");
+  fs.mkdirSync(fakePlainDir, { recursive: true });
+  const fakeCjkDir = path.join(tmpDir, "notes", "项目资料");
+  fs.mkdirSync(fakeCjkDir, { recursive: true });
+  const fakeUntrackedDir = path.join(tmpDir, "custom-area", "design-docs");
+  fs.mkdirSync(path.join(fakeUntrackedDir, "specs"), { recursive: true });
   fs.writeFileSync(fakeClaudeJson, JSON.stringify({
     projects: {
       [fakeRepoAlpha]: {},
       [fakeRepoLocal]: {},
+      [fakePlainDir]: {},
+      [fakeCjkDir]: {},
       [path.join(tmpDir, "non-existent")]: {},
     },
   }));
@@ -949,6 +960,47 @@ test("Settings audit: owner permissions, official /memories paths, local git rep
   });
   assert.ok(slugs.includes("demo-org/demo-alpha"));
   assert.ok(slugs.includes("local/sandbox-tool"));
+  assert.ok(slugs.includes("local/plain-notes"));
+  // Non-ASCII folder name receives a valid ASCII slug matching frontend G8 regex [A-Za-z0-9._-]+
+  const cjkSearch = await reqJson(port, `/api/organizations/org-1/code/repos/search?q=${encodeURIComponent("项目资料")}`);
+  assert.equal(cjkSearch.status, 200);
+  assert.equal(cjkSearch.json.length, 1);
+  assert.equal(cjkSearch.json[0].repo.owner.login, "local");
+  assert.match(cjkSearch.json[0].repo.name, /^[A-Za-z0-9._-]+$/);
+
+  // Direct local path search discovers untracked non-Git folder and completes immediate child directories
+  const untrackedPath = path.join(tmpDir, "custom-area", "design-docs");
+  const directPathSearch = await reqJson(port, `/api/organizations/org-1/code/repos/search?q=${encodeURIComponent(untrackedPath)}`);
+  assert.equal(directPathSearch.status, 200);
+  assert.ok(directPathSearch.json.some((e) => e.repo.full_name === "local/design-docs"));
+  const childBrowse = await reqJson(port, `/api/organizations/org-1/code/repos/search?q=${encodeURIComponent(`${untrackedPath}/`)}`);
+  assert.equal(childBrowse.status, 200);
+  assert.ok(childBrowse.json.some((e) => e.repo.full_name === "local/specs"));
+
+  // Binding a non-Git local folder + second local dir updates workspace_dir & source_dir_map and passes --add-dir
+  const nonGitPatch = await reqJson(port, `/v1/code/channels/${chanId}/config`, {
+    method: "PATCH",
+    body: {
+      default_source_urls: ["https://github.com/local/design-docs", "https://github.com/local/plain-notes"],
+    },
+  });
+  assert.equal(nonGitPatch.status, 200);
+  assert.equal(nonGitPatch.json.config.workspace_dir, untrackedPath);
+
+  const cliLogsBefore = fs.existsSync(cliLogFile) ? fs.readFileSync(cliLogFile, "utf8").trim().split("\n").filter(Boolean).length : 0;
+  const nonGitMsg = await reqJson(port, `/v1/code/channels/${chanId}/messages`, {
+    method: "POST",
+    body: { body: "Check plain local folder" },
+  });
+  assert.equal(nonGitMsg.status, 200);
+  await waitForCondition(async () => {
+    if (!fs.existsSync(cliLogFile)) return false;
+    const lines = fs.readFileSync(cliLogFile, "utf8").trim().split("\n").filter(Boolean);
+    return lines.length > cliLogsBefore;
+  }, 10000, "non-git folder CLI invocation");
+  const lastInvocation = JSON.parse(fs.readFileSync(cliLogFile, "utf8").trim().split("\n").filter(Boolean).at(-1));
+  assert.equal(fs.realpathSync(lastInvocation.cwd), fs.realpathSync(untrackedPath));
+  assert.ok(lastInvocation.addDirs.some((d) => fs.realpathSync(d) === fs.realpathSync(path.join(tmpDir, "notes", "plain-notes"))));
   const alphaEntry = reposRes.json.repos.find((e) => e.repo.full_name === "demo-org/demo-alpha");
   assert.equal(alphaEntry.repo.default_branch, "main");
   assert.equal(alphaEntry.repo.visibility, "private");
