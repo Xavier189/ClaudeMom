@@ -414,6 +414,17 @@ test("Channel CRUD, idempotency, pause/resume, config, defaults, and DELETE casc
   assert.equal(patchCfg.json.config.permission_mode, "acceptEdits");
   assert.equal(patchCfg.json.config.inherited_channel_session_model, "claude-opus-4-6");
 
+  // Remote-control preapproval persists workspace_dir and returns confirmed folder object
+  const preapp = await reqJson(port, `/v1/code/channels/${chanId}/remote-control-preapproval`, {
+    method: "POST",
+    body: { enabled: true, environmentId: "env_this_computer", folderPath: tmpDir },
+  });
+  assert.equal(preapp.status, 200);
+  assert.equal(preapp.json.preapproval.folders[0].path, tmpDir);
+  assert.equal(preapp.json.preapproval.folders[0].confirmed, true);
+  const cfgWithDir = await reqJson(port, `/v1/code/channels/${chanId}/config`);
+  assert.equal(cfgWithDir.json.config.workspace_dir, tmpDir);
+
   // Pause blocks posting messages with 409 channel_disabled
   const paused = await reqJson(port, `/v1/code/channels/${chanId}`, {
     method: "PATCH",

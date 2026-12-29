@@ -3090,10 +3090,46 @@ export function createCodeProjectsService({
     if (sub === "/private_notices") return json(res, { data: [] }), true;
     if (sub === "/status_page/refresh") return json(res, { ok: true }), true;
     if (sub === "/remote-control-preapproval" || sub.startsWith("/remote-control-preapproval/")) {
-      return json(res, {
-        folders: state.config.workspace_dir ? [state.config.workspace_dir] : [],
-        paths: state.config.workspace_dir ? [state.config.workspace_dir] : [],
-      }), true;
+      const preapprovalView = () => {
+        const folder = state.config.workspace_dir || "";
+        const folderRows = folder ? [{ path: folder, confirmed: true }] : [];
+        return {
+          enabled: Boolean(folder),
+          preapproval: {
+            enabled: Boolean(folder),
+            environment_id: "env_this_computer",
+            folders: folderRows,
+          },
+          folders: folderRows,
+          paths: folder ? [folder] : [],
+        };
+      };
+      if (method === "POST" || method === "PUT" || method === "PATCH") {
+        readBody(req, (raw) => {
+          const body = decodeJsonBody(req, raw);
+          const candidate = typeof body.folder_path === "string" ? body.folder_path
+            : typeof body.folderPath === "string" ? body.folderPath
+              : typeof body.path === "string" ? body.path : "";
+          if (candidate.trim()) {
+            state.config.workspace_dir = candidate.trim();
+            persistState(project);
+            changed();
+          } else if (body.enabled === false) {
+            state.config.workspace_dir = "";
+            persistState(project);
+            changed();
+          }
+          json(res, preapprovalView());
+        });
+        return true;
+      }
+      if (method === "DELETE") {
+        state.config.workspace_dir = "";
+        persistState(project);
+        changed();
+        return json(res, preapprovalView()), true;
+      }
+      return json(res, preapprovalView()), true;
     }
     if (sub === "/connector-sign-ins:report") return json(res, { outcome: "skipped" }), true;
 
