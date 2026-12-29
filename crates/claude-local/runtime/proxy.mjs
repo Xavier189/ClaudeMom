@@ -30,8 +30,9 @@ import { createConversationService } from "./conversation-service.mjs";
 import { isPatchedStartupAsset, startupAssets } from "./scripts/patch-dictation-start.mjs";
 import { createGatewayStreamParser, createStateStore, estimateMessageTokens, gatewayBetaHeader, gatewayBody, gatewayHttpError, gatewayModel, gatewayTarget, isLocalNetworkHost, isPrivateFile, isRetryableStaleSocketError, localSessionKey, mergePoolModels, modelList, modelSelectors, modelWindow, normalizeCurrentUserAccess, opencodeSessionHeaders, planProfile, requestSessionId, runtimeConfig, sanitizeJsonValue, withConversationCache } from "./runtime.mjs";
 import { responsesRequest } from "./gateway.mjs";
-import { createOfficialAssets, createFrameAssets, loadCoworkSystemPrompt } from "./official-assets.mjs";
+import { createOfficialAssets, createFrameAssets, loadCoworkSystemPrompt, loadGatedMessages } from "./official-assets.mjs";
 import { createArtifactService } from "./artifacts.mjs";
+import { createCodeProjectsService, resolveProjectByKey } from "./code-projects.mjs";
 import { createRemoteBridge, rewriteSystemModelHint } from "./remote-bridge.mjs";
 import { EXTENSION_PREFIX, PAGE_PACKAGE_PREFIX, PAGE_RUNTIME_PATH, createExtensions, createPagePlan } from "./extensions.mjs";
 import { createBackendHost, defaultRunnerPath } from "./ext-backend.mjs";
@@ -50,6 +51,9 @@ const officialAssets = runtime.managed
   ? createOfficialAssets(process.env.CLAUDE_LOCAL_DESKTOP_RESOURCES)
   : null;
 const frameAssets = createFrameAssets(process.env.CLAUDE_LOCAL_DESKTOP_RESOURCES);
+const officialGatedMessages = runtime.managed
+  ? loadGatedMessages(process.env.CLAUDE_LOCAL_DESKTOP_RESOURCES)
+  : {};
 const LOCALIZATION_SHIM_PATH = "/__codex_plus/claude-localization.js";
 const localizationShim = runtime.managed && !runtime.recordedDir && runtime.localization
   ? fs.readFileSync(path.join(here, "page-shim.js"))
@@ -754,6 +758,27 @@ const projectApi = createProjectApi({
   json,
   readBody,
   decodeJsonBody,
+});
+
+const codeProjects = createCodeProjectsService({
+  projects: PROJECTS,
+  deleteProject: (id) => {
+    const proj = resolveProjectByKey(PROJECTS, id);
+    if (proj) {
+      projectApi.remove(proj);
+      stateStore.flush();
+    }
+  },
+  account: ACCOUNT,
+  changed: () => stateStore.flush(),
+  runtime,
+  getListeningPort: () => listeningPort,
+  stateDir: STATE_FILE ? path.dirname(STATE_FILE) : CACHE_DIR,
+  codeConfigDir: process.env.CLAUDE_LOCAL_CODE_DIR || "",
+  json,
+  readBody,
+  decodeJsonBody,
+  log: (...a) => log(...a),
 });
 
 function completeWithGateway({ system, user, model, maxTokens = 2048 }) {
@@ -1555,10 +1580,16 @@ function enableLocalWebFeatures(result, template) {
 // Projects 与 Code Projects 入口开关：sink_planter_vase（1946445808）与 amber_tributary_*。
 const PROJECTS_FEATURE_ID = "1946445808";
 const CODE_PROJECT_FLAGS = [
+  "amber_tributary_enabled",
   "amber_tributary_heron",
   "amber_tributary_osprey",
   "amber_tributary_wren",
   "amber_tributary_ptarmigan",
+  "amber_tributary_dotterel",
+  "amber_tributary_godwit",
+  "amber_tributary_kingfisher",
+  "amber_tributary_lantern",
+  "amber_tributary_lantern_overview_toggle",
 ];
 function javaHashId(name) {
   let hash = 0;
@@ -1772,7 +1803,7 @@ function resolvedBootstrap() {
   forceProjects(result, template);
   forceDesignArtifacts(result, template);
   result.current_user_access = applyArtifactAccess(result.current_user_access ?? localUserAccess());
-  result.gated_messages = withProjectMessages(result.gated_messages);
+  result.gated_messages = withProjectMessages(result.gated_messages, officialGatedMessages);
   if (useOfficialShell) {
     // 模板里的 gated_imports 是录制时线上版本的分块清单，与本机外壳对不上：换成本机版本。
     result.gated_imports = {};
@@ -3000,9 +3031,10 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
     return json(res, { plugins: [], has_more: false });
   }
   if (/\/library(\/|$)/.test(p)) return json(res, pageShape);
-  // Code 会话列表（/v1/code/sessions）：支持按 chat_project_id 过滤。
+  // Code 会话列表（/v1/code/sessions）：支持按 chat_project_id 过滤（兼容 uuid 与 chan_<32hex>）。
   if (/^\/v1\/code\/sessions$/.test(p) && method === "GET" && url.searchParams.get("chat_project_id")) {
-    const projectId = url.searchParams.get("chat_project_id");
+    const rawProjectId = url.searchParams.get("chat_project_id");
+    const projectId = resolveProjectByKey(PROJECTS, rawProjectId)?.uuid ?? rawProjectId;
     const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 30, 1), 100);
     const cursor = Math.max(Number(url.searchParams.get("cursor")) || 0, 0);
     const rows = [...CONV_STATE.values()]
@@ -3031,7 +3063,7 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
       has_more: cursor + limit < rows.length,
     });
   }
-  if (projectApi.handleChannels(req, res, url, p)) return;
+  if (codeProjects.handleRequest(req, res, url, p)) return;
   if (remoteBridge?.handleBridgeApi(req, res, url, "https://api.anthropic.com")) return;
   // 兜底其他 /v1/* EventSource，避免误回 application/json 中断桌面端连接。
   const wantsSse = req.headers.accept?.includes("text/event-stream");
@@ -3324,8 +3356,9 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
         const targetProjectId = typeof body.project_uuid === "string" && body.project_uuid
           ? body.project_uuid
           : (typeof body.chat_project_id === "string" ? body.chat_project_id : "");
-        if (projectApi.has(targetProjectId)) {
-          conv.project_uuid = targetProjectId;
+        const targetProject = resolveProjectByKey(PROJECTS, targetProjectId);
+        if (targetProject) {
+          conv.project_uuid = targetProject.uuid;
           stateStore.flush();
         }
         if (typeof body.name === "string" && body.name.trim()) {
@@ -3399,8 +3432,9 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
       }
       // 网页版不单独建会话：第一条消息的 create_conversation_params 里带着项目。
       const projectUuid = body.create_conversation_params?.project_uuid;
-      if (conv && !conv.project_uuid && projectApi.has(projectUuid)) {
-        conv.project_uuid = projectUuid;
+      const targetProject = resolveProjectByKey(PROJECTS, projectUuid);
+      if (conv && !conv.project_uuid && targetProject) {
+        conv.project_uuid = targetProject.uuid;
         stateStore.changed();
       }
       const uploadedRefs = [
@@ -5231,6 +5265,11 @@ function handle(req, res, hostHeader) {
     return;
   }
 
+  // 本地 1P Code Projects 的暂存文件接口（/v1/filestore/fs/createFile|removeFile）交由本地引擎承接。
+  if (MODE !== "passthrough" && (isMainClaudeHost || hostName === "api.anthropic.com") &&
+      /^\/v1\/filestore\/fs\/(?:create|remove)File$/.test(url.pathname)) {
+    if (codeProjects.handleRequest(req, res, url, url.pathname)) return;
+  }
   // Desktop 的远程 Files API 用独立 Bearer 身份，不能混用网页 Cookie，亦不能落入真站转发。
   if (MODE !== "passthrough" && (isMainClaudeHost || hostName === "api.anthropic.com") &&
       /^\/v1\/(?:files|filestore)(?:\/|$)/.test(url.pathname)) {
@@ -5631,7 +5670,7 @@ function handle(req, res, hostHeader) {
       if (req.method === "POST" && url.pathname === "/v1/messages") {
         return readBody(req, (raw) => forwardGateway(req, res, url.pathname + url.search, raw));
       }
-      if (projectApi.handleChannels(req, res, url, url.pathname.replace(/\/+$/, ""))) return;
+      if (codeProjects.handleRequest(req, res, url, url.pathname.replace(/\/+$/, ""))) return;
       if (remoteBridge?.handleBridgeApi(req, res, url, "https://api.anthropic.com")) return;
       // REMOTE_CONTROL_ENABLED=0 时本地承接 /v1/code/sessions/*，避免删会话或查桥接时泄漏到真 Anthropic 报 401。
       // LocalSessionManager 要求 404 错误体包含 sessionId 才认定为 settled 不再重试。
@@ -6132,6 +6171,8 @@ const outer = http.createServer((req, res) => {
   // 连接器登录的回调是浏览器直接打开的，带不了本地凭据：凭的是登录开始时发出去的随机 state。
   if (req.method === "GET" && u.pathname === CONNECTOR_SIGN_IN_PATH) return connectorSignInCallback(res, u);
   if (runtime.managed && req.headers.origin !== undefined) return json(res, { error: "Browser origins are not allowed" }, 403);
+  // 本地 1P Code Projects 的 hearthbot MCP 子进程回环 IPC（使用独立随机 ipcToken 鉴权，严禁浏览器 Origin 访问）。
+  if (codeProjects.handleHearthbotIpc(req, res, u)) return;
   if (req.method === "GET" && u.pathname === "/__codex_claude_local/health") return json(res, health());
   if (runtime.managed) {
     const bearer = typeof req.headers.authorization === "string" && req.headers.authorization.startsWith("Bearer ")
@@ -6167,7 +6208,7 @@ const outer = http.createServer((req, res) => {
     if (/^\/__claude_local\/artifacts\/[^/]+\/raw$/.test(u.pathname)) return json(res, { error: "not_found" }, 404);
   }
   if (artifactService.handleFrameApi(req.method, u, req, res)) return;
-  if (projectApi.handleChannels(req, res, u, u.pathname.replace(/\/+$/, ""))) return;
+  if (codeProjects.handleRequest(req, res, u, u.pathname.replace(/\/+$/, ""))) return;
   if (req.method === "GET" && u.pathname === "/__codex_claude_local/remote") {
     const info = remoteBridge?.pairingInfo();
     return json(res, info ? { enabled: true, ...info } : { enabled: false });
@@ -6432,6 +6473,7 @@ function shutdown() {
   if (diskCacheEvictTimer) clearTimeout(diskCacheEvictTimer);
   if (diskCacheEvictInterval) clearInterval(diskCacheEvictInterval);
   liveSessionSync?.stop();
+  codeProjects.shutdown();
   stateStore.flush();
   directAgent.destroy();
   tunnelAgent?.destroy();

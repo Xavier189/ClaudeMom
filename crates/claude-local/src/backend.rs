@@ -130,6 +130,14 @@ const ASSETS: &[(&str, &[u8])] = &[
         include_bytes!("../runtime/projects.mjs"),
     ),
     (
+        "code-projects.mjs",
+        include_bytes!("../runtime/code-projects.mjs"),
+    ),
+    (
+        "hearthbot-mcp.mjs",
+        include_bytes!("../runtime/hearthbot-mcp.mjs"),
+    ),
+    (
         "memory.mjs",
         include_bytes!("../runtime/memory.mjs"),
     ),
@@ -2886,6 +2894,9 @@ fn start_backend(
             if config.remote_control_lan { "0.0.0.0" } else { "127.0.0.1" },
         )
         .env("CLAUDE_LOCAL_REMOTE_PORT", config.remote_control_port.to_string());
+    if !code_share_home(config) {
+        command.env("CLAUDE_LOCAL_CODE_DIR", full_code_dir(root));
+    }
     if let Some(dir) = recorded_data_dir() {
         command.env("CLAUDE_LOCAL_RECORDED_DIR", dir);
     }

@@ -775,6 +775,88 @@ export function loadCoworkSystemPrompt(resourcesDir, overrideFile) {
   return "";
 }
 
+const GATED_MESSAGES_ANCHOR = Buffer.from("exports.gatedMessagesFor");
+const MAX_GATED_MESSAGES_COUNT = 8192;
+
+function extractGatedMessagesFromChunk(source) {
+  const out = {};
+  let count = 0;
+  const re = /(["'])(secret:[A-Za-z0-9_-]{1,64})\1\s*:\s*(["'])/g;
+  let match;
+  while ((match = re.exec(source)) !== null) {
+    if (count >= MAX_GATED_MESSAGES_COUNT) break;
+    const key = match[2];
+    const valueQuote = match[3];
+    const decoded = decodeJsStringLiteral(source, re.lastIndex, valueQuote);
+    if (!decoded) continue;
+    if (!Object.hasOwn(out, key)) {
+      out[key] = decoded.value;
+      count += 1;
+    }
+    re.lastIndex = decoded.end;
+  }
+  return out;
+}
+
+function loadGatedMessagesFromAsarChunks(descriptor, stat) {
+  if (stat.size < 24) return {};
+  let header;
+  let payloadStart;
+  try {
+    const prefix = readExactly(descriptor, 16, 0);
+    const headerSize = prefix.readUInt32LE(4);
+    const jsonSize = prefix.readUInt32LE(12);
+    payloadStart = 8 + headerSize;
+    if (
+      headerSize < 8 ||
+      headerSize > MAX_HEADER_BYTES ||
+      payloadStart > stat.size ||
+      jsonSize < 2 ||
+      jsonSize > headerSize - 8 ||
+      16 + jsonSize > payloadStart
+    ) {
+      return {};
+    }
+    header = JSON.parse(readExactly(descriptor, jsonSize, 16).toString("utf8"));
+  } catch {
+    return {};
+  }
+  const buildFiles = header?.files?.[".vite"]?.files?.build?.files;
+  if (!buildFiles || typeof buildFiles !== "object" || Array.isArray(buildFiles)) return {};
+
+  for (const [name, entry] of Object.entries(buildFiles)) {
+    if (!/\.c?js$/.test(name) || /[/\\\0]/.test(name)) continue;
+    const buffer = readPackedAsarMember(descriptor, stat, payloadStart, entry, MAX_STRING_CHUNK_BYTES);
+    if (!buffer || buffer.length < GATED_MESSAGES_ANCHOR.length) continue;
+    if (buffer.indexOf(GATED_MESSAGES_ANCHOR) < 0) continue;
+    return extractGatedMessagesFromChunk(buffer.toString("utf8"));
+  }
+  return {};
+}
+
+/**
+ * 从本机 Claude Desktop 的 `app.asar` 中静态提取官方内置的 `secret:*` gated_messages
+ * 词表（仅做字面量解析、不执行官方代码），用于补齐录制模板缺失的 Code Projects 等页面文案，
+ * 同时避免在开源仓库中重新分发官方字符串。
+ */
+export function loadGatedMessages(resourcesDir) {
+  if (!resourcesDir) return {};
+  try {
+    const archivePath = path.join(fs.realpathSync(resourcesDir), "app.asar");
+    const metadata = fs.lstatSync(archivePath);
+    if (!metadata.isFile() || metadata.isSymbolicLink() || metadata.size > MAX_APP_ARCHIVE_BYTES) return {};
+    const descriptor = fs.openSync(archivePath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+    try {
+      const stat = fs.fstatSync(descriptor);
+      if (!stat.isFile() || stat.size !== metadata.size || stat.dev !== metadata.dev || stat.ino !== metadata.ino) return {};
+      return loadGatedMessagesFromAsarChunks(descriptor, stat);
+    } finally {
+      fs.closeSync(descriptor);
+    }
+  } catch {}
+  return {};
+}
+
 export function createOfficialAssets(resourcesDir) {
   if (!resourcesDir) return null;
   const archive = openArchive(resourcesDir);
