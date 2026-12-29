@@ -4518,7 +4518,14 @@ test("managed proxy persists Experiences coachmark/spotlight dismissals across p
 test("outer HTTP forward proxy forwards plain http:// without gateway credentials, redirects MITM hosts, and guards loopback CSRF", async () => {
   const seenHeaders = [];
   const plainServer = http.createServer((req, res) => {
-    seenHeaders.push({ url: req.url, host: req.headers.host, apiKey: req.headers["x-api-key"], auth: req.headers.authorization });
+    seenHeaders.push({
+      url: req.url,
+      host: req.headers.host,
+      apiKey: req.headers["x-api-key"],
+      auth: req.headers.authorization,
+      hop: req.headers["x-hop"],
+      proxyAuth: req.headers["proxy-authorization"],
+    });
     res.writeHead(200, { "content-type": "text/plain" });
     res.end(`plain-ok:${req.url}`);
   });
@@ -4527,10 +4534,10 @@ test("outer HTTP forward proxy forwards plain http:// without gateway credential
   const plainPort = plainServer.address().port;
 
   // 构造一个模拟外部站点代理请求：请求行用绝对 http:// URL 经 outer 端口转发。
-  const sendRawProxyReq = (targetHref, headers = {}) => new Promise((resolve, reject) => {
+  const sendRawProxyReq = (port, targetHref, headers = {}) => new Promise((resolve, reject) => {
     const req = http.request({
       host: "127.0.0.1",
-      port: service.port,
+      port,
       method: "GET",
       path: targetHref,
       headers,
@@ -4543,30 +4550,86 @@ test("outer HTTP forward proxy forwards plain http:// without gateway credential
     req.end();
   });
 
+  const upstreamSeen = [];
+  const mockUpstreamProxy = http.createServer((req, res) => {
+    upstreamSeen.push({
+      url: req.url,
+      host: req.headers.host,
+      hop: req.headers["x-hop"],
+      proxyAuth: req.headers["proxy-authorization"],
+    });
+    res.writeHead(200, { "content-type": "text/plain" });
+    res.end("via-upstream-proxy");
+  });
+  mockUpstreamProxy.listen(0, "127.0.0.1");
+  await once(mockUpstreamProxy, "listening");
+
+  const withUpProxy = await start({
+    CLAUDE_LOCAL_UPSTREAM_PROXY: `http://127.0.0.1:${mockUpstreamProxy.address().port}`,
+  });
+
   try {
-    // 1. 无 Origin 的明文 http:// 转发（如 Built-in Browser 顶层导航或 Cowork VM）允许直连且绝不附加本地网关密钥
-    const ok = await sendRawProxyReq(`http://127.0.0.1:${plainPort}/hello?x=1`, { Host: `127.0.0.1:${plainPort}` });
+    // 1. 无 Origin 的明文 http:// 转发（如 Built-in Browser 顶层导航或 Cowork VM）允许直连，剥离逐跳头且绝不附加本地网关密钥
+    const ok = await sendRawProxyReq(service.port, `http://127.0.0.1:${plainPort}/hello?x=1`, {
+      Host: `127.0.0.1:${plainPort}`,
+      Connection: "close, x-hop",
+      "x-hop": "drop-me",
+      "proxy-authorization": "Basic leak",
+    });
     assert.equal(ok.status, 200);
     assert.equal(ok.body, "plain-ok:/hello?x=1");
     assert.equal(seenHeaders[0].apiKey, undefined);
     assert.equal(seenHeaders[0].auth, undefined);
+    assert.equal(seenHeaders[0].hop, undefined);
+    assert.equal(seenHeaders[0].proxyAuth, undefined);
 
-    // 2. 携带 Origin 探测本机其他回环端口必须被 403 拦截（防跨站 CSRF）
-    const csrf = await sendRawProxyReq(`http://127.0.0.1:${plainPort}/secret`, {
-      Host: `127.0.0.1:${plainPort}`,
-      Origin: "https://evil.example",
+    // 2. 携带 Origin 探测本机其他回环端口（含尾点、*.localhost、127.x 与 IPv4-mapped IPv6）必须被 403 拦截
+    for (const host of ["127.0.0.1", "localhost.", "sub.localhost.", "127.0.0.2", "[::ffff:127.0.0.1]"]) {
+      const csrf = await sendRawProxyReq(service.port, `http://${host}:${plainPort}/secret`, {
+        Host: `${host}:${plainPort}`,
+        Origin: "https://evil.example",
+      });
+      assert.equal(csrf.status, 403, `loopback CSRF must be blocked for ${host}`);
+    }
+
+    // 3. 明文 http://claude.ai 与带尾点 http://claude.ai. 均重定向升级到规范 https://claude.ai
+    for (const host of ["claude.ai", "claude.ai."]) {
+      const redirect = await sendRawProxyReq(service.port, `http://${host}/new?tab=1`, { Host: host });
+      assert.equal(redirect.status, 301, host);
+      assert.equal(redirect.headers.location, "https://claude.ai/new?tab=1", host);
+    }
+
+    // 4. 目标就是本地代理自身端口时（含尾点与 IPv4-mapped IPv6 变体）仍执行网关鉴权，不能被正向代理分支绕过
+    for (const host of ["127.0.0.1", "localhost.", "a.localhost.", "[::ffff:127.0.0.1]"]) {
+      const ownPort = await sendRawProxyReq(service.port, `http://${host}:${service.port}/v1/models`, { Host: `${host}:${service.port}` });
+      assert.equal(ownPort.status, 403, `own-port auth bypass must be blocked for ${host}`);
+    }
+
+    // 5. 经上游代理转发外部明文 http:// 时，必须剥离 URL 中的 user:pass@ 凭据、#hash 锚点及逐跳头
+    const proxied = await sendRawProxyReq(withUpProxy.port, "http://user:secret@example.test/hello?a=1#part", {
+      Host: "example.test",
+      Connection: "close, x-hop",
+      "x-hop": "drop-me",
     });
-    assert.equal(csrf.status, 403);
+    assert.equal(proxied.status, 200);
+    assert.equal(proxied.body, "via-upstream-proxy");
+    assert.deepEqual(upstreamSeen, [{
+      url: "http://example.test/hello?a=1",
+      host: "example.test",
+      hop: undefined,
+      proxyAuth: undefined,
+    }]);
 
-    // 3. 明文 http://claude.ai 重定向升级到 https://claude.ai
-    const redirect = await sendRawProxyReq("http://claude.ai/new?tab=1", { Host: "claude.ai" });
-    assert.equal(redirect.status, 301);
-    assert.equal(redirect.headers.location, "https://claude.ai/new?tab=1");
-
-    // 4. 目标就是本地代理自身端口时仍执行网关鉴权，不能被正向代理分支绕过
-    const ownPort = await sendRawProxyReq(`http://127.0.0.1:${service.port}/v1/models`, { Host: `127.0.0.1:${service.port}` });
-    assert.equal(ownPort.status, 403);
+    // 6. 配了上游代理时，回环变体（如 localhost.）仍按本机直连、不经上游代理泄露
+    const directLoopback = await sendRawProxyReq(withUpProxy.port, `http://127.0.0.1:${plainPort}/direct-check`, {
+      Host: `127.0.0.1:${plainPort}`,
+    });
+    assert.equal(directLoopback.status, 200);
+    assert.equal(directLoopback.body, "plain-ok:/direct-check");
+    assert.equal(upstreamSeen.length, 1);
   } finally {
+    await stop(withUpProxy);
+    await closeServer(mockUpstreamProxy);
     await closeServer(plainServer);
   }
 });

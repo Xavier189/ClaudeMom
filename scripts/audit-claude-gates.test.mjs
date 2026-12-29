@@ -32,8 +32,13 @@ test("auditGates detects retired, forbidden, unreviewed forced, and latched gate
   const chunks = new Map([
     [
       ".vite/build/index.chunk-test.js",
-      `var IBo={1978029737:{rule:"forced",value:{coworkNativeFilePreview:!0}},777777777:{rule:"forced",value:!0}};
+      `var IBo={1978029737:{rule:"forced",value:{coworkNativeFilePreview:!0}},777777777:{rule:"forced",value:!0},
+        3824484105:{rule:"forcedFor",group:"builtinBrowser",value:!0},
+        161716843:{rule:"forcedFor",group:"builtinBrowser",value:!0},
+        49458538:{rule:"forcedFor",group:"sessionHostDevice",value:!0},
+        555555555:{rule:"forcedFor",group:"builtinBrowser",value:!0}};
        Y("1978029737");Y("4293378213");Y("777777777");Y("3366735351");
+       Y("3824484105");Y("161716843");Y("49458538");Y("555555555");
        D_("2751228931","largerThreadPoolLatched");D_("1817273986","pageCodeCacheOffLatched");
        F_("859980972","macOneProcessLatched");F_("123456789","coworkLocalTasksOffLatched");`,
     ],
@@ -43,6 +48,22 @@ test("auditGates detects retired, forbidden, unreviewed forced, and latched gate
   assert.deepEqual(report.retired, ["999999999"]);
   assert.deepEqual(report.forbiddenEnabled.map((x) => x.id), ["3366735351"]);
   assert.deepEqual(report.unreviewedForced, ["777777777"]);
+  assert.deepEqual(report.unreviewedForcedFor, [
+    { id: "3824484105", group: "builtinBrowser", value: "!0" },
+    { id: "555555555", group: "builtinBrowser", value: "!0" },
+  ]);
+  const browserGroup = report.forcedForSummary.find((g) => g.group === "builtinBrowser");
+  assert.deepEqual(browserGroup, {
+    group: "builtinBrowser",
+    total: 3,
+    emitted: 0,
+    skipped: 1,
+    unreviewed: 2,
+    groupSkipped: false,
+  });
+  const hostGroup = report.forcedForSummary.find((g) => g.group === "sessionHostDevice");
+  assert.equal(hostGroup.groupSkipped, true);
+  assert.equal(hostGroup.unreviewed, 0);
   const pool = report.latchedSummary.find((x) => x.id === "2751228931");
   assert.equal(pool.emitted, true);
   assert.equal(pool.isKillswitch, false);

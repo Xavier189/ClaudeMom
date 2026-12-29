@@ -8,7 +8,7 @@
  * 输出：
  *   1. 已下线门控（proxy.mjs 仍在下发但当前 Claude.app app.asar 中已无读取点）
  *   2. 禁区门控告警（如 pageCodeCacheOffLatched、自动更新、云端桥接开启、Spare 预热池等）
- *   3. 官方 3P forced=true 但尚未评估的新增门控
+ *   3. 官方 3P forced=true / forcedFor 分组但尚未评估的新增门控
  *   4. 1P 专属 latched 启动性能门控对照表
  */
 import fs from "node:fs";
@@ -67,6 +67,26 @@ export const KNOWN_SKIPPED_FORCED_GATES = new Set([
   "1002551493", "3821337517", "4273280045", "2307090146", "3695635861",
   "947940350", "1772661387", "3961433847", "3045399524", "3229517805",
   "503539712", "1319166319", "2114777685",
+]);
+
+// 已审阅并确认有意整组跳过的官方 forcedFor 分组（本地 1P 不适用）
+export const KNOWN_SKIPPED_FORCED_FOR_GROUPS = new Set([
+  // 云端远程会话宿主设备体系（sessionHostDevice）
+  "sessionHostDevice",
+]);
+
+// 已审阅并确认有意不开启的官方 forcedFor 门控（按分组归档，防止未来新增同类门控漏审）
+export const KNOWN_SKIPPED_FORCED_FOR_GATES = new Set([
+  // builtinBrowser (20.3155.2 审阅)：密码/验证码自动填充（formToolsOn / chromeFill*）、Touch ID 填密与实验 UI 参数，非内置浏览核心能力
+  "161716843", "166642959", "274468252", "447418480", "511199567",
+  "1088218817", "1534888562", "1755705823", "1818847113", "1906965202",
+  "2107007814", "2359567675", "2633226894", "2658633724", "2665595471",
+  "2719864919", "2752279777", "2752563396", "2926988231", "2931027989",
+  "2993351602", "3053581040", "3056701297", "3197767574", "3448309137",
+  "3478433205", "3566283568", "3596291580", "3782398516", "3979481272",
+  "4044371988", "4109604997",
+  // iosSimulator (20.3155.2 审阅)：次要模拟 watch 模式参数
+  "1837970226",
 ]);
 
 function readExactly(fd, length, position) {
@@ -137,18 +157,21 @@ export function extractProxyDesktopGates(proxySource) {
 export function extractBundleGateFacts(chunks) {
   const forcedTrue = new Set();
   const forcedObject = new Set();
+  const forcedFor = new Map(); // id -> { group, value }
   const latchedGates = new Map(); // id -> preferenceName
   const registryIds = new Set();
   const readHits = new Map(); // id -> count outside registry table
 
   for (const [, text] of chunks) {
-    // 1. 提取注册表条目：<id>:{rule:"forced"|"forcedOnMac"|"forcedExceptOnWindows",value:...}
-    for (const m of text.matchAll(/(?:^|[,{])"?(\d{7,10})"?:\{rule:"(forced|forcedOnMac|forcedExceptOnWindows|forcedFor|remote)"(?:,value:([^,}]+|\{[^}]*\}))?/g)) {
-      const [, id, rule, rawVal] = m;
+    // 1. 提取注册表条目：<id>:{rule:"forced"|"forcedOnMac"|"forcedExceptOnWindows"|"forcedFor"|"remote",...}
+    for (const m of text.matchAll(/(?:^|[,{\s])"?(\d{7,10})"?:\{rule:"(forced|forcedOnMac|forcedExceptOnWindows|forcedFor|remote)"(?:,group:"([^"]+)")?(?:,value:([^,}]+|\{[^}]*\}))?/g)) {
+      const [, id, rule, group, rawVal] = m;
       registryIds.add(id);
       if (rule === "forced" || rule === "forcedOnMac" || rule === "forcedExceptOnWindows") {
         if (rawVal === "!0" || rawVal === "true") forcedTrue.add(id);
         else if (rawVal && rawVal.startsWith("{")) forcedObject.add(id);
+      } else if (rule === "forcedFor" && group) {
+        forcedFor.set(id, { group, value: rawVal ?? "" });
       }
     }
 
@@ -167,7 +190,7 @@ export function extractBundleGateFacts(chunks) {
     }
   }
 
-  return { forcedTrue, forcedObject, latchedGates, registryIds, readHits };
+  return { forcedTrue, forcedObject, forcedFor, latchedGates, registryIds, readHits };
 }
 
 export function auditGates(proxySource, chunks) {
@@ -188,6 +211,36 @@ export function auditGates(proxySource, chunks) {
     .filter((id) => !proxy.allIds.has(id) && !KNOWN_SKIPPED_FORCED_GATES.has(id) && bundle.readHits.has(id))
     .sort();
 
+  const unreviewedForcedFor = [];
+  const groupStats = new Map();
+  for (const [id, info] of bundle.forcedFor.entries()) {
+    const stat = groupStats.get(info.group) || {
+      group: info.group,
+      total: 0,
+      emitted: 0,
+      skipped: 0,
+      unreviewed: 0,
+      groupSkipped: KNOWN_SKIPPED_FORCED_FOR_GROUPS.has(info.group),
+    };
+    stat.total += 1;
+    if (proxy.allIds.has(id)) {
+      stat.emitted += 1;
+    } else if (
+      stat.groupSkipped ||
+      KNOWN_SKIPPED_FORCED_FOR_GATES.has(id) ||
+      KNOWN_SKIPPED_FORCED_GATES.has(id) ||
+      !bundle.readHits.has(id)
+    ) {
+      stat.skipped += 1;
+    } else {
+      stat.unreviewed += 1;
+      unreviewedForcedFor.push({ id, group: info.group, value: info.value });
+    }
+    groupStats.set(info.group, stat);
+  }
+  unreviewedForcedFor.sort((a, b) => a.group.localeCompare(b.group) || a.id.localeCompare(b.id));
+  const forcedForSummary = [...groupStats.values()].sort((a, b) => a.group.localeCompare(b.group));
+
   const latchedSummary = [...bundle.latchedGates.entries()]
     .map(([id, preference]) => ({
       id,
@@ -204,6 +257,8 @@ export function auditGates(proxySource, chunks) {
     forbiddenEnabled,
     unreviewedForced,
     unreviewedForcedObjects,
+    unreviewedForcedFor,
+    forcedForSummary,
     latchedSummary,
   };
 }
@@ -244,6 +299,7 @@ function main() {
     console.log(`• 禁区误开门控 (${report.forbiddenEnabled.length})：${report.forbiddenEnabled.length ? report.forbiddenEnabled.map((x) => `${x.id}(${x.reason})`).join("; ") : "无"}`);
     console.log(`• 未审阅的官方 forced=true 门控 (${report.unreviewedForced.length})：${report.unreviewedForced.length ? report.unreviewedForced.join(", ") : "无"}`);
     console.log(`• 未审阅的官方 forced 对象门控 (${report.unreviewedForcedObjects.length})：${report.unreviewedForcedObjects.length ? report.unreviewedForcedObjects.join(", ") : "无"}`);
+    console.log(`• 未审阅的官方 forcedFor 门控 (${report.unreviewedForcedFor.length})：${report.unreviewedForcedFor.length ? report.unreviewedForcedFor.map((x) => `${x.group}:${x.id}(${x.value})`).join(", ") : "无"}`);
     const activeLatched = report.latchedSummary.filter((x) => x.emitted).map((x) => `${x.id}(${x.preference})`);
     console.log(`• 已开启的 1P latched 门控 (${activeLatched.length})：${activeLatched.join(", ") || "无"}`);
   }

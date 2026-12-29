@@ -4352,8 +4352,17 @@ const UPSTREAM_PROXY = (() => {
   }
 })();
 
+function normalizeHostBare(hostname) {
+  return String(hostname || "").trim().toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/g, "");
+}
+
 function isLoopbackHost(hostname) {
-  return ["localhost", "127.0.0.1", "::1", "[::1]"].includes(String(hostname).toLowerCase());
+  const bare = normalizeHostBare(hostname);
+  if (!bare) return false;
+  return bare === "localhost" || bare.endsWith(".localhost") ||
+    bare === "0.0.0.0" || bare === "::" || bare === "::1" ||
+    /^127\./.test(bare) ||
+    /^::ffff:(?:7f[0-9a-f]{2}:|0:|127\.|0\.)/.test(bare);
 }
 
 function upstreamProxyAuth() {
@@ -6049,30 +6058,36 @@ inner.on("upgrade", (req, clientSocket, head) => {
 
 function forwardHttpProxy(req, res, targetUrl) {
   noteClient();
+  const port = Number(targetUrl.port || 80);
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return json(res, { error: "Invalid proxy target port" }, 400);
+  }
+  const normalizedHost = normalizeHostBare(targetUrl.hostname);
   // 防跨站浏览器向本机回环服务发起 CSRF 探测；顶层导航（无 Origin）仍允许本机预览。
-  if (isLoopbackHost(targetUrl.hostname) && req.headers.origin !== undefined) {
+  if (isLoopbackHost(normalizedHost) && req.headers.origin !== undefined) {
     return json(res, { error: "Loopback forward proxy origins are not allowed" }, 403);
   }
-  if (MITM_HOSTS.test(targetUrl.hostname)) {
-    res.writeHead(301, { location: `https://${targetUrl.host}${targetUrl.pathname}${targetUrl.search}`, "content-length": 0 });
+  if (MITM_HOSTS.test(normalizedHost)) {
+    const canonicalHost = targetUrl.port ? `${normalizedHost}:${targetUrl.port}` : normalizedHost;
+    res.writeHead(301, { location: `https://${canonicalHost}${targetUrl.pathname}${targetUrl.search}`, "content-length": 0 });
     return res.end();
   }
   const cleanHeaders = withoutHopByHop(req.headers);
   delete cleanHeaders["proxy-connection"];
   cleanHeaders.host = targetUrl.host;
-  const useUpstreamProxy = Boolean(UPSTREAM_PROXY && !isLocalNetworkHost(targetUrl.hostname));
+  const useUpstreamProxy = Boolean(UPSTREAM_PROXY && !isLoopbackHost(normalizedHost) && !isLocalNetworkHost(normalizedHost));
   const reqOpts = useUpstreamProxy
     ? {
-        host: UPSTREAM_PROXY.hostname,
+        host: UPSTREAM_PROXY.hostname.replace(/^\[|\]$/g, ""),
         port: Number(UPSTREAM_PROXY.port || 80),
         method: req.method,
-        path: targetUrl.href,
+        path: `${targetUrl.origin}${targetUrl.pathname}${targetUrl.search}`,
         timeout: 30_000,
         headers: { ...cleanHeaders, ...upstreamProxyAuth() },
       }
     : {
-        hostname: targetUrl.hostname,
-        port: Number(targetUrl.port || 80),
+        hostname: targetUrl.hostname.replace(/^\[|\]$/g, ""),
+        port,
         method: req.method,
         path: targetUrl.pathname + targetUrl.search,
         timeout: 30_000,
@@ -6319,7 +6334,7 @@ outer.on("connect", (req, clientSocket, head) => {
   }
   const { host, port } = parsed;
   // 非 claude 域名：TCP 直通，不终止 TLS（保证 CDN / 其他服务不受影响）
-  if (!MITM_HOSTS.test(host)) {
+  if (!MITM_HOSTS.test(normalizeHostBare(host))) {
     log(`PASS-THROUGH CONNECT ${host}:${port}`);
     return passThrough(clientSocket, host, port, head);
   }
