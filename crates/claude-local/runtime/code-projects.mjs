@@ -342,10 +342,110 @@ function readGitMetadata(dir) {
     const owner = parsed?.owner || "local";
     const name = parsed?.name || sanitizeRepoSegment(path.basename(dir), "repo");
     const mtimeIso = new Date(st.mtimeMs).toISOString();
-    return { owner, name, branch, mtimeIso };
+    return { owner, name, branch, mtimeIso, isGit: true };
   } catch {
     return null;
   }
+}
+
+function sanitizeFolderName(dir) {
+  const base = path.basename(dir);
+  const stripped = base.replace(/^\.+/, "");
+  const ascii = sanitizeRepoSegment(stripped, "");
+  const hasNonAscii = /[^\x00-\x7f]/.test(base);
+  const shortHash = crypto.createHash("sha256").update(path.resolve(dir)).digest("hex").slice(0, 6);
+  if (ascii && !hasNonAscii) return ascii;
+  if (ascii && hasNonAscii) return `${ascii}-${shortHash}`;
+  const parentAscii = sanitizeRepoSegment(path.basename(path.dirname(dir)).replace(/^\.+/, ""), "");
+  return parentAscii ? `${parentAscii}-${shortHash}` : `folder-${shortHash}`;
+}
+
+function readLocalDirMetadata(dir) {
+  try {
+    const resolved = path.resolve(dir);
+    if (resolved === path.parse(resolved).root) return null;
+    const st = fs.statSync(resolved);
+    if (!st.isDirectory()) return null;
+    return {
+      owner: "local",
+      name: sanitizeFolderName(resolved),
+      branch: "local",
+      mtimeIso: new Date(st.mtimeMs).toISOString(),
+      isGit: false,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function expandUserLocalPath(rawQuery) {
+  let raw = String(rawQuery || "").trim();
+  if (!raw) return null;
+  if (/^file:\/\//i.test(raw)) {
+    try {
+      raw = decodeURIComponent(new URL(raw).pathname);
+    } catch {
+      return null;
+    }
+  }
+  if (raw === "~") return os.homedir();
+  if (raw.startsWith("~/")) return path.join(os.homedir(), raw.slice(2));
+  if (raw.startsWith("/")) return raw;
+  return null;
+}
+
+function findLocalDirsForPathQuery(rawQuery, excludedPrefix) {
+  const expanded = expandUserLocalPath(rawQuery);
+  if (!expanded) return [];
+  const trailingSlash = expanded.length > 1 && expanded.endsWith("/");
+  const resolved = path.resolve(expanded);
+  const rootPath = path.parse(resolved).root;
+  const out = [];
+  const seen = new Set();
+
+  const tryPush = (dir) => {
+    const p = path.resolve(dir);
+    if (p === rootPath || seen.has(p)) return;
+    if (excludedPrefix && p.startsWith(excludedPrefix)) return;
+    try {
+      if (!fs.statSync(p).isDirectory()) return;
+    } catch {
+      return;
+    }
+    seen.add(p);
+    out.push(p);
+  };
+
+  let isExactDir = false;
+  try {
+    isExactDir = fs.statSync(resolved).isDirectory();
+  } catch {}
+  if (isExactDir) tryPush(resolved);
+
+  // 列出匹配的子目录（支持 `~/Desktop/` 浏览子目录或 `~/Desk` 前缀补全）
+  const parentDir = trailingSlash && isExactDir ? resolved : path.dirname(resolved);
+  const namePrefix = trailingSlash && isExactDir ? "" : path.basename(resolved).toLowerCase();
+  const includeHidden = namePrefix.startsWith(".");
+  try {
+    if (fs.statSync(parentDir).isDirectory()) {
+      const children = [];
+      for (const entry of fs.readdirSync(parentDir, { withFileTypes: true })) {
+        if (!entry.isDirectory()) continue;
+        if (!includeHidden && entry.name.startsWith(".")) continue;
+        const lower = entry.name.toLowerCase();
+        if (namePrefix && !lower.includes(namePrefix)) continue;
+        const full = path.join(parentDir, entry.name);
+        if (excludedPrefix && path.resolve(full).startsWith(excludedPrefix)) continue;
+        let mtimeMs = 0;
+        try { mtimeMs = fs.statSync(full).mtimeMs; } catch {}
+        children.push({ full, starts: namePrefix ? lower.startsWith(namePrefix) : true, mtimeMs });
+      }
+      children.sort((a, b) => Number(b.starts) - Number(a.starts) || b.mtimeMs - a.mtimeMs || a.full.localeCompare(b.full));
+      for (const child of children.slice(0, 20)) tryPush(child.full);
+    }
+  } catch {}
+
+  return out;
 }
 
 function stableRepoNumericId(fullName) {
@@ -406,7 +506,8 @@ export function createCodeProjectsService({
   const pendingPermissions = new Map(); // requestId -> { request_id, session_id, channel_id, thread_root_id, tool_name, input, description, resolve, timer }
   const sessionAlwaysAllow = new Map(); // sessionId -> Set<toolName>
   const sessionEventLogs = new Map(); // sessionId -> Array<{ event_id, event_type, source, created_at, payload, sequence_num }>
-  let localReposCache = null; // { at, repos, urlToPath }
+  const dynamicLocalDirs = new Set(); // 搜索框直接输入的本机目录路径，确保选中绑定前可映射
+  let localReposCache = null; // { at, repos, urlToPath, pathToRepo, pathByFullName }
 
   let modelDefaults = readJsonSafe(defaultsFile, {
     channel_session_model: null,
@@ -464,26 +565,36 @@ export function createCodeProjectsService({
     return list;
   }
 
-  /** 自动发现本机已通过 Claude Code 使用过的 Git 仓库，并映射 canonical URL ↔ 本机目录。 */
+  /** 自动发现本机已通过 Claude Code 使用过的 Git 仓库与普通本地文件夹，并映射 canonical URL ↔ 本机目录。 */
   function discoverLocalRepos({ force = false } = {}) {
     if (!force && localReposCache && Date.now() - localReposCache.at < LOCAL_REPO_CACHE_TTL_MS) {
       return localReposCache;
     }
     const repos = [];
     const urlToPath = new Map();
+    const pathToRepo = new Map();
+    const pathByFullName = new Map();
     const seenSlugs = new Set();
 
     const addEntry = ({ dir, owner, name, branch = "main", mtimeIso = nowIso() }) => {
       if (!dir) return;
+      const resolvedDir = path.resolve(dir);
+      if (pathToRepo.has(resolvedDir)) return;
       const cleanOwner = sanitizeRepoSegment(owner, "local");
-      let cleanName = sanitizeRepoSegment(name, sanitizeRepoSegment(path.basename(dir), "repo"));
+      let cleanName = sanitizeRepoSegment(name, sanitizeRepoSegment(path.basename(resolvedDir), "repo"));
       let fullName = `${cleanOwner}/${cleanName}`;
       if (seenSlugs.has(fullName.toLowerCase())) {
-        const parentHint = sanitizeRepoSegment(path.basename(path.dirname(dir)), "");
+        const parentHint = sanitizeRepoSegment(path.basename(path.dirname(resolvedDir)).replace(/^\.+/, ""), "");
         const altName = parentHint ? `${cleanName}-${parentHint}` : `${cleanName}-${seenSlugs.size + 1}`;
         fullName = `${cleanOwner}/${altName}`;
-        if (seenSlugs.has(fullName.toLowerCase())) return;
-        cleanName = altName;
+        if (seenSlugs.has(fullName.toLowerCase())) {
+          const shortHash = crypto.createHash("sha256").update(resolvedDir).digest("hex").slice(0, 6);
+          cleanName = `${cleanName}-${shortHash}`;
+          fullName = `${cleanOwner}/${cleanName}`;
+          if (seenSlugs.has(fullName.toLowerCase())) return;
+        } else {
+          cleanName = altName;
+        }
       }
       seenSlugs.add(fullName.toLowerCase());
       const htmlUrl = `https://github.com/${cleanOwner}/${cleanName}`;
@@ -506,8 +617,10 @@ export function createCodeProjectsService({
         updated_at: mtimeIso,
       };
       repos.push(repoObj);
-      urlToPath.set(normalizeSourceRepoUrl(htmlUrl), dir);
-      urlToPath.set(fullName.toLowerCase(), dir);
+      urlToPath.set(normalizeSourceRepoUrl(htmlUrl), resolvedDir);
+      urlToPath.set(fullName.toLowerCase(), resolvedDir);
+      pathToRepo.set(resolvedDir, repoObj);
+      pathByFullName.set(fullName.toLowerCase(), resolvedDir);
     };
 
     if (typeof localReposProvider === "function") {
@@ -522,41 +635,109 @@ export function createCodeProjectsService({
           if (typeof dir === "string" && dir.trim()) candidateDirs.add(dir.trim());
         }
       }
-      // 纳入当前已绑定到项目工作区的目录，确保已选目录始终可见
+      // 纳入当前已绑定到项目工作区及持久化映射表中的目录，确保重启后依然可见
       for (const proj of projects.values()) {
         const st = projectStates.get(proj.uuid);
         if (st?.config?.workspace_dir) candidateDirs.add(st.config.workspace_dir);
+        if (isRecord(st?.config?.source_dir_map)) {
+          for (const mapped of Object.values(st.config.source_dir_map)) {
+            if (typeof mapped === "string" && mapped.trim()) candidateDirs.add(mapped.trim());
+          }
+        }
       }
+      for (const dir of dynamicLocalDirs) {
+        if (typeof dir === "string" && dir.trim()) candidateDirs.add(dir.trim());
+      }
+
       const managedWorktreesPrefix = path.resolve(rootDir) + path.sep;
+      const gitEntries = [];
+      const plainEntries = [];
+      const seenResolved = new Set();
       for (const dir of candidateDirs) {
         const resolved = path.resolve(dir);
-        if (resolved.startsWith(managedWorktreesPrefix)) continue;
-        const meta = readGitMetadata(resolved);
-        if (!meta) continue;
-        addEntry({ dir: resolved, ...meta });
+        if (seenResolved.has(resolved) || resolved.startsWith(managedWorktreesPrefix)) continue;
+        seenResolved.add(resolved);
+        const gitMeta = readGitMetadata(resolved);
+        if (gitMeta) {
+          gitEntries.push({ dir: resolved, ...gitMeta });
+        } else {
+          const dirMeta = readLocalDirMetadata(resolved);
+          if (dirMeta) plainEntries.push({ dir: resolved, ...dirMeta });
+        }
       }
+      // 先注册 Git 仓库再注册普通本地目录，避免同名普通目录抢占 Git 仓库的简洁 slug
+      for (const item of gitEntries) addEntry(item);
+      for (const item of plainEntries) addEntry(item);
     }
 
     repos.sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)) || a.full_name.localeCompare(b.full_name));
-    localReposCache = { at: Date.now(), repos, urlToPath };
+    localReposCache = { at: Date.now(), repos, urlToPath, pathToRepo, pathByFullName };
     return localReposCache;
   }
 
-  function resolveLocalWorkspaceForSourceUrls(sourceUrls) {
-    if (!Array.isArray(sourceUrls) || !sourceUrls.length) return "";
+  function resolveLocalWorkspacesForSourceUrls(sourceUrls, fallbackDirMap = null) {
+    const dirs = [];
+    const dirMap = {};
+    const seenDirs = new Set();
+    if (!Array.isArray(sourceUrls) || !sourceUrls.length) {
+      return { primary: "", dirs, dirMap };
+    }
     const { urlToPath } = discoverLocalRepos();
     for (const raw of sourceUrls) {
       const norm = normalizeSourceRepoUrl(raw);
       if (!norm) continue;
-      const direct = urlToPath.get(norm);
-      if (direct && fs.existsSync(direct)) return direct;
-      const m = /^https?:\/\/[^/]+\/([^/]+\/[^/]+)$/.exec(norm);
-      if (m) {
-        const bySlug = urlToPath.get(m[1]);
-        if (bySlug && fs.existsSync(bySlug)) return bySlug;
+      let matched = urlToPath.get(norm);
+      if (!matched) {
+        const m = /^https?:\/\/[^/]+\/([^/]+\/[^/]+)$/.exec(norm);
+        if (m) matched = urlToPath.get(m[1]);
+      }
+      if (!matched && isRecord(fallbackDirMap) && typeof fallbackDirMap[norm] === "string") {
+        matched = fallbackDirMap[norm];
+      }
+      if (matched && fs.existsSync(matched)) {
+        const resolved = path.resolve(matched);
+        dirMap[norm] = resolved;
+        if (!seenDirs.has(resolved)) {
+          seenDirs.add(resolved);
+          dirs.push(resolved);
+        }
       }
     }
-    return "";
+    return { primary: dirs[0] || "", dirs, dirMap };
+  }
+
+  function syncProjectWorkspaceFromSources(state, { explicitWorkspaceDir = null } = {}) {
+    const { primary, dirMap } = resolveLocalWorkspacesForSourceUrls(
+      state.config.default_source_urls,
+      state.config.source_dir_map,
+    );
+    state.config.source_dir_map = dirMap;
+    if (explicitWorkspaceDir !== null) {
+      state.config.workspace_dir = explicitWorkspaceDir;
+    } else if (primary) {
+      state.config.workspace_dir = primary;
+    } else if (!state.config.default_source_urls.length) {
+      state.config.workspace_dir = "";
+    }
+  }
+
+  function collectProjectWorkspaces(state) {
+    const seen = new Set();
+    const out = [];
+    const pushDir = (dir) => {
+      if (typeof dir !== "string" || !dir.trim()) return;
+      const resolved = path.resolve(dir.trim());
+      if (seen.has(resolved) || !fs.existsSync(resolved)) return;
+      seen.add(resolved);
+      out.push(resolved);
+    };
+    pushDir(state.config.workspace_dir);
+    const { dirs } = resolveLocalWorkspacesForSourceUrls(
+      state.config.default_source_urls,
+      state.config.source_dir_map,
+    );
+    for (const d of dirs) pushDir(d);
+    return out;
   }
 
   function ensureProjectState(project) {
@@ -598,6 +779,12 @@ export function createCodeProjectsService({
             }
           : { quiet_after_days: null, auto_resolve_days: null },
         workspace_dir: typeof disk?.config?.workspace_dir === "string" ? disk.config.workspace_dir : "",
+        source_dir_map: isRecord(disk?.config?.source_dir_map)
+          ? Object.fromEntries(
+              Object.entries(disk.config.source_dir_map)
+                .filter(([k, v]) => typeof k === "string" && typeof v === "string" && k.trim() && v.trim()),
+            )
+          : {},
         permission_mode: SAFE_PERMISSION_MODES.has(disk?.config?.permission_mode)
           ? disk.config.permission_mode
           : "auto",
@@ -1264,6 +1451,7 @@ export function createCodeProjectsService({
     const chanId = channelIdForUuid(project.uuid);
     const filesPath = projectFilesDir(project.uuid);
     const memoryBlock = buildMemoryContextPrompt(project.uuid);
+    const workspaces = collectProjectWorkspaces(state);
     const lines = [
       `# Local Code Project: ${project.name} (${chanId})`,
       project.description ? `Project goal / topic: ${project.description}` : "",
@@ -1272,7 +1460,8 @@ export function createCodeProjectsService({
         : "",
       `## Local Project Resources`,
       `- Project files directory: ${filesPath}`,
-      state.config.workspace_dir ? `- Default workspace directory: ${state.config.workspace_dir}` : "",
+      workspaces[0] ? `- Default workspace directory: ${workspaces[0]}` : "",
+      workspaces.length > 1 ? `- Additional linked local directories: ${workspaces.slice(1).join(", ")}` : "",
       memoryBlock,
     ].filter(Boolean);
 
@@ -1404,18 +1593,25 @@ export function createCodeProjectsService({
       args.push("--dangerously-skip-permissions");
     }
 
-    const sysPrompt = buildSystemPrompt(project, state, role, thread);
-    if (sysPrompt) {
-      args.push("--append-system-prompt", sysPrompt);
-    }
-    args.push("--", promptText);
-
     const runCwd = (role === "thread" && thread.cwd && fs.existsSync(thread.cwd))
       ? thread.cwd
       : (state.config.workspace_dir && fs.existsSync(state.config.workspace_dir))
         ? state.config.workspace_dir
         : projectFilesDir(project.uuid);
     fs.mkdirSync(runCwd, { recursive: true, mode: 0o700 });
+
+    const resolvedRunCwd = path.resolve(runCwd);
+    for (const linkedDir of collectProjectWorkspaces(state)) {
+      if (linkedDir !== resolvedRunCwd) {
+        args.push("--add-dir", linkedDir);
+      }
+    }
+
+    const sysPrompt = buildSystemPrompt(project, state, role, thread);
+    if (sysPrompt) {
+      args.push("--append-system-prompt", sysPrompt);
+    }
+    args.push("--", promptText);
 
     const childEnv = { ...process.env };
     for (const key of [
@@ -2398,16 +2594,46 @@ export function createCodeProjectsService({
       }), true;
     }
     if (/^\/api\/organizations\/[^/]+\/code\/repos\/search$/.test(p) && method === "GET") {
-      const q = String(url.searchParams.get("q") || "").trim().toLowerCase();
-      const { repos } = discoverLocalRepos();
+      const rawQ = String(url.searchParams.get("q") || "").trim();
+      const q = rawQ.toLowerCase();
+      const managedWorktreesPrefix = path.resolve(rootDir) + path.sep;
+      const pathHits = findLocalDirsForPathQuery(rawQ, managedWorktreesPrefix);
+      let addedDynamic = false;
+      for (const dir of pathHits) {
+        if (!dynamicLocalDirs.has(dir)) {
+          dynamicLocalDirs.add(dir);
+          addedDynamic = true;
+        }
+      }
+      const { repos, pathToRepo, pathByFullName } = discoverLocalRepos({ force: addedDynamic });
+      const results = [];
+      const seen = new Set();
+      for (const dir of pathHits) {
+        const hit = pathToRepo.get(path.resolve(dir));
+        if (hit && !seen.has(hit.full_name.toLowerCase())) {
+          seen.add(hit.full_name.toLowerCase());
+          results.push(hit);
+        }
+      }
       const filtered = q
-        ? repos.filter((r) =>
-            r.full_name.toLowerCase().includes(q) ||
-            r.name.toLowerCase().includes(q) ||
-            r.owner.login.toLowerCase().includes(q))
-        : repos;
+        ? repos.filter((r) => {
+            const slug = r.full_name.toLowerCase();
+            if (seen.has(slug)) return false;
+            const localPath = (pathByFullName.get(slug) || "").toLowerCase();
+            return (
+              slug.includes(q) ||
+              r.name.toLowerCase().includes(q) ||
+              r.owner.login.toLowerCase().includes(q) ||
+              (localPath && localPath.includes(q))
+            );
+          })
+        : repos.filter((r) => !seen.has(r.full_name.toLowerCase()));
+      for (const r of filtered) {
+        seen.add(r.full_name.toLowerCase());
+        results.push(r);
+      }
       // 官方前端（c46118807 / cbf215181）要求搜索接口直接返回 Array<{ repo, status }>
-      return json(res, filtered.map(wrapRepoWithStatus)), true;
+      return json(res, results.map(wrapRepoWithStatus)), true;
     }
     if (/^\/api\/organizations\/[^/]+\/code\/repos\/resync$/.test(p) && method === "POST") {
       localReposCache = null;
@@ -3052,10 +3278,9 @@ export function createCodeProjectsService({
             )];
           }
           if (typeof body.workspace_dir === "string" && body.workspace_dir.trim()) {
-            state.config.workspace_dir = body.workspace_dir.trim();
+            syncProjectWorkspaceFromSources(state, { explicitWorkspaceDir: body.workspace_dir.trim() });
           } else if (state.config.default_source_urls.length) {
-            const mapped = resolveLocalWorkspaceForSourceUrls(state.config.default_source_urls);
-            if (mapped) state.config.workspace_dir = mapped;
+            syncProjectWorkspaceFromSources(state);
           }
           if (idempKey) state.idempotency[idempKey] = true;
           persistState(project);
@@ -3249,10 +3474,9 @@ export function createCodeProjectsService({
           else if (typeof body.auto_resolve_days === "number") state.config.thread_lifecycle.auto_resolve_days = body.auto_resolve_days;
 
           if (typeof body.workspace_dir === "string") {
-            state.config.workspace_dir = body.workspace_dir.trim();
+            syncProjectWorkspaceFromSources(state, { explicitWorkspaceDir: body.workspace_dir.trim() });
           } else if (reposTouched) {
-            const mapped = resolveLocalWorkspaceForSourceUrls(state.config.default_source_urls);
-            if (mapped) state.config.workspace_dir = mapped;
+            syncProjectWorkspaceFromSources(state);
           }
           if (typeof body.permission_mode === "string" && SAFE_PERMISSION_MODES.has(body.permission_mode)) {
             state.config.permission_mode = body.permission_mode;
