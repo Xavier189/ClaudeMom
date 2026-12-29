@@ -1578,18 +1578,22 @@ function enableLocalWebFeatures(result, template) {
 }
 
 // Projects 与 Code Projects 入口开关：sink_planter_vase（1946445808）与 amber_tributary_*。
+// 注意：amber_tributary_ptarmigan、ccr_hearth_read_only 与 __gb__4038433745 是前端只读/禁建拦截开关，必须显式关闭。
 const PROJECTS_FEATURE_ID = "1946445808";
 const CODE_PROJECT_FLAGS = [
-  "amber_tributary_enabled",
   "amber_tributary_heron",
   "amber_tributary_osprey",
   "amber_tributary_wren",
-  "amber_tributary_ptarmigan",
   "amber_tributary_dotterel",
-  "amber_tributary_godwit",
   "amber_tributary_kingfisher",
-  "amber_tributary_lantern",
-  "amber_tributary_lantern_overview_toggle",
+  "amber_tributary_petrel",
+];
+const CODE_PROJECT_DISABLED_FLAGS = [
+  "amber_tributary_ptarmigan",
+  "ccr_hearth_read_only",
+];
+const CODE_PROJECT_DISABLED_FEATURE_IDS = [
+  "4038433745",
 ];
 function javaHashId(name) {
   let hash = 0;
@@ -1603,6 +1607,8 @@ function forceProjects(result, template) {
     [PROJECTS_FEATURE_ID]: { defaultValue: true },
   };
   for (const name of CODE_PROJECT_FLAGS) features[javaHashId(name)] = { defaultValue: true };
+  for (const name of CODE_PROJECT_DISABLED_FLAGS) features[javaHashId(name)] = { defaultValue: false };
+  for (const id of CODE_PROJECT_DISABLED_FEATURE_IDS) features[id] = { defaultValue: false };
   result.org_growthbook = { ...result.org_growthbook, features };
 }
 

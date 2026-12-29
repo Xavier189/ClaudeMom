@@ -2810,6 +2810,13 @@ test("free-tier recorded templates unlock local user access features and v6 desk
     assert.deepEqual(bootstrap.org_growthbook.features["2431502897"], { defaultValue: "inherit" }, "cowork_subagent_model=inherit");
     assert.deepEqual(bootstrap.org_growthbook.features["3007887412"], { defaultValue: false }, "cowork_referrals=false");
     assert.deepEqual(bootstrap.org_growthbook.features["1044983804"], { defaultValue: false }, "cowork_upsell_banner=false");
+    // Code Projects 正向门控放行，且严禁打开 ptarmigan / ccr_hearth_read_only / 4038433745 只读/禁建开关
+    assert.deepEqual(bootstrap.org_growthbook.features["942840715"], { defaultValue: true }, "amber_tributary_heron=true");
+    assert.deepEqual(bootstrap.org_growthbook.features["3671534883"], { defaultValue: true }, "amber_tributary_osprey=true");
+    assert.deepEqual(bootstrap.org_growthbook.features["2109083149"], { defaultValue: true }, "amber_tributary_wren=true");
+    assert.deepEqual(bootstrap.org_growthbook.features["2573255674"], { defaultValue: false }, "amber_tributary_ptarmigan=false");
+    assert.deepEqual(bootstrap.org_growthbook.features["3573003813"], { defaultValue: false }, "ccr_hearth_read_only=false");
+    assert.deepEqual(bootstrap.org_growthbook.features["4038433745"], { defaultValue: false }, "createHeld_4038433745=false");
     const desktop = (await request(defaultInstance, "/api/desktop/features", { host: "claude.ai" })).json.features;
     for (const id of [
       "17519066", "1037176078", "2885273120", "3990395613", "2464731750", "1856403889", "3868149774", "4137635339", "2404871234", "2506458905", "373905672",
@@ -3838,14 +3845,25 @@ test("Code Projects (/v1/code/channels) share projects.mjs storage, filter sessi
   assert.equal(sessions.json.sessions.length, 1);
   assert.equal(sessions.json.sessions[0].id, convRes.json.uuid);
 
-  // bootstrap gated_messages 补齐 Code Projects 空态引导文案（防只显示图标无文案）
+  // bootstrap gated_messages 补齐 Code Projects 空态、提示框与预览卡片文案，且绝不误开 ptarmigan/read_only 拦截开关
   const bs = await request(service, "/api/bootstrap", { host: "claude.ai" });
   assert.equal(bs.status, 200);
-  assert.ok(bs.json.gated_messages?.messages?.["secret:1j4im34"]);
-  assert.ok(bs.json.gated_messages?.messages?.["secret:6a01jg"]);
-  assert.ok(bs.json.gated_messages?.messages?.["secret:1tkv8u6"]);
-  assert.ok(bs.json.gated_messages?.messages?.["secret:c923ep"]);
-  assert.ok(bs.json.gated_messages?.messages?.["secret:fupbv2"]);
+  for (const key of [
+    "secret:1j4im34", "secret:6a01jg", "secret:1tkv8u6", "secret:c923ep", "secret:fupbv2",
+    "secret:30gnrj", "secret:10wcmwn", "secret:16q244x", "secret:1aeazh9",
+    "secret:1k15453", "secret:vxder7",
+  ]) {
+    assert.ok(bs.json.gated_messages?.messages?.[key], `missing ${key}`);
+  }
+  const javaHash = (name) => {
+    let h = 0;
+    for (const ch of name) h = (Math.imul(31, h) + ch.charCodeAt(0)) | 0;
+    return String(h >>> 0);
+  };
+  const gbFeatures = bs.json.org_growthbook?.features || {};
+  assert.notEqual(gbFeatures[javaHash("amber_tributary_ptarmigan")]?.defaultValue, true);
+  assert.notEqual(gbFeatures[javaHash("ccr_hearth_read_only")]?.defaultValue, true);
+  assert.notEqual(gbFeatures["4038433745"]?.defaultValue, true);
 
   // 归档 / 取消归档
   const archived = await request(service, `/v1/code/channels/${channelId}/archive`, { host: "claude.ai", body: {} });

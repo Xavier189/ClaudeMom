@@ -190,6 +190,7 @@ export const PERSONAL_INVARIANTS = [
       'from "./code-projects.mjs"',
       "loadGatedMessages",
       "createCodeProjectsService(",
+      "CODE_PROJECT_DISABLED_FLAGS",
       "codeProjects.handleRequest(",
       "codeProjects.handleHearthbotIpc(",
       "codeProjects.shutdown()",

@@ -867,7 +867,7 @@ export function mergePoolModels(bootstrap, config) {
   if (config.hideUnroutedModels) dropUnroutedModels(bootstrap, config);
 }
 
-const LOCAL_ACCESS_FEATURES = new Set(["work_across_apps", "omelette"]);
+const LOCAL_ACCESS_FEATURES = new Set(["work_across_apps", "omelette", "amber_tributary"]);
 const COWORK_ACCESS_FEATURES = new Set([
   "cowork",
   "cowork_browser_pane",
@@ -908,6 +908,9 @@ export function normalizeCurrentUserAccess(access, config) {
       return { ...entry, status: "blocked_by_platform" };
     }
     const browserEnabled = config.cowork && config.builtinBrowser;
+    if (name === "amber_tributary" && entry.status !== "available") {
+      return { ...entry, status: "available" };
+    }
     if (entry.status === "blocked_by_org_tier") {
       const unlock = LOCAL_ACCESS_FEATURES.has(name) ||
         (name === "cowork_browser_pane" ? browserEnabled : config.cowork && COWORK_ACCESS_FEATURES.has(name)) ||
