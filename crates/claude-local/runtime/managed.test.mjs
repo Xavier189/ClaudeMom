@@ -3882,6 +3882,21 @@ test("Code Projects (/v1/code/channels) share projects.mjs storage, filter sessi
   const ghAuth = await request(service, "/api/organizations/local/sync/github/auth", { host: "claude.ai" });
   assert.equal(ghAuth.status, 200);
   assert.equal(ghAuth.json.is_authenticated, true);
+  const reposList = await request(service, "/api/organizations/local/code/repos?page=1&per_page=100", { host: "claude.ai" });
+  assert.equal(reposList.status, 200);
+  assert.equal(reposList.json.is_complete, true);
+  assert.equal(Array.isArray(reposList.json.repos), true);
+  for (const item of reposList.json.repos) {
+    assert.equal(typeof item.repo?.owner?.login, "string");
+    assert.equal(typeof item.repo?.name, "string");
+    assert.equal(item.status?.app_installed, true);
+  }
+  const reposSearch = await request(service, "/api/organizations/local/code/repos/search?q=nonexistent-zz", { host: "claude.ai" });
+  assert.equal(reposSearch.status, 200);
+  assert.equal(Array.isArray(reposSearch.json), true);
+  const memberDisp = await request(service, "/api/organizations/local/members/display_info", { host: "claude.ai" });
+  assert.equal(memberDisp.status, 200);
+  assert.equal(Array.isArray(memberDisp.json.data), true);
   const privEnvs = await request(service, "/v1/environment_providers/private/organizations/local/environments?limit=100", { host: "claude.ai" });
   assert.equal(privEnvs.status, 200);
   assert.ok(privEnvs.json.environments.some((e) => e.environment_id === "env_this_computer" && e.kind === "byoc"));
