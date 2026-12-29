@@ -256,7 +256,7 @@ async function handleMessage(msg) {
     okResult(id, {
       protocolVersion: params?.protocolVersion || "2024-11-05",
       capabilities: { tools: {} },
-      serverInfo: { name: "hearthbot", version: "1.0.0" },
+      serverInfo: { name: "claudemom_projects", version: "1.0.0" },
     });
     return;
   }

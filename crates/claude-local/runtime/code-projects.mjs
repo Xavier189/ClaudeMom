@@ -16,6 +16,8 @@ import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const HEARTHBOT_MCP_SCRIPT = path.join(here, "hearthbot-mcp.mjs");
+// Claude Code CLI 2.1.358+ 把 "hearthbot" 列为保留 MCP 服务名并拒绝加载，必须使用非保留名。
+const PROJECT_MCP_SERVER_NAME = "claudemom_projects";
 
 const MAX_SYSTEM_PROMPT_BYTES = 32_768;
 const MAX_MEMORY_FILE_BYTES = 1024 * 1024;
@@ -628,6 +630,19 @@ export function createCodeProjectsService({
             cost_usd: 0,
             recent_running_ms: 0,
           },
+      coordinatorUsage: isRecord(disk?.coordinatorUsage)
+        ? {
+            input_tokens: Number(disk.coordinatorUsage.input_tokens) || 0,
+            output_tokens: Number(disk.coordinatorUsage.output_tokens) || 0,
+            cache_read_tokens: Number(disk.coordinatorUsage.cache_read_tokens) || 0,
+            cache_write_tokens: Number(disk.coordinatorUsage.cache_write_tokens) || 0,
+          }
+        : {
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+          },
       draft: disk?.draft && typeof disk.draft === "object" ? disk.draft : null,
       readState: disk?.readState && typeof disk.readState === "object"
         ? disk.readState
@@ -677,14 +692,20 @@ export function createCodeProjectsService({
   }
 
   // ── 数据视图构建（严格对齐官方 nitmoq02 / hwjuri0l 契约） ───
+  function canonicalSessionId(id) {
+    return typeof id === "string" ? id.replace(/^session_/, "cse_") : "";
+  }
+
   function findSessionOwner(sessionId) {
+    const key = canonicalSessionId(sessionId);
+    if (!key) return null;
     for (const project of projects.values()) {
       const state = ensureProjectState(project);
-      if (state.coordinatorSessionId === sessionId) {
+      if (canonicalSessionId(state.coordinatorSessionId) === key) {
         return { project, state, role: "coordinator", thread: null };
       }
       for (const thread of Object.values(state.threads)) {
-        if (thread.sessionId === sessionId) {
+        if (canonicalSessionId(thread.sessionId) === key) {
           return { project, state, role: "thread", thread };
         }
       }
@@ -734,6 +755,22 @@ export function createCodeProjectsService({
       : (thread.lastActivityAt || createdAt);
     const model = effectiveModelFor(state, role, thread);
     const sources = (state.config.default_source_urls || []).map((url) => ({ type: "git_repository", url }));
+    const rawUsage = role === "coordinator" ? state.coordinatorUsage : thread?.usage;
+    const sessionUsage = isRecord(rawUsage)
+      ? {
+          input_tokens: Number(rawUsage.input_tokens) || 0,
+          output_tokens: Number(rawUsage.output_tokens) || 0,
+          cache_read_tokens: Number(rawUsage.cache_read_tokens) || 0,
+          cache_write_tokens: Number(rawUsage.cache_write_tokens) || 0,
+        }
+      : null;
+    const hasUsage = Boolean(
+      sessionUsage &&
+      (sessionUsage.input_tokens > 0 ||
+        sessionUsage.output_tokens > 0 ||
+        sessionUsage.cache_read_tokens > 0 ||
+        sessionUsage.cache_write_tokens > 0),
+    );
     return {
       id: sessionId,
       title: role === "coordinator" ? `${project.name} chat` : (thread.title || "Thread"),
@@ -764,6 +801,7 @@ export function createCodeProjectsService({
         without_computer: false,
         pending_actions: pending,
         artifacts: [],
+        ...(hasUsage ? { usage: sessionUsage } : {}),
         post_turn_summary: {
           status_detail: pending.length > 0 ? "" : (failed ? thread.lastError : (thread?.preview || "")),
         },
@@ -1034,7 +1072,7 @@ export function createCodeProjectsService({
     const others = files.filter((f) => f.relPath !== "MEMORY.md");
     if (others.length) {
       parts.push(
-        `### Other Project Memory Files (use hearthbot.read_memory to inspect)\n` +
+        `### Other Project Memory Files (use mcp__${PROJECT_MCP_SERVER_NAME}__read_memory to inspect)\n` +
         others.map((f) => `- ${f.path}`).join("\n"),
       );
     }
@@ -1251,18 +1289,18 @@ export function createCodeProjectsService({
         "## Your Role: Project Coordinator",
         "You coordinate work in this project's main channel.",
         "- Answer quick questions directly and concisely.",
-        "- For independent coding, debugging, or multi-step implementation subtasks, call `mcp__hearthbot__start_thread` to spin up parallel local worker threads (you can pass `cwd` and `worktree: true` for isolated git branches).",
-        "- Use `mcp__hearthbot__message_thread`, `list_threads`, `read_thread`, and `set_thread_resolved` to monitor and steer worker threads.",
-        "- Save durable project conventions, decisions, and discoveries with `mcp__hearthbot__update_memory` so every thread shares context.",
-        "- When the user must choose between clear alternatives, call `mcp__hearthbot__ask_decision` to show an interactive decision card.",
+        `- For independent coding, debugging, or multi-step implementation subtasks, call \`mcp__${PROJECT_MCP_SERVER_NAME}__start_thread\` to spin up parallel local worker threads (you can pass \`cwd\` and \`worktree: true\` for isolated git branches).`,
+        `- Use \`mcp__${PROJECT_MCP_SERVER_NAME}__message_thread\`, \`list_threads\`, \`read_thread\`, and \`set_thread_resolved\` to monitor and steer worker threads.`,
+        `- Save durable project conventions, decisions, and discoveries with \`mcp__${PROJECT_MCP_SERVER_NAME}__update_memory\` so every thread shares context.`,
+        `- When the user must choose between clear alternatives, call \`mcp__${PROJECT_MCP_SERVER_NAME}__ask_decision\` to show an interactive decision card.`,
       );
     } else {
       lines.push(
         `## Your Role: Worker Thread "${thread?.title || "Thread"}" (${thread?.id || ""})`,
         thread?.cwd ? `- Working directory: ${thread.cwd}${thread.worktreeBranch ? ` (git worktree branch: ${thread.worktreeBranch})` : ""}` : "",
         "Execute the assigned task thoroughly on this local machine.",
-        "- Save durable project learnings via `mcp__hearthbot__update_memory`.",
-        "- If blocked on a user decision between options, call `mcp__hearthbot__ask_decision`.",
+        `- Save durable project learnings via \`mcp__${PROJECT_MCP_SERVER_NAME}__update_memory\`.`,
+        `- If blocked on a user decision between options, call \`mcp__${PROJECT_MCP_SERVER_NAME}__ask_decision\`.`,
         "- End with a clear, concrete summary of what changed and what was verified (your summary is automatically reported back to the Coordinator).",
       );
     }
@@ -1274,10 +1312,10 @@ export function createCodeProjectsService({
     if (!port) return null;
     const cfgDir = path.join(rootDir, ".mcp-configs");
     fs.mkdirSync(cfgDir, { recursive: true, mode: 0o700 });
-    const cfgPath = path.join(cfgDir, `hearthbot-${sessionId}-${crypto.randomBytes(4).toString("hex")}.json`);
+    const cfgPath = path.join(cfgDir, `${PROJECT_MCP_SERVER_NAME}-${sessionId}-${crypto.randomBytes(4).toString("hex")}.json`);
     const cfg = {
       mcpServers: {
-        hearthbot: {
+        [PROJECT_MCP_SERVER_NAME]: {
           command: process.execPath,
           args: [HEARTHBOT_MCP_SCRIPT],
           env: {
@@ -1360,7 +1398,7 @@ export function createCodeProjectsService({
       if (permissionMode === "bypassPermissions") {
         args.push("--dangerously-skip-permissions");
       } else {
-        args.push("--permission-prompt-tool", "mcp__hearthbot__approve_tool");
+        args.push("--permission-prompt-tool", `mcp__${PROJECT_MCP_SERVER_NAME}__approve_tool`);
       }
     } else if (permissionMode === "bypassPermissions") {
       args.push("--dangerously-skip-permissions");
@@ -1526,10 +1564,21 @@ export function createCodeProjectsService({
               else thread.cliSessionId = ev.session_id;
             }
             if (isRecord(ev.usage)) {
-              state.usage.input_tokens += Number(ev.usage.input_tokens) || 0;
-              state.usage.output_tokens += Number(ev.usage.output_tokens) || 0;
-              state.usage.cache_read_tokens += Number(ev.usage.cache_read_input_tokens ?? ev.usage.cache_read_tokens) || 0;
-              state.usage.cache_write_tokens += Number(ev.usage.cache_creation_input_tokens ?? ev.usage.cache_write_tokens) || 0;
+              const inTok = Number(ev.usage.input_tokens) || 0;
+              const outTok = Number(ev.usage.output_tokens) || 0;
+              const cacheRead = Number(ev.usage.cache_read_input_tokens ?? ev.usage.cache_read_tokens) || 0;
+              const cacheWrite = Number(ev.usage.cache_creation_input_tokens ?? ev.usage.cache_write_tokens) || 0;
+              state.usage.input_tokens += inTok;
+              state.usage.output_tokens += outTok;
+              state.usage.cache_read_tokens += cacheRead;
+              state.usage.cache_write_tokens += cacheWrite;
+              const targetUsage = role === "coordinator"
+                ? (state.coordinatorUsage ||= { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 })
+                : (thread.usage ||= { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 });
+              targetUsage.input_tokens += inTok;
+              targetUsage.output_tokens += outTok;
+              targetUsage.cache_read_tokens += cacheRead;
+              targetUsage.cache_write_tokens += cacheWrite;
             }
             if (typeof ev.total_cost_usd === "number" && Number.isFinite(ev.total_cost_usd)) {
               state.usage.cost_usd += ev.total_cost_usd;
@@ -1702,6 +1751,7 @@ export function createCodeProjectsService({
       resolvedAt: null,
       remindAt: null,
       lastError: null,
+      usage: { input_tokens: 0, output_tokens: 0, cache_read_tokens: 0, cache_write_tokens: 0 },
       messages: [],
     };
 
@@ -2178,6 +2228,7 @@ export function createCodeProjectsService({
           const mode = state.config.permission_mode || "auto";
           const alwaysSet = sessionAlwaysAllow.get(callerSessionId);
           const autoApproved =
+            toolName.startsWith(`mcp__${PROJECT_MCP_SERVER_NAME}__`) ||
             toolName.startsWith("mcp__hearthbot__") ||
             READ_ONLY_TOOLS.has(toolName) ||
             mode === "bypassPermissions" ||
@@ -2571,6 +2622,30 @@ export function createCodeProjectsService({
     if (p === "/v1/code/connector-sign-ins:report" && method === "POST") {
       return readBody(req, () => json(res, { outcome: "skipped" })), true;
     }
+    if (p === "/v1/code/sessions" && method === "GET" && url.searchParams.get("hearth_channel_id")) {
+      const rawChannelId = url.searchParams.get("hearth_channel_id");
+      const project = resolveProjectByKey(projects, rawChannelId);
+      if (!project) {
+        return json(res, { data: [], sessions: [], first_id: null, last_id: null, has_more: false }), true;
+      }
+      const state = ensureProjectState(project);
+      const statusFilter = url.searchParams.getAll("statuses").filter(Boolean);
+      const allSessions = [
+        sessionView(project, state, "coordinator", null),
+        ...Object.values(state.threads).map((t) => sessionView(project, state, "thread", t)),
+      ]
+        .filter((s) => !statusFilter.length || statusFilter.includes(s.session_status) || statusFilter.includes(s.status))
+        .sort((a, b) => String(b.updated_at || "").localeCompare(String(a.updated_at || "")));
+      const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 100, 1), 200);
+      const page = allSessions.slice(0, limit);
+      return json(res, {
+        data: page,
+        sessions: page,
+        first_id: page[0]?.id ?? null,
+        last_id: page.at(-1)?.id ?? null,
+        has_more: allSessions.length > limit,
+      }), true;
+    }
     if (p === "/v1/code/sessions/heartbeat_check" && method === "POST") {
       return readBody(req, () => json(res, { alive: true, sessions: {} })), true;
     }
@@ -2804,11 +2879,12 @@ export function createCodeProjectsService({
     // 7. Hearth 会话控制路由：/v1/code/sessions/(cse_|session_)*（仅拦截归属本地项目的会话）
     const sessMatch = /^\/v1\/code\/sessions\/((?:cse|session)_[A-Za-z0-9_-]+)(\/.*)?$/.exec(p);
     if (sessMatch) {
-      const sid = sessMatch[1];
+      const rawSid = sessMatch[1];
       const sSub = sessMatch[2] || "";
-      const owner = findSessionOwner(sid);
+      const owner = findSessionOwner(rawSid);
       if (!owner) return false;
       const { project, state, role, thread } = owner;
+      const sid = role === "coordinator" ? state.coordinatorSessionId : thread.sessionId;
       const chanId = channelIdForUuid(project.uuid);
       const threadRootId = role === "thread" ? thread.id : null;
 

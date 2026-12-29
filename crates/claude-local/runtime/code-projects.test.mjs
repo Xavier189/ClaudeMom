@@ -67,7 +67,10 @@ function emit(obj) {
 async function callHearthbot(calls) {
   if (!mcpConfigPath || !calls.length) return [];
   const cfg = JSON.parse(fs.readFileSync(mcpConfigPath, "utf8"));
-  const spec = cfg.mcpServers.hearthbot;
+  if (cfg.mcpServers.hearthbot) {
+    throw new Error("MCP server name 'hearthbot' is reserved by Claude Code CLI 2.1.358+");
+  }
+  const spec = cfg.mcpServers.claudemom_projects;
   const child = spawn(spec.command, spec.args, {
     env: { ...process.env, ...(spec.env || {}) },
     stdio: ["pipe", "pipe", "pipe"],
@@ -1041,6 +1044,18 @@ test("Settings audit: owner permissions, official /memories paths, local git rep
   assert.equal(sessRes.json.session_status, "idle");
   assert.equal(sessRes.json.session_context.model, "claude-opus-4-6");
   assert.equal(sessRes.json.session.id, chan.overview_session_id);
+
+  // Frontend normalizes cse_* -> session_* via wG(); backend must resolve both prefixes transparently
+  const normalizedOverviewId = chan.overview_session_id.replace(/^cse_/, "session_");
+  const normSessRes = await reqJson(port, `/v1/code/sessions/${normalizedOverviewId}`);
+  assert.equal(normSessRes.status, 200);
+  assert.equal(normSessRes.json.id, chan.overview_session_id);
+
+  // Scoped /v1/code/sessions?hearth_channel_id=... returns coordinator + thread sessions for Usage tab
+  const scopedSessions = await reqJson(port, `/v1/code/sessions?hearth_channel_id=${chanId}`);
+  assert.equal(scopedSessions.status, 200);
+  assert.ok(Array.isArray(scopedSessions.json.data));
+  assert.ok(scopedSessions.json.data.some((s) => s.id === chan.overview_session_id));
 
   const cv = await reqJson(port, `/v1/code/channels/${chanId}/custom_views`, {
     method: "POST",
