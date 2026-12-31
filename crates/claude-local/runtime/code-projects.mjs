@@ -35,6 +35,42 @@ const DEFAULT_LOCAL_ENV_ID = "env_this_computer";
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CHAN_HEX_RE = /^chan_([0-9a-f]{32})$/i;
+const BASE58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+const BASE58_22_RE = /^[1-9A-HJ-NP-Za-km-z]{22}$/;
+const CHAN_B58_RE = /^chan_01([1-9A-HJ-NP-Za-km-z]{22})$/;
+const PREFIXED_B58_RE = /^[a-z]+(?:_[a-z0-9]+)*_01([1-9A-HJ-NP-Za-km-z]{22})$/;
+const MAX_U128 = (1n << 128n) - 1n;
+
+export function encodeBase58Uuid(uuid) {
+  const raw = String(uuid || "").trim();
+  if (!UUID_RE.test(raw)) return null;
+  let n = BigInt(`0x${raw.replaceAll("-", "")}`);
+  let out = "";
+  for (let i = 0; i < 22; i += 1) {
+    out = BASE58_ALPHABET[Number(n % 58n)] + out;
+    n /= 58n;
+  }
+  return out;
+}
+
+export function decodeBase58Uuid(b58) {
+  const raw = String(b58 || "").trim();
+  if (!BASE58_22_RE.test(raw)) return null;
+  let n = 0n;
+  for (const ch of raw) {
+    const idx = BASE58_ALPHABET.indexOf(ch);
+    if (idx < 0) return null;
+    n = n * 58n + BigInt(idx);
+  }
+  if (n > MAX_U128) return null;
+  const h = n.toString(16).padStart(32, "0");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+
+function decodePrefixedBase58Uuid(rawId) {
+  const m = PREFIXED_B58_RE.exec(String(rawId || "").trim());
+  return m ? decodeBase58Uuid(m[1]) : null;
+}
 const SAFE_PERMISSION_MODES = new Set(["auto", "acceptEdits", "manual", "bypassPermissions", "dontAsk", "plan"]);
 const READ_ONLY_TOOLS = new Set(["Read", "Glob", "Grep", "LS", "TodoRead", "TodoWrite", "ListMcpResources", "ReadMcpResource"]);
 const EDIT_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
@@ -68,16 +104,36 @@ const MIME_BY_EXT = new Map([
 const nowIso = () => new Date().toISOString();
 const isRecord = (v) => Boolean(v && typeof v === "object" && !Array.isArray(v));
 
+/**
+ * 官方 Anthropic 规范频道 ID：`chan_01<22位Base58 UUID>`（后缀长度严格为 24），
+ * 满足官方前端 `shared-3` `bz("file", uuid, chanId)` 的 24 位校验与 `shared-0` `M_()` 解码，
+ * 同时无缝兼容旧版 `chan_<32hex>` 输入。
+ */
 export function channelIdForUuid(uuid) {
   const raw = String(uuid || "").trim();
   if (!raw) return "";
-  if (CHAN_HEX_RE.test(raw)) return raw.toLowerCase();
-  if (UUID_RE.test(raw)) return `chan_${raw.replaceAll("-", "").toLowerCase()}`;
+  if (CHAN_B58_RE.test(raw)) return raw;
+  const hexMatch = CHAN_HEX_RE.exec(raw);
+  if (hexMatch) {
+    const h = hexMatch[1].toLowerCase();
+    const asUuid = `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+    const encoded = encodeBase58Uuid(asUuid);
+    if (encoded) return `chan_01${encoded}`;
+  }
+  if (UUID_RE.test(raw)) {
+    const encoded = encodeBase58Uuid(raw);
+    if (encoded) return `chan_01${encoded}`;
+  }
   return raw.startsWith("chan_") ? raw : `chan_${raw}`;
 }
 
 export function uuidFromChannelId(rawId) {
   const raw = String(rawId || "").trim();
+  const b58Match = CHAN_B58_RE.exec(raw);
+  if (b58Match) {
+    const decoded = decodeBase58Uuid(b58Match[1]);
+    if (decoded) return decoded;
+  }
   const m = CHAN_HEX_RE.exec(raw);
   if (!m) return raw;
   const h = m[1].toLowerCase();
@@ -103,6 +159,23 @@ export function resolveProjectByKey(projects, rawId) {
 
 function makeId(prefix) {
   return `${prefix}_${crypto.randomBytes(16).toString("hex")}`;
+}
+
+/**
+ * 官方前端 shared-0-CZC98JTC.js `AT(msgId, chanId)` 强制校验 `msgId.slice(4).startsWith(chanId.slice(4))`，
+ * 即频道消息与讨论串根 ID 必须以 `cmsg_<channelSuffix>` 为前缀，否则 `openableThreadId()` 返回 null，
+ * 导致点击讨论串卡片或打开 `?thread=...` 无法进入子线程详情页。
+ */
+export function makeMessageId(channelOrUuid) {
+  const chanId = channelIdForUuid(channelOrUuid);
+  if (!chanId.startsWith("chan_") || chanId.length <= 5) return makeId("cmsg");
+  return `cmsg_${chanId.slice(5)}_${crypto.randomBytes(6).toString("hex")}`;
+}
+
+function isChannelScopedMessageId(id, chanId) {
+  if (typeof id !== "string" || !id.startsWith("cmsg_")) return false;
+  if (typeof chanId !== "string" || !chanId.startsWith("chan_")) return false;
+  return id.slice(4).startsWith(chanId.slice(4));
 }
 
 function memoryIdForPath(relPath) {
@@ -210,19 +283,135 @@ function matchesCronField(expr, value) {
   return false;
 }
 
-/** 轻量 5 段 Cron 表达式匹配（忽略 CRON_TZ=... 前缀）。 */
+const CRON_TZ_PREFIX_RE = /^(?:CRON_TZ|TZ)=([A-Za-z][A-Za-z0-9_+/-]{0,63})\s+(.+)$/i;
+const WEEKDAY_TO_NUM = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+const TZ_FORMATTER_CACHE = new Map();
+
+export function localTimeZone() {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  } catch {
+    return "UTC";
+  }
+}
+
+export function extractCronTimezone(cronExpr) {
+  const raw = String(cronExpr || "").trim();
+  const m = CRON_TZ_PREFIX_RE.exec(raw);
+  if (!m) return { timezone: null, bare: raw };
+  return { timezone: m[1], bare: m[2].trim() };
+}
+
+/** 将裸 5 段 Cron 自动补齐 `CRON_TZ=<本地时区>` 前缀，避免前端按 UTC 解析产生 ±8h 偏移。 */
+export function normalizeCronExpression(cronExpr, fallbackTz = localTimeZone()) {
+  const raw = String(cronExpr || "").trim();
+  if (!raw) return "";
+  const { timezone, bare } = extractCronTimezone(raw);
+  const fields = bare.split(/\s+/);
+  if (fields.length !== 5) return raw;
+  const tz = (timezone || fallbackTz || "UTC").trim();
+  return `CRON_TZ=${tz} ${fields.join(" ")}`;
+}
+
+function datePartsInTimeZone(date, timeZone) {
+  if (!timeZone) {
+    return {
+      minute: date.getMinutes(),
+      hour: date.getHours(),
+      dom: date.getDate(),
+      month: date.getMonth() + 1,
+      dow: date.getDay(),
+    };
+  }
+  let fmt = TZ_FORMATTER_CACHE.get(timeZone);
+  if (!fmt) {
+    try {
+      fmt = new Intl.DateTimeFormat("en-US", {
+        timeZone,
+        hourCycle: "h23",
+        month: "numeric",
+        day: "numeric",
+        weekday: "short",
+        hour: "numeric",
+        minute: "numeric",
+      });
+      TZ_FORMATTER_CACHE.set(timeZone, fmt);
+    } catch {
+      return {
+        minute: date.getMinutes(),
+        hour: date.getHours(),
+        dom: date.getDate(),
+        month: date.getMonth() + 1,
+        dow: date.getDay(),
+      };
+    }
+  }
+  const parts = fmt.formatToParts(date);
+  let minute = 0;
+  let hour = 0;
+  let dom = 1;
+  let month = 1;
+  let dow = 0;
+  for (const p of parts) {
+    if (p.type === "minute") minute = Number.parseInt(p.value, 10) || 0;
+    else if (p.type === "hour") hour = (Number.parseInt(p.value, 10) || 0) % 24;
+    else if (p.type === "day") dom = Number.parseInt(p.value, 10) || 1;
+    else if (p.type === "month") month = Number.parseInt(p.value, 10) || 1;
+    else if (p.type === "weekday") dow = WEEKDAY_TO_NUM[p.value] ?? 0;
+  }
+  return { minute, hour, dom, month, dow };
+}
+
+/** 时区感知的 5 段 Cron 表达式匹配（支持 `CRON_TZ=` / `TZ=` 前缀与 0/7 周日）。 */
 export function cronMatchesDate(cronExpr, date = new Date()) {
-  const cleaned = String(cronExpr || "").trim().replace(/^CRON_TZ=\S+\s+/i, "");
-  const fields = cleaned.split(/\s+/);
+  const { timezone, bare } = extractCronTimezone(cronExpr);
+  const fields = bare.split(/\s+/);
   if (fields.length !== 5) return false;
   const [min, hour, dom, mon, dow] = fields;
+  const parts = datePartsInTimeZone(date, timezone);
+  const dowMatch = matchesCronField(dow, parts.dow) || (parts.dow === 0 && matchesCronField(dow, 7));
   return (
-    matchesCronField(min, date.getMinutes()) &&
-    matchesCronField(hour, date.getHours()) &&
-    matchesCronField(dom, date.getDate()) &&
-    matchesCronField(mon, date.getMonth() + 1) &&
-    matchesCronField(dow, date.getDay())
+    matchesCronField(min, parts.minute) &&
+    matchesCronField(hour, parts.hour) &&
+    matchesCronField(dom, parts.dom) &&
+    matchesCronField(mon, parts.month) &&
+    dowMatch
   );
+}
+
+/** 计算定时 Routine 下一次触发的 ISO 时间戳（最多向前探测 35 天）。 */
+export function computeNextRunAt(trig, fromDate = new Date()) {
+  if (!trig || trig.enabled === false) return null;
+  if (trig.run_once_at) {
+    const ts = Date.parse(trig.run_once_at);
+    return Number.isFinite(ts) && ts > fromDate.getTime() ? new Date(ts).toISOString() : null;
+  }
+  if (!trig.cron_expression) return null;
+  const { timezone, bare } = extractCronTimezone(trig.cron_expression);
+  const fields = bare.split(/\s+/);
+  if (fields.length !== 5) return null;
+  const [minF, hourF, domF, monF, dowF] = fields;
+  const startMs = Math.ceil((fromDate.getTime() + 1000) / 60_000) * 60_000;
+  const limitMs = startMs + 35 * 24 * 60 * 60 * 1000;
+  let ts = startMs;
+  while (ts <= limitMs) {
+    const d = new Date(ts);
+    const p = datePartsInTimeZone(d, timezone);
+    if (!matchesCronField(monF, p.month) || !matchesCronField(domF, p.dom) || !(matchesCronField(dowF, p.dow) || (p.dow === 0 && matchesCronField(dowF, 7)))) {
+      // 跳到下一个整小时快速逼近跨日边界（避免逐分钟空扫 50,000 次）
+      ts += (60 - p.minute) * 60_000;
+      continue;
+    }
+    if (!matchesCronField(hourF, p.hour)) {
+      ts += (60 - p.minute) * 60_000;
+      continue;
+    }
+    if (matchesCronField(minF, p.minute)) {
+      return d.toISOString();
+    }
+    ts += 60_000;
+  }
+  return null;
 }
 
 function parseMultipartUpload(req, raw) {
@@ -481,10 +670,16 @@ export function createCodeProjectsService({
   changed,
   runtime,
   getListeningPort,
+  getArtifactService = null,
+  readSessionUpload = null,
+  installedPlugins = null,
+  conversations = null,
   stateDir,
   codeConfigDir = "",
   claudeJsonPath = path.join(os.homedir(), ".claude.json"),
   localReposProvider = null,
+  pullRequestsProvider = null,
+  localSessionsProvider = null,
   json,
   readBody,
   decodeJsonBody,
@@ -507,6 +702,7 @@ export function createCodeProjectsService({
   const sessionAlwaysAllow = new Map(); // sessionId -> Set<toolName>
   const sessionEventLogs = new Map(); // sessionId -> Array<{ event_id, event_type, source, created_at, payload, sequence_num }>
   const dynamicLocalDirs = new Set(); // 搜索框直接输入的本机目录路径，确保选中绑定前可映射
+  const pullRequestsCache = new Map(); // repoDir -> { at, items }
   let localReposCache = null; // { at, repos, urlToPath, pathToRepo, pathByFullName }
 
   let modelDefaults = readJsonSafe(defaultsFile, {
@@ -524,6 +720,8 @@ export function createCodeProjectsService({
     path.join(projectDir(uuid), scope === "member" ? "member-memory" : "memory");
   const projectFilesDir = (uuid) => path.join(projectDir(uuid), "files");
   const projectStagedDir = (uuid) => path.join(projectDir(uuid), "staged");
+  const projectAttachmentsDir = (uuid) => path.join(projectDir(uuid), "attachments");
+  const projectFallbackArtifactsDir = (uuid) => path.join(projectDir(uuid), "artifacts");
   const projectWorktreesDir = (uuid) => path.join(projectDir(uuid), "worktrees");
 
   function saveDefaults() {
@@ -740,13 +938,97 @@ export function createCodeProjectsService({
     return out;
   }
 
+  function migrateLegacyMessageIds(project, state) {
+    const chanId = channelIdForUuid(project.uuid);
+    if (!chanId.startsWith("chan_") || chanId.length <= 5) return false;
+    const chanSuffix = chanId.slice(5);
+    const remap = new Map();
+    const mapId = (oldId) => {
+      if (typeof oldId !== "string" || !oldId.startsWith("cmsg_")) return oldId;
+      if (isChannelScopedMessageId(oldId, chanId)) return oldId;
+      let next = remap.get(oldId);
+      if (!next) {
+        const suffix = crypto.createHash("sha256").update(oldId).digest("hex").slice(0, 12);
+        next = `cmsg_${chanSuffix}_${suffix}`;
+        remap.set(oldId, next);
+      }
+      return next;
+    };
+
+    const nextWelcome = mapId(state.welcomeId);
+    if (nextWelcome !== state.welcomeId) state.welcomeId = nextWelcome;
+
+    const remapMessage = (m) => {
+      if (!isRecord(m)) return;
+      if (typeof m.id === "string") m.id = mapId(m.id);
+      if (typeof m.thread_root_id === "string") m.thread_root_id = mapId(m.thread_root_id);
+      if (m.server_notice && typeof m.body === "string" && m.body.includes("cmsg_")) {
+        try {
+          const parsed = JSON.parse(m.body);
+          let touched = false;
+          if (typeof parsed.thread_root_id === "string") {
+            const mapped = mapId(parsed.thread_root_id);
+            if (mapped !== parsed.thread_root_id) { parsed.thread_root_id = mapped; touched = true; }
+          }
+          if (typeof parsed.decision_id === "string") {
+            const mapped = mapId(parsed.decision_id);
+            if (mapped !== parsed.decision_id) { parsed.decision_id = mapped; touched = true; }
+          }
+          if (touched) m.body = JSON.stringify(parsed);
+        } catch {}
+      }
+    };
+
+    for (const m of state.messages) remapMessage(m);
+    const nextThreads = {};
+    for (const [tid, thread] of Object.entries(state.threads || {})) {
+      const mappedTid = mapId(thread?.id || tid);
+      thread.id = mappedTid;
+      for (const m of thread.messages || []) remapMessage(m);
+      nextThreads[mappedTid] = thread;
+    }
+    state.threads = nextThreads;
+
+    const nextDecisions = {};
+    for (const [did, dec] of Object.entries(state.decisions || {})) {
+      const mappedDid = mapId(dec?.id || did);
+      dec.id = mappedDid;
+      if (typeof dec.thread_root_id === "string") dec.thread_root_id = mapId(dec.thread_root_id);
+      nextDecisions[mappedDid] = dec;
+    }
+    state.decisions = nextDecisions;
+
+    if (isRecord(state.readState?.threads)) {
+      const nextReadThreads = {};
+      for (const [tid, val] of Object.entries(state.readState.threads)) {
+        nextReadThreads[mapId(tid)] = val;
+      }
+      state.readState.threads = nextReadThreads;
+    }
+    for (const sec of state.homeSections || []) {
+      if (Array.isArray(sec.thread_ids)) sec.thread_ids = sec.thread_ids.map(mapId);
+    }
+    for (const att of Object.values(state.attachments || {})) {
+      if (typeof att.message_id === "string") att.message_id = mapId(att.message_id);
+      if (typeof att.thread_root_id === "string") att.thread_root_id = mapId(att.thread_root_id);
+    }
+    for (const art of state.projectArtifacts || []) {
+      if (Array.isArray(art.thread_ids)) art.thread_ids = art.thread_ids.map(mapId);
+    }
+    for (const imp of Object.values(state.importedSources || {})) {
+      if (typeof imp.thread_root_id === "string") imp.thread_root_id = mapId(imp.thread_root_id);
+    }
+    return remap.size > 0;
+  }
+
   function ensureProjectState(project) {
     let state = projectStates.get(project.uuid);
     if (state) return state;
     const disk = readJsonSafe(projectStateFile(project.uuid), null);
+    const chanId = channelIdForUuid(project.uuid);
     const coordinatorSessionId = disk?.coordinatorSessionId || makeId("cse");
     const createdAt = project.created_at || nowIso();
-    const welcomeId = disk?.welcomeId || makeId("cmsg");
+    const welcomeId = disk?.welcomeId || makeMessageId(chanId);
     state = {
       uuid: project.uuid,
       coordinatorSessionId,
@@ -790,6 +1072,12 @@ export function createCodeProjectsService({
           : "auto",
         use_worktree: Boolean(disk?.config?.use_worktree),
         owner_device_disabled: Boolean(disk?.config?.owner_device_disabled),
+        default_plugin_ids: Array.isArray(disk?.config?.default_plugin_ids)
+          ? [...new Set(disk.config.default_plugin_ids.map((id) => String(id || "").trim()).filter(Boolean))]
+          : [],
+        member_plugin_ids: Array.isArray(disk?.config?.member_plugin_ids)
+          ? [...new Set(disk.config.member_plugin_ids.map((id) => String(id || "").trim()).filter(Boolean))]
+          : [],
       },
       membership: {
         notify_settings: {
@@ -838,10 +1126,17 @@ export function createCodeProjectsService({
       messages: Array.isArray(disk?.messages) ? disk.messages : [],
       threads: isRecord(disk?.threads) ? disk.threads : {},
       decisions: isRecord(disk?.decisions) ? disk.decisions : {},
+      attachments: isRecord(disk?.attachments) ? disk.attachments : {},
+      projectArtifacts: Array.isArray(disk?.projectArtifacts) ? disk.projectArtifacts : [],
       customViews: Array.isArray(disk?.customViews) ? disk.customViews : [],
+      homeSections: Array.isArray(disk?.homeSections) ? disk.homeSections : [],
+      importedSources: isRecord(disk?.importedSources) ? disk.importedSources : {},
       idempotency: isRecord(disk?.idempotency) ? disk.idempotency : {},
     };
     projectStates.set(project.uuid, state);
+    if (migrateLegacyMessageIds(project, state)) {
+      persistState(project);
+    }
     return state;
   }
 
@@ -912,6 +1207,8 @@ export function createCodeProjectsService({
         input: item.input || {},
         action_description: item.description || `Run ${item.tool_name}`,
         decision_reason: item.decision_reason || undefined,
+        // 对齐官方 ce8ecfba4 `y2()`: 允许在线程卡片外/概览行直接应答权限审批
+        answerable_outside_card: true,
       });
     }
     return list;
@@ -1011,13 +1308,26 @@ export function createCodeProjectsService({
       .length;
     const threadStatus = thread.resolvedAt
       ? "resolved"
-      : pending.length > 0
-        ? "waiting"
+      : pending.length > 0 || openDecisions > 0
+        ? "needs_input"
         : active
           ? "working"
           : thread.lastError
             ? "failed"
             : "idle";
+    const attachedOutputs = (state.projectArtifacts || [])
+      .filter((art) => Array.isArray(art.thread_ids) && art.thread_ids.includes(thread.id))
+      .map((art) => ({
+        id: art.slug,
+        output_id: art.slug,
+        artifact_id: art.artifact_id || art.slug,
+        slug: art.slug,
+        title: art.title,
+        kind: "artifact",
+        url: art.url,
+        created_at: art.created_at,
+        updated_at: art.updated_at,
+      }));
     const lastRead = state.readState?.threads?.[thread.id]?.to || "";
     const lastReplyAt = thread.messages?.at(-1)?.created_at || thread.lastActivityAt || thread.createdAt;
     const hasUnread = Boolean(lastReplyAt && lastRead && lastReplyAt > lastRead);
@@ -1052,7 +1362,7 @@ export function createCodeProjectsService({
       resolved_at: thread.resolvedAt || null,
       remind_at: thread.remindAt || null,
       remind_later_offered: true,
-      attached_outputs: [],
+      attached_outputs: attachedOutputs,
       cwd: thread.cwd || undefined,
       worktree_branch: thread.worktreeBranch || undefined,
     };
@@ -1118,6 +1428,16 @@ export function createCodeProjectsService({
       unread_count: unreadCount,
       needs_attention_thread_count: needsAttention,
       read_state: { last_read_at: lastRead },
+      custom_views: (state.customViews || [])
+        .filter((v) => isRecord(v) && typeof (v.artifact_id || v.id) === "string" && UUID_RE.test(v.artifact_id || v.id))
+        .map((v) => ({
+          id: v.id || v.artifact_id,
+          artifact_id: String(v.artifact_id || v.id).toLowerCase(),
+          title: String(v.title || "Custom view"),
+          listing_key: typeof v.listing_key === "string" ? v.listing_key : "html",
+          added_at: v.added_at || v.created_at || createdAt,
+          ordinary: Boolean(v.ordinary),
+        })),
       stats: {
         message_count: state.messages.length,
         thread_count: threads.length,
@@ -1419,7 +1739,7 @@ export function createCodeProjectsService({
         stdio: ["ignore", "pipe", "pipe"],
       }).trim();
       if (!repoRoot) return null;
-      const short = threadId.replace(/^cmsg_/, "").slice(0, 10);
+      const short = threadId.split("_").at(-1).slice(0, 10);
       const wtDir = path.join(projectWorktreesDir(project.uuid), `wt-${short}`);
       const branch = `claude-project-${short}`;
       fs.mkdirSync(path.dirname(wtDir), { recursive: true, mode: 0o700 });
@@ -1479,9 +1799,12 @@ export function createCodeProjectsService({
         "You coordinate work in this project's main channel.",
         "- Answer quick questions directly and concisely.",
         `- For independent coding, debugging, or multi-step implementation subtasks, call \`mcp__${PROJECT_MCP_SERVER_NAME}__start_thread\` to spin up parallel local worker threads (you can pass \`cwd\` and \`worktree: true\` for isolated git branches).`,
-        `- Use \`mcp__${PROJECT_MCP_SERVER_NAME}__message_thread\`, \`list_threads\`, \`read_thread\`, and \`set_thread_resolved\` to monitor and steer worker threads.`,
+        `- Use \`mcp__${PROJECT_MCP_SERVER_NAME}__message_thread\`, \`list_threads\`, \`read_thread\`, \`rename_thread\`, \`set_thread_resolved\`, and \`stop_thread\` to monitor, steer, or stop worker threads.`,
+        `- Use \`mcp__${PROJECT_MCP_SERVER_NAME}__create_routine\`, \`list_routines\`, \`update_routine\`, and \`delete_routine\` to manage scheduled recurring tasks in the local machine timezone.`,
+        `- Use \`mcp__${PROJECT_MCP_SERVER_NAME}__publish_project_artifact\` to publish interactive HTML/web views or reports and pin them as Custom Views in the project sidebar.`,
+        `- Use \`mcp__${PROJECT_MCP_SERVER_NAME}__switch_model\`, \`add_repo\`, and \`update_project_settings\` when the user asks to adjust project configuration or link a local directory.`,
         `- Save durable project conventions, decisions, and discoveries with \`mcp__${PROJECT_MCP_SERVER_NAME}__update_memory\` so every thread shares context.`,
-        `- When the user must choose between clear alternatives, call \`mcp__${PROJECT_MCP_SERVER_NAME}__ask_decision\` to show an interactive decision card.`,
+        `- When the user must choose between 2–4 concrete alternatives, call \`mcp__${PROJECT_MCP_SERVER_NAME}__ask_decision\` with a concise \`label\` (<=40 chars), non-empty \`consequence\` for every option, and optional top-level integer \`recommended\` (0-based index).`,
       );
     } else {
       lines.push(
@@ -1489,7 +1812,8 @@ export function createCodeProjectsService({
         thread?.cwd ? `- Working directory: ${thread.cwd}${thread.worktreeBranch ? ` (git worktree branch: ${thread.worktreeBranch})` : ""}` : "",
         "Execute the assigned task thoroughly on this local machine.",
         `- Save durable project learnings via \`mcp__${PROJECT_MCP_SERVER_NAME}__update_memory\`.`,
-        `- If blocked on a user decision between options, call \`mcp__${PROJECT_MCP_SERVER_NAME}__ask_decision\`.`,
+        `- Publish interactive HTML artifacts or dashboards for this thread via \`mcp__${PROJECT_MCP_SERVER_NAME}__publish_project_artifact\`.`,
+        `- If blocked on a user decision between 2–4 options, call \`mcp__${PROJECT_MCP_SERVER_NAME}__ask_decision\` with short \`label\` (<=40 chars) and non-empty \`consequence\` on every option.`,
         "- End with a clear, concrete summary of what changed and what was verified (your summary is automatically reported back to the Coordinator).",
       );
     }
@@ -1605,6 +1929,10 @@ export function createCodeProjectsService({
       if (linkedDir !== resolvedRunCwd) {
         args.push("--add-dir", linkedDir);
       }
+    }
+    const attDir = projectAttachmentsDir(project.uuid);
+    if (fs.existsSync(attDir) && path.resolve(attDir) !== resolvedRunCwd) {
+      args.push("--add-dir", path.resolve(attDir));
     }
 
     const sysPrompt = buildSystemPrompt(project, state, role, thread);
@@ -1837,7 +2165,7 @@ export function createCodeProjectsService({
     const finalText = runState.assistantText || (runState.aborted ? "" : runState.errorText);
 
     if (finalText && !runState.postedBodies.has(finalText)) {
-      const msgId = makeId("cmsg");
+      const msgId = makeMessageId(chanId);
       const msgRow = {
         id: msgId,
         channel_id: chanId,
@@ -1915,9 +2243,14 @@ export function createCodeProjectsService({
     effortLevel = null,
     createdByAccount = false,
     openingBody = "",
+    attachments = [],
+    promptOverride = null,
+    cliSessionId = null,
+    initialMessages = null,
+    autoRun = true,
   }) {
     const chanId = channelIdForUuid(project.uuid);
-    const threadId = makeId("cmsg");
+    const threadId = makeMessageId(chanId);
     const sessionId = makeId("cse");
     const createdAt = nowIso();
 
@@ -1931,7 +2264,7 @@ export function createCodeProjectsService({
     const thread = {
       id: threadId,
       sessionId,
-      cliSessionId: null,
+      cliSessionId: cliSessionId || null,
       title: String(title || "Thread").trim().slice(0, 200) || "Thread",
       openingBody: String(openingBody || prompt || title || "").trim(),
       createdAt,
@@ -1951,9 +2284,29 @@ export function createCodeProjectsService({
       messages: [],
     };
 
-    // 线程首条用户/委派消息
-    if (prompt) {
-      const firstMsgId = makeId("cmsg");
+    // 线程初始历史消息（导入会话）或首条用户/委派消息
+    if (Array.isArray(initialMessages) && initialMessages.length) {
+      for (const m of initialMessages) {
+        const mid = makeMessageId(chanId);
+        const row = {
+          id: mid,
+          channel_id: chanId,
+          thread_root_id: threadId,
+          in_timeline: false,
+          created_at: m.created_at || createdAt,
+          ...(m.role === "user"
+            ? { author_account_id: account.uuid, body: String(m.body || "") }
+            : { author_session_id: sessionId, body: String(m.body || "") }),
+        };
+        thread.messages.push(row);
+      }
+      const last = thread.messages.at(-1);
+      if (last) {
+        thread.lastActivityAt = last.created_at || createdAt;
+        thread.preview = summarizePreview(last.body || "");
+      }
+    } else if (prompt || (Array.isArray(attachments) && attachments.length)) {
+      const firstMsgId = makeMessageId(chanId);
       thread.messages.push({
         id: firstMsgId,
         channel_id: chanId,
@@ -1961,7 +2314,11 @@ export function createCodeProjectsService({
         in_timeline: false,
         created_at: createdAt,
         ...(createdByAccount
-          ? { author_account_id: account.uuid, body: prompt }
+          ? {
+              author_account_id: account.uuid,
+              body: openingBody || prompt || "",
+              ...(Array.isArray(attachments) && attachments.length ? { attachments } : {}),
+            }
           : {
               author_session_id: state.coordinatorSessionId,
               server_notice: true,
@@ -1979,7 +2336,7 @@ export function createCodeProjectsService({
     state.threads[threadId] = thread;
 
     // 主频道写入 thread_started 卡片通知
-    const startedId = makeId("cmsg");
+    const startedId = makeMessageId(chanId);
     const startedRow = {
       id: startedId,
       channel_id: chanId,
@@ -2010,13 +2367,14 @@ export function createCodeProjectsService({
     emitSse(chanId, "channel_message", startedRow);
     emitSse(chanId, "channel_message_updated", threadRootView(project, state, thread), { threadRootId: threadId });
 
-    if (prompt) {
-      void scheduleSessionTurn(project, state, "thread", thread, prompt, {
+    const effectivePrompt = promptOverride !== null ? promptOverride : prompt;
+    if (autoRun && effectivePrompt) {
+      void scheduleSessionTurn(project, state, "thread", thread, effectivePrompt, {
         onComplete: ({ text, error }) => {
           if (closed || !projects.has(project.uuid)) return;
           const summary = summarizePreview(text || error || "");
           if (!summary) return;
-          const reportId = makeId("cmsg");
+          const reportId = makeMessageId(chanId);
           const reportRow = {
             id: reportId,
             channel_id: chanId,
@@ -2036,32 +2394,200 @@ export function createCodeProjectsService({
     return thread;
   }
 
-  // ── 决策卡片创建与选择（Phase 2） ───────────────────────────
-  function createDecisionCard(project, state, { sessionId, threadRootId, question, context, options }) {
-    const chanId = channelIdForUuid(project.uuid);
-    const normalizedOptions = (Array.isArray(options) ? options : [])
-      .slice(0, 6)
-      .map((opt) => ({
-        label: String(opt?.label || "").trim().slice(0, 200),
-        ...(typeof opt?.description === "string" && opt.description.trim() ? { description: opt.description.trim() } : {}),
-        ...(Array.isArray(opt?.pros) && opt.pros.length ? { pros: opt.pros.map(String) } : {}),
-        ...(Array.isArray(opt?.cons) && opt.cons.length ? { cons: opt.cons.map(String) } : {}),
-        ...(opt?.recommended === true ? { recommended: true } : {}),
-      }))
-      .filter((opt) => opt.label);
-    if (!question || normalizedOptions.length < 2) {
-      return { error: "Decision requires a question and at least 2 options" };
+  // ── 附件落盘、消息内联与 CLI 注入（P1-1） ─────────────────────
+  const MAX_INLINE_ATT_BYTES = 32 * 1024;
+  const MAX_TOTAL_INLINE_ATT_BYTES = 64 * 1024;
+
+  function materializeMessageAttachments(project, state, rawAttachments, { messageId, threadRootId = null } = {}) {
+    if (!Array.isArray(rawAttachments) || !rawAttachments.length) {
+      return { normalizedAttachments: [], promptAppendix: "" };
     }
-    const decId = makeId("cmsg");
+    const attDir = projectAttachmentsDir(project.uuid);
+    fs.mkdirSync(attDir, { recursive: true, mode: 0o700 });
+    const stagedBase = path.resolve(projectStagedDir(project.uuid));
+    const filesBase = path.resolve(projectFilesDir(project.uuid));
+    const normalizedAttachments = [];
+    const promptBlocks = [];
+    let inlineUsed = 0;
+
+    for (const raw of rawAttachments) {
+      if (!isRecord(raw)) continue;
+      let attRecord = null;
+      let fileBuf = null;
+      const existingId = typeof raw.file_id === "string" && state.attachments?.[raw.file_id]
+        ? raw.file_id
+        : typeof raw.id === "string" && state.attachments?.[raw.id]
+          ? raw.id
+          : null;
+
+      if (existingId) {
+        attRecord = state.attachments[existingId];
+        const diskPath = path.join(attDir, attRecord.disk_name);
+        if (fs.existsSync(diskPath)) {
+          try { fileBuf = fs.readFileSync(diskPath); } catch {}
+        }
+      } else {
+        let filename = path.basename(
+          String(raw.filename || raw.name || raw.staged_upload_path || raw.path || raw.file_id || "attachment").replace(/\\/g, "/"),
+        ) || "attachment";
+        const stagedCandidate = typeof raw.staged_upload_path === "string" && raw.staged_upload_path.trim()
+          ? raw.staged_upload_path.trim()
+          : (typeof raw.file_id === "string" && raw.file_id.trim() ? raw.file_id.trim() : "");
+        if (stagedCandidate) {
+          const clean = sanitizeRelativePath(stagedCandidate);
+          const full = clean ? path.resolve(stagedBase, clean) : null;
+          if (full && full.startsWith(stagedBase + path.sep) && fs.existsSync(full)) {
+            fileBuf = fs.readFileSync(full);
+            try { fs.rmSync(full, { force: true }); } catch {}
+          }
+        }
+        let uploadedMime = "";
+        if (!fileBuf && typeof raw.file_id === "string" && raw.file_id.trim() && typeof readSessionUpload === "function") {
+          const rawFid = raw.file_id.trim();
+          const decodedFid = decodePrefixedBase58Uuid(rawFid);
+          const uploaded = readSessionUpload(rawFid) || (decodedFid ? readSessionUpload(decodedFid) : null);
+          if (uploaded?.data) {
+            fileBuf = Buffer.isBuffer(uploaded.data) ? uploaded.data : Buffer.from(uploaded.data);
+            if ((!raw.filename && !raw.name) && uploaded.filename) filename = path.basename(String(uploaded.filename).replace(/\\/g, "/")) || filename;
+            if (uploaded.mimeType) uploadedMime = uploaded.mimeType;
+          }
+        }
+        if (!fileBuf && typeof raw.path === "string" && raw.path.trim()) {
+          const clean = sanitizeRelativePath(raw.path.trim());
+          const full = clean ? path.resolve(filesBase, clean) : null;
+          if (full && full.startsWith(filesBase + path.sep) && fs.existsSync(full)) {
+            fileBuf = fs.readFileSync(full);
+          }
+        }
+        if (!fileBuf && typeof raw.content_base64 === "string") {
+          fileBuf = Buffer.from(raw.content_base64, "base64");
+        } else if (!fileBuf && typeof raw.content === "string") {
+          fileBuf = Buffer.from(raw.content, "utf8");
+        }
+        const safeName = filename.replace(/[^\w.\-\u4e00-\u9fff]+/g, "_").slice(0, 120) || "attachment";
+        const attId = makeId("att");
+        const diskName = `${attId}-${safeName}`;
+        const diskPath = path.join(attDir, diskName);
+        if (fileBuf) {
+          if (fileBuf.length > MAX_PROJECT_FILE_BYTES) continue;
+          fs.writeFileSync(diskPath, fileBuf, { mode: 0o600 });
+        }
+        const mimeType = String(raw.mime_type || raw.content_type || uploadedMime || mimeForPath(filename)).trim() || "application/octet-stream";
+        const sourceFileId = typeof raw.file_id === "string" && /^[A-Za-z0-9_-]+$/.test(raw.file_id.trim())
+          ? raw.file_id.trim()
+          : "";
+        attRecord = {
+          id: attId,
+          file_id: sourceFileId || attId,
+          ...(sourceFileId ? { source_file_id: sourceFileId } : {}),
+          filename,
+          mime_type: mimeType,
+          size_bytes: fileBuf ? fileBuf.length : (Number(raw.size_bytes) || 0),
+          disk_name: diskName,
+          message_id: messageId || null,
+          thread_root_id: threadRootId || null,
+          created_at: nowIso(),
+          ...(Number.isFinite(Number(raw.image_width)) ? { image_width: Number(raw.image_width) } : {}),
+          ...(Number.isFinite(Number(raw.image_height)) ? { image_height: Number(raw.image_height) } : {}),
+        };
+        state.attachments[attId] = attRecord;
+      }
+
+      if (!attRecord) continue;
+      normalizedAttachments.push({
+        id: attRecord.id,
+        file_id: attRecord.file_id,
+        filename: attRecord.filename,
+        name: attRecord.filename,
+        mime_type: attRecord.mime_type,
+        size_bytes: attRecord.size_bytes,
+        ...(attRecord.image_width ? { image_width: attRecord.image_width } : {}),
+        ...(attRecord.image_height ? { image_height: attRecord.image_height } : {}),
+      });
+
+      const diskPath = path.join(attDir, attRecord.disk_name);
+      const hasDisk = fs.existsSync(diskPath);
+      let block = `- ${attRecord.filename} (${attRecord.mime_type}, ${attRecord.size_bytes} bytes)${hasDisk ? ` — local path: ${diskPath}` : ""}`;
+      if (fileBuf && isTextMime(attRecord.mime_type) && inlineUsed < MAX_TOTAL_INLINE_ATT_BYTES) {
+        const remaining = Math.min(MAX_INLINE_ATT_BYTES, MAX_TOTAL_INLINE_ATT_BYTES - inlineUsed);
+        const slice = fileBuf.subarray(0, remaining);
+        const text = slice.toString("utf8");
+        inlineUsed += slice.length;
+        const truncated = fileBuf.length > slice.length ? "\n... [truncated; read full file at local path above]" : "";
+        block += `\n\`\`\`\n${text}${truncated}\n\`\`\``;
+      }
+      promptBlocks.push(block);
+    }
+
+    const promptAppendix = promptBlocks.length
+      ? `<attached-files>\nThe user attached the following file(s) to this message:\n${promptBlocks.join("\n\n")}\n</attached-files>`
+      : "";
+    return { normalizedAttachments, promptAppendix };
+  }
+
+  // ── 决策卡片创建与选择（严格对齐官方 c2e206bf5 TB(e) 契约） ──
+  function createDecisionCard(project, state, { sessionId, threadRootId, question, context, reason, recommended, options }) {
+    const chanId = channelIdForUuid(project.uuid);
+    const cleanQuestion = String(question || "").trim().slice(0, 1200);
+    let legacyRecIdx = null;
+    const rawOpts = Array.isArray(options) ? options.slice(0, 4) : [];
+    const normalizedOptions = [];
+    for (const opt of rawOpts) {
+      if (!isRecord(opt)) continue;
+      const label = String(opt.label || "").trim().slice(0, 40);
+      if (!label) continue;
+      const pros = Array.isArray(opt.pros) ? opt.pros.map((s) => String(s || "").trim()).filter(Boolean) : [];
+      const cons = Array.isArray(opt.cons) ? opt.cons.map((s) => String(s || "").trim()).filter(Boolean) : [];
+      let consequence = String(opt.consequence || opt.description || "").trim();
+      if (!consequence) {
+        const parts = [];
+        if (pros.length) parts.push(`Pros: ${pros.join("; ")}`);
+        if (cons.length) parts.push(`Cons: ${cons.join("; ")}`);
+        consequence = parts.join(" · ") || `Choose "${label}"`;
+      }
+      consequence = consequence.slice(0, 800);
+      let notes = Array.isArray(opt.notes)
+        ? opt.notes.map((s) => String(s || "").trim().slice(0, 240)).filter(Boolean).slice(0, 6)
+        : [];
+      if (!notes.length && (pros.length || cons.length)) {
+        notes = [
+          ...pros.map((p) => `+ ${p}`),
+          ...cons.map((c) => `- ${c}`),
+        ].slice(0, 6).map((s) => s.slice(0, 240));
+      }
+      if (opt.recommended === true && legacyRecIdx === null) {
+        legacyRecIdx = normalizedOptions.length;
+      }
+      normalizedOptions.push({
+        label,
+        consequence,
+        ...(notes.length ? { notes } : {}),
+      });
+    }
+    if (!cleanQuestion || normalizedOptions.length < 2) {
+      return { error: "Decision requires a question and 2 to 4 options" };
+    }
+    let recIdx = null;
+    if (typeof recommended === "number" && Number.isInteger(recommended) && recommended >= 0 && recommended < normalizedOptions.length) {
+      recIdx = recommended;
+    } else if (legacyRecIdx !== null && legacyRecIdx < normalizedOptions.length) {
+      recIdx = legacyRecIdx;
+    }
+    const cleanContext = typeof context === "string" && context.trim() ? context.trim().slice(0, 2400) : "";
+    const cleanReason = typeof reason === "string" && reason.trim() ? reason.trim().slice(0, 800) : "";
+
+    const decId = makeMessageId(chanId);
     const createdAt = nowIso();
     const cardPayload = {
       kind: "activity",
       tool: "ask_decision",
-      text: String(question),
+      text: cleanQuestion,
       decision: {
         version: 1,
-        question: String(question),
-        ...(context ? { context: String(context) } : {}),
+        question: cleanQuestion,
+        ...(cleanContext ? { context: cleanContext } : {}),
+        ...(recIdx !== null ? { recommended: recIdx } : {}),
+        ...(cleanReason ? { reason: cleanReason } : {}),
         options: normalizedOptions,
       },
     };
@@ -2074,7 +2600,7 @@ export function createCodeProjectsService({
       author_session_id: sessionId,
       server_notice: true,
       body: JSON.stringify(cardPayload),
-      card_state: { status: "open", option_index: null },
+      card_state: { status: "open", open: true, option_index: null },
     };
     state.decisions[decId] = {
       id: decId,
@@ -2124,12 +2650,12 @@ export function createCodeProjectsService({
     const cardMsg = targetList.find((m) => m.id === decId);
     if (cardMsg) {
       cardMsg.card_state = withdraw
-        ? { status: "withdrawn", option_index: null }
-        : { status: "answered", option_index: optionIndex, chosen_by: by === "person" ? account.uuid : "session" };
+        ? { status: "withdrawn", open: false, option_index: null }
+        : { status: "answered", open: false, option_index: optionIndex, chosen_by: by === "person" ? account.uuid : "session" };
       emitSse(chanId, "channel_message_updated", cardMsg, { threadRootId: dec.thread_root_id });
     }
 
-    const actId = makeId("cmsg");
+    const actId = makeMessageId(chanId);
     const actBody = withdraw
       ? { kind: "activity", tool: "decide", decision_id: decId, text: "Withdrew the card", closed_by: "session", close: "withdrawn" }
       : by === "person"
@@ -2172,11 +2698,566 @@ export function createCodeProjectsService({
     };
   }
 
-  // ── 定时 Routine 调度器（Phase 2） ─────────────────────────
+  // ── 定时 Routine 视图、创建与调度器（P1-2：时区感知 + next_run_at） ─
+  function routineView(trig) {
+    if (!isRecord(trig)) return trig;
+    const { _lastMinuteKey, ...rest } = trig;
+    const fallbackTz = trig.timezone || localTimeZone();
+    const normCron = typeof trig.cron_expression === "string" && trig.cron_expression.trim()
+      ? normalizeCronExpression(trig.cron_expression, fallbackTz)
+      : undefined;
+    const tz = normCron
+      ? (extractCronTimezone(normCron).timezone || fallbackTz)
+      : fallbackTz;
+    const nextRunAt = computeNextRunAt({ ...trig, cron_expression: normCron });
+    return {
+      ...rest,
+      ...(normCron ? { cron_expression: normCron } : {}),
+      timezone: tz,
+      next_run_at: nextRunAt,
+    };
+  }
+
+  function createRoutineRecord(project, state, spec, { postNotice = false, callerSessionId = null } = {}) {
+    const chanId = channelIdForUuid(project.uuid);
+    const tz = typeof spec.timezone === "string" && spec.timezone.trim() ? spec.timezone.trim() : localTimeZone();
+    const rawCron = typeof spec.cron_expression === "string" && spec.cron_expression.trim()
+      ? normalizeCronExpression(spec.cron_expression, tz)
+      : undefined;
+    const runOnceAt = typeof spec.run_once_at === "string" && spec.run_once_at.trim()
+      ? spec.run_once_at.trim()
+      : undefined;
+    const createdAt = nowIso();
+    const created = {
+      id: makeId("trig"),
+      name: String(spec.name || "Scheduled task").trim().slice(0, 120) || "Scheduled task",
+      enabled: spec.enabled !== false,
+      hearth_channel_id: chanId,
+      created_at: createdAt,
+      updated_at: createdAt,
+      last_fired_at: null,
+      timezone: rawCron ? (extractCronTimezone(rawCron).timezone || tz) : tz,
+      ...(rawCron ? { cron_expression: rawCron } : {}),
+      ...(runOnceAt ? { run_once_at: runOnceAt } : {}),
+      prompt: typeof spec.prompt === "string"
+        ? spec.prompt
+        : (spec.job_config?.ccr?.events?.[0]?.data?.message?.content || ""),
+      ...(isRecord(spec.job_config) ? { job_config: spec.job_config } : {}),
+    };
+    triggers.push(created);
+    saveTriggers();
+
+    const view = routineView(created);
+    if (postNotice) {
+      const noticeId = makeMessageId(chanId);
+      const noticeRow = {
+        id: noticeId,
+        channel_id: chanId,
+        thread_root_id: noticeId,
+        in_timeline: true,
+        created_at: createdAt,
+        author_session_id: callerSessionId || state.coordinatorSessionId,
+        server_notice: true,
+        body: JSON.stringify({
+          kind: "activity",
+          tool: "create_trigger",
+          text: `Created routine "${view.name}"`,
+          trigger_id: view.id,
+          name: view.name,
+          cron_expression: view.cron_expression,
+          next_run_at: view.next_run_at,
+        }),
+      };
+      state.messages.push(noticeRow);
+      persistState(project);
+      emitSse(chanId, "channel_message", noticeRow);
+    }
+    return view;
+  }
+
+  // ── 项目 Artifacts 与自定义视图（P1-3：真实 Frame Artifact 持久化） ─
+  function defaultCustomViewHtml(title, projectName) {
+    const safeTitle = String(title || "Custom view").replace(/[<>&"]/g, (ch) =>
+      ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;" }[ch]));
+    const safeProj = String(projectName || "Project").replace(/[<>&"]/g, (ch) =>
+      ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;" }[ch]));
+    return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${safeTitle}</title>
+<style>
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 0; padding: 32px; background: #faf9f5; color: #1f1e1d; }
+  .card { max-width: 780px; margin: 0 auto; background: #fff; border: 1px solid #e6e2d8; border-radius: 14px; padding: 24px 28px; box-shadow: 0 2px 10px rgba(0,0,0,.04); }
+  h1 { margin: 0 0 8px; font-size: 22px; }
+  p { margin: 0; color: #5c5955; line-height: 1.6; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>${safeTitle}</h1>
+    <p>Custom view for project <strong>${safeProj}</strong>. Ask Claude in this project to update or enrich this view at any time.</p>
+  </div>
+</body>
+</html>
+`;
+  }
+
+  function createOrUpdateProjectArtifact(project, state, {
+    slug = "",
+    title = "Untitled view",
+    type = "html",
+    html = "",
+    files = null,
+    threadRootId = null,
+    pinAsCustomView = false,
+    listingKey = null,
+    idempotencyKey = null,
+  } = {}) {
+    const chanId = channelIdForUuid(project.uuid);
+    const cleanTitle = String(title || "Untitled view").trim().slice(0, 200) || "Untitled view";
+    const normType = String(type || "html").trim().toLowerCase() || "html";
+    const now = nowIso();
+    const artSvc = typeof getArtifactService === "function" ? getArtifactService() : null;
+
+    let artId = "";
+    const candidate = String(slug || "").trim().toLowerCase();
+    if (candidate) {
+      const existing = (state.projectArtifacts || []).find(
+        (a) => String(a.id || "").toLowerCase() === candidate || String(a.slug || "").toLowerCase() === candidate,
+      );
+      if (existing) artId = existing.id;
+      else if (UUID_RE.test(candidate)) artId = candidate;
+    }
+
+    const fileSpecs = [];
+    if (Array.isArray(files) && files.length) {
+      for (const f of files) {
+        if (!isRecord(f) || typeof f.path !== "string" || !f.path.trim()) continue;
+        fileSpecs.push({
+          path: f.path.trim(),
+          content: String(f.content ?? ""),
+          content_type: typeof f.content_type === "string" && f.content_type.trim()
+            ? f.content_type.trim()
+            : mimeForPath(f.path.trim()),
+        });
+      }
+    }
+    if (typeof html === "string" && html.trim()) {
+      const hasIndex = fileSpecs.some((f) => f.path === "index.html" || f.path === "project/index.html");
+      if (!hasIndex) {
+        fileSpecs.unshift({
+          path: "index.html",
+          content: html,
+          content_type: "text/html; charset=utf-8",
+        });
+      }
+    }
+    if (!fileSpecs.length) {
+      fileSpecs.push({
+        path: "index.html",
+        content: defaultCustomViewHtml(cleanTitle, project.name),
+        content_type: "text/html; charset=utf-8",
+      });
+    }
+
+    let url = "";
+    if (artSvc?.artifacts) {
+      if (!artId) {
+        const created = normType === "html" && typeof artSvc.artifacts.createStandaloneArtifact === "function"
+          ? artSvc.artifacts.createStandaloneArtifact(cleanTitle, { channelId: chanId, projectUuid: project.uuid })
+          : artSvc.artifacts.createArtifact(normType, cleanTitle, { channelId: chanId, projectUuid: project.uuid });
+        artId = created.id;
+        url = created.url;
+      } else {
+        url = `https://claude.ai/code/artifact/${artId}`;
+      }
+      try {
+        const published = artSvc.artifacts.publishVersion(artId, fileSpecs, { title: cleanTitle });
+        if (published?.url) url = published.url;
+      } catch {
+        const created = typeof artSvc.artifacts.createStandaloneArtifact === "function"
+          ? artSvc.artifacts.createStandaloneArtifact(cleanTitle, { channelId: chanId, projectUuid: project.uuid })
+          : artSvc.artifacts.createArtifact("design", cleanTitle, { channelId: chanId, projectUuid: project.uuid });
+        artId = created.id;
+        url = created.url;
+        artSvc.artifacts.publishVersion(artId, fileSpecs, { title: cleanTitle });
+      }
+    } else {
+      if (!artId || !UUID_RE.test(artId)) artId = crypto.randomUUID();
+      url = `https://claude.ai/code/artifact/${artId}`;
+      const base = path.join(projectFallbackArtifactsDir(project.uuid), artId);
+      fs.mkdirSync(base, { recursive: true, mode: 0o700 });
+      for (const f of fileSpecs) {
+        const cleanRel = sanitizeRelativePath(f.path);
+        if (!cleanRel) continue;
+        const full = path.resolve(base, cleanRel);
+        if (!full.startsWith(path.resolve(base) + path.sep)) continue;
+        fs.mkdirSync(path.dirname(full), { recursive: true, mode: 0o700 });
+        fs.writeFileSync(full, String(f.content ?? ""), { mode: 0o600 });
+      }
+    }
+
+    const entryPath = fileSpecs[0]?.path || "index.html";
+    const entryMime = fileSpecs[0]?.content_type || mimeForPath(entryPath);
+    let artEntry = state.projectArtifacts.find((a) => String(a.id).toLowerCase() === artId.toLowerCase());
+    if (!artEntry) {
+      artEntry = {
+        id: artId,
+        slug: artId,
+        artifact_id: artId,
+        title: cleanTitle,
+        type: normType,
+        url,
+        entry_path: entryPath,
+        mime_type: entryMime,
+        created_at: now,
+        updated_at: now,
+        thread_ids: threadRootId ? [threadRootId] : [],
+      };
+      state.projectArtifacts.push(artEntry);
+    } else {
+      artEntry.title = cleanTitle;
+      artEntry.type = normType;
+      artEntry.url = url || artEntry.url;
+      artEntry.entry_path = entryPath;
+      artEntry.mime_type = entryMime;
+      artEntry.updated_at = now;
+      if (threadRootId && !artEntry.thread_ids.includes(threadRootId)) {
+        artEntry.thread_ids.push(threadRootId);
+      }
+    }
+
+    let viewEntry = null;
+    if (pinAsCustomView) {
+      viewEntry = state.customViews.find((v) => String(v.artifact_id || v.id).toLowerCase() === artId.toLowerCase());
+      if (!viewEntry) {
+        viewEntry = {
+          id: artId,
+          artifact_id: artId,
+          title: cleanTitle,
+          listing_key: typeof listingKey === "string" && listingKey.trim() ? listingKey.trim() : normType,
+          added_at: now,
+          created_at: now,
+          ordinary: false,
+          ...(idempotencyKey ? { idempotency_key: idempotencyKey } : {}),
+        };
+        state.customViews.push(viewEntry);
+      } else {
+        viewEntry.title = cleanTitle;
+        if (typeof listingKey === "string" && listingKey.trim()) viewEntry.listing_key = listingKey.trim();
+      }
+    }
+
+    project.updated_at = now;
+    persistState(project);
+    changed();
+    if (threadRootId && state.threads[threadRootId]) {
+      emitSse(chanId, "channel_message_updated", threadRootView(project, state, state.threads[threadRootId]), {
+        threadRootId,
+      });
+    }
+    return { artifact: artEntry, view: viewEntry };
+  }
+
+  function readProjectArtifactBytes(project, artEntry) {
+    if (!artEntry) return null;
+    const entryPath = artEntry.entry_path || "index.html";
+    const artSvc = typeof getArtifactService === "function" ? getArtifactService() : null;
+    if (artSvc?.artifacts && typeof artSvc.artifacts.readFileOf === "function") {
+      const fromSvc = artSvc.artifacts.readFileOf(artEntry.id, entryPath)
+        || artSvc.artifacts.readFileOf(artEntry.id, "index.html")
+        || artSvc.artifacts.readFileOf(artEntry.id, "project/index.html");
+      if (fromSvc) return { data: fromSvc, mime: artEntry.mime_type || mimeForPath(entryPath) };
+    }
+    const base = path.join(projectFallbackArtifactsDir(project.uuid), artEntry.id);
+    for (const rel of [entryPath, "index.html", "project/index.html"]) {
+      const clean = sanitizeRelativePath(rel);
+      if (!clean) continue;
+      const full = path.resolve(base, clean);
+      if (full.startsWith(path.resolve(base) + path.sep) && fs.existsSync(full)) {
+        return { data: fs.readFileSync(full), mime: artEntry.mime_type || mimeForPath(clean) };
+      }
+    }
+    return null;
+  }
+
+  // ── P2-1：PR 面板（缓存 gh pr list + 线程 worktree 分支关联） ──
+  const PR_CACHE_TTL_MS = 15_000;
+
+  function discoverProjectPullRequests(project, state, { force = false } = {}) {
+    const threads = Object.values(state.threads || {});
+    const findLinkedThread = (branch, prUrl) => {
+      if (branch) {
+        const byBranch = threads.find((t) => t.worktreeBranch && t.worktreeBranch === branch);
+        if (byBranch) return byBranch;
+      }
+      if (prUrl) {
+        const byUrl = threads.find((t) =>
+          String(t.openingBody || "").includes(prUrl) ||
+          (t.messages || []).some((m) => String(m.body || "").includes(prUrl)),
+        );
+        if (byUrl) return byUrl;
+      }
+      return null;
+    };
+
+    const normalizePrItem = (raw, fallbackRepo = "") => {
+      const rawState = String(raw?.state || "OPEN").toUpperCase();
+      const group = rawState === "MERGED" ? "merged" : rawState === "CLOSED" ? "closed" : "open";
+      const branch = String(raw?.branch || raw?.headRefName || "").trim();
+      const url = String(raw?.url || "").trim();
+      const linked = findLinkedThread(branch, url);
+      return {
+        source_host: String(raw?.source_host || "github.com"),
+        repo: String(raw?.repo || fallbackRepo || "local/repo"),
+        number: Number(raw?.number) || 0,
+        title: String(raw?.title || "").trim(),
+        state: rawState,
+        group,
+        url,
+        branch: branch || undefined,
+        is_draft: Boolean(raw?.is_draft ?? raw?.isDraft),
+        author: typeof raw?.author === "string" ? raw.author : (raw?.author?.login || ""),
+        live: raw?.live !== false,
+        kind: raw?.kind || "pull_request",
+        updated_at: String(raw?.updated_at || raw?.updatedAt || nowIso()),
+        ...(raw?.thread_root_id ? { thread_root_id: raw.thread_root_id } : linked ? { thread_root_id: linked.id } : {}),
+        ...(raw?.session_id ? { session_id: raw.session_id } : linked ? { session_id: linked.sessionId } : {}),
+      };
+    };
+
+    if (typeof pullRequestsProvider === "function") {
+      return (pullRequestsProvider(project, state) || [])
+        .filter((item) => isRecord(item))
+        .map((item) => normalizePrItem(item));
+    }
+
+    const items = [];
+    const seenKeys = new Set();
+    const workspaces = collectProjectWorkspaces(state);
+    for (const dir of workspaces) {
+      const gitMeta = readGitMetadata(dir);
+      if (!gitMeta) continue;
+      const slug = `${gitMeta.owner}/${gitMeta.name}`;
+      const cached = pullRequestsCache.get(dir);
+      let rawList = null;
+      if (!force && cached && Date.now() - cached.at < PR_CACHE_TTL_MS) {
+        rawList = cached.items;
+      } else {
+        try {
+          const out = execFileSync(
+            "gh",
+            ["pr", "list", "--state", "all", "--limit", "30", "--json", "number,title,state,url,headRefName,updatedAt,isDraft,author"],
+            { cwd: dir, encoding: "utf8", timeout: 2500, stdio: ["ignore", "pipe", "pipe"] },
+          );
+          const parsed = JSON.parse(out || "[]");
+          rawList = Array.isArray(parsed) ? parsed : [];
+        } catch {
+          rawList = [];
+        }
+        pullRequestsCache.set(dir, { at: Date.now(), items: rawList });
+      }
+      for (const raw of rawList) {
+        const pr = normalizePrItem(raw, slug);
+        const key = `${pr.repo.toLowerCase()}#${pr.number}`;
+        if (seenKeys.has(key)) continue;
+        seenKeys.add(key);
+        items.push(pr);
+      }
+    }
+    items.sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)) || b.number - a.number);
+    return items;
+  }
+
+  // ── P2-2：深合并 own_settings 与线程分组辅助 ───────────────────
+  function deepMergeRecords(base, patch) {
+    const out = isRecord(base) ? { ...base } : {};
+    if (!isRecord(patch)) return out;
+    for (const [k, v] of Object.entries(patch)) {
+      if (v === undefined) continue;
+      if (isRecord(v) && isRecord(out[k])) {
+        out[k] = deepMergeRecords(out[k], v);
+      } else {
+        out[k] = v;
+      }
+    }
+    return out;
+  }
+
+  // ── P2-3：导入已有 Chat 或本机 Claude Code CLI 会话 ────────────
+  function readLocalCliSessionTranscript(sessionId) {
+    if (!sessionId || !/^[A-Za-z0-9_-]{4,128}$/.test(sessionId)) return null;
+    if (typeof localSessionsProvider === "function") {
+      const provided = localSessionsProvider(sessionId);
+      if (provided && isRecord(provided)) return provided;
+    }
+    const roots = [];
+    if (codeConfigDir) roots.push(path.join(codeConfigDir, "projects"));
+    roots.push(path.join(os.homedir(), ".claude", "projects"));
+    const targetName = `${sessionId}.jsonl`;
+    for (const root of [...new Set(roots)]) {
+      if (!fs.existsSync(root)) continue;
+      let dirs = [];
+      try { dirs = fs.readdirSync(root, { withFileTypes: true }); } catch { continue; }
+      for (const entry of dirs) {
+        if (!entry.isDirectory()) continue;
+        const filePath = path.join(root, entry.name, targetName);
+        if (!fs.existsSync(filePath)) continue;
+        try {
+          const lines = fs.readFileSync(filePath, "utf8").split("\n").filter(Boolean);
+          const messages = [];
+          let cwd = "";
+          let title = "";
+          for (const line of lines.slice(-200)) {
+            let rec;
+            try { rec = JSON.parse(line); } catch { continue; }
+            if (!cwd && typeof rec.cwd === "string" && rec.cwd.trim()) cwd = rec.cwd.trim();
+            const role = rec.type === "user" ? "user" : rec.type === "assistant" ? "assistant" : null;
+            if (!role) continue;
+            const content = rec.message?.content ?? rec.content;
+            let text = "";
+            if (typeof content === "string") {
+              text = content.trim();
+            } else if (Array.isArray(content)) {
+              text = content
+                .filter((b) => b?.type === "text" && typeof b.text === "string")
+                .map((b) => b.text)
+                .join("\n")
+                .trim();
+            }
+            if (!text) continue;
+            if (!title && role === "user") title = summarizePreview(text);
+            messages.push({ role, body: text, created_at: rec.timestamp || nowIso() });
+          }
+          return {
+            kind: "local_session",
+            sourceKey: `local_session:${sessionId}`,
+            cliSessionId: sessionId,
+            title: title || `Imported session ${sessionId.slice(0, 8)}`,
+            cwd,
+            messages,
+          };
+        } catch {
+          return null;
+        }
+      }
+    }
+    return null;
+  }
+
+  function resolveImportSource(rawInput) {
+    const src = isRecord(rawInput?.source) ? rawInput.source : rawInput;
+    if (!src) return null;
+    const kindHint = typeof src === "object" ? String(src.kind || src.type || "").toLowerCase() : "";
+    const rawId = typeof src === "string"
+      ? src.trim()
+      : String(src.conversation_uuid || src.chat_uuid || src.session_id || src.id || src.uuid || "").trim();
+    if (!rawId) return null;
+
+    if (kindHint !== "local_session" && conversations && typeof conversations.get === "function") {
+      const conv = conversations.get(rawId);
+      if (conv) {
+        const messages = [];
+        if (Array.isArray(conv.turns) && conv.turns.length) {
+          for (const turn of conv.turns) {
+            if (typeof turn?.prompt === "string" && turn.prompt.trim()) {
+              messages.push({ role: "user", body: turn.prompt.trim(), created_at: turn.created_at || conv.created_at || nowIso() });
+            }
+            if (typeof turn?.text === "string" && turn.text.trim()) {
+              messages.push({ role: "assistant", body: turn.text.trim(), created_at: turn.updated_at || conv.updated_at || nowIso() });
+            }
+          }
+        } else if (Array.isArray(conv.chat_messages) && conv.chat_messages.length) {
+          for (const m of conv.chat_messages) {
+            const role = m?.sender === "human" || m?.role === "user" ? "user" : "assistant";
+            const text = typeof m?.text === "string"
+              ? m.text.trim()
+              : Array.isArray(m?.content)
+                ? m.content.filter((b) => b?.type === "text" && typeof b.text === "string").map((b) => b.text).join("\n").trim()
+                : "";
+            if (text) messages.push({ role, body: text, created_at: m.created_at || nowIso() });
+          }
+        }
+        return {
+          kind: "chat",
+          sourceKey: `chat:${conv.uuid}`,
+          cliSessionId: null,
+          title: (typeof conv.name === "string" && conv.name.trim()) || summarizePreview(messages[0]?.body) || "Imported chat",
+          cwd: "",
+          messages,
+        };
+      }
+    }
+
+    const cli = readLocalCliSessionTranscript(rawId);
+    if (cli) return cli;
+
+    if (isRecord(rawInput) && Array.isArray(rawInput.messages) && rawInput.messages.length) {
+      const messages = rawInput.messages
+        .filter((m) => isRecord(m) && typeof m.body === "string" && m.body.trim())
+        .map((m) => ({
+          role: m.role === "assistant" ? "assistant" : "user",
+          body: m.body.trim(),
+          created_at: m.created_at || nowIso(),
+        }));
+      if (messages.length) {
+        return {
+          kind: kindHint || "inline",
+          sourceKey: `${kindHint || "inline"}:${rawId}`,
+          cliSessionId: typeof rawInput.cli_session_id === "string" ? rawInput.cli_session_id : null,
+          title: String(rawInput.title || summarizePreview(messages[0]?.body) || "Imported thread").trim(),
+          cwd: typeof rawInput.cwd === "string" ? rawInput.cwd.trim() : "",
+          messages,
+        };
+      }
+    }
+    return null;
+  }
+
+  function findAlreadyImported(sourceKey) {
+    if (!sourceKey) return null;
+    for (const proj of projects.values()) {
+      const st = ensureProjectState(proj);
+      const rec = st.importedSources?.[sourceKey];
+      if (rec && st.threads[rec.thread_root_id]) {
+        return {
+          project: proj,
+          state: st,
+          channelId: channelIdForUuid(proj.uuid),
+          thread: st.threads[rec.thread_root_id],
+        };
+      }
+    }
+    return null;
+  }
+
+  // ── P2-4：项目级插件元数据合并 ────────────────────────────────
+  function resolvePluginList(state) {
+    const defaultSet = new Set(state.config.default_plugin_ids || []);
+    const memberSet = new Set(state.config.member_plugin_ids || []);
+    const allIds = [...new Set([...defaultSet, ...memberSet])];
+    return allIds.map((id) => {
+      const meta = installedPlugins && typeof installedPlugins.get === "function" ? installedPlugins.get(id) : null;
+      return {
+        id,
+        plugin_id: id,
+        name: meta?.name || meta?.display_name || id,
+        description: meta?.description || "",
+        version: meta?.version || undefined,
+        is_default: defaultSet.has(id),
+        is_member: memberSet.has(id),
+        installed: Boolean(meta),
+        reviewed: true,
+      };
+    });
+  }
+
+  // ── 定时 Routine 调度器（时区感知） ────────────────────────────
   const routineTimer = setInterval(() => {
     if (closed || !triggers.length) return;
     const now = new Date();
-    const minuteKey = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}-${now.getHours()}-${now.getMinutes()}`;
     let dirty = false;
     for (const trig of triggers) {
       if (!trig.enabled) continue;
@@ -2192,9 +3273,14 @@ export function createCodeProjectsService({
           trig.enabled = false;
           trig.ended_reason = "run_once_fired";
         }
-      } else if (trig.cron_expression && trig._lastMinuteKey !== minuteKey && cronMatchesDate(trig.cron_expression, now)) {
-        shouldFire = true;
-        trig._lastMinuteKey = minuteKey;
+      } else if (trig.cron_expression) {
+        const tz = extractCronTimezone(trig.cron_expression).timezone || trig.timezone || localTimeZone();
+        const parts = datePartsInTimeZone(now, tz);
+        const minuteKey = `${tz}:${parts.month}-${parts.dom}-${parts.hour}-${parts.minute}`;
+        if (trig._lastMinuteKey !== minuteKey && cronMatchesDate(trig.cron_expression, now)) {
+          shouldFire = true;
+          trig._lastMinuteKey = minuteKey;
+        }
       }
 
       if (shouldFire) {
@@ -2267,7 +3353,7 @@ export function createCodeProjectsService({
           const thread = state.threads[ref] || Object.values(state.threads).find((t) => t.sessionId === ref);
           if (!thread) return json(res, { error: "Thread not found" }, 404);
           if (!text) return json(res, { error: "message is required" }, 400);
-          const msgId = makeId("cmsg");
+          const msgId = makeMessageId(chanId);
           const msgRow = {
             id: msgId,
             channel_id: chanId,
@@ -2290,6 +3376,161 @@ export function createCodeProjectsService({
           emitSse(chanId, "channel_message", msgRow, { threadRootId: thread.id });
           void scheduleSessionTurn(project, state, "thread", thread, text);
           return json(res, { ok: true, thread_id: thread.id, message_id: msgId });
+        }
+
+        if (action === "stop_thread") {
+          const ref = String(args.thread_id || "").trim();
+          const thread = state.threads[ref] || Object.values(state.threads).find((t) => t.sessionId === ref);
+          if (!thread) return json(res, { error: "Thread not found" }, 404);
+          const stopped = interruptSession(thread.sessionId);
+          emitSse(chanId, "session_activity", {
+            session_id: thread.sessionId,
+            thread_root_id: thread.id,
+            working: false,
+            at: nowIso(),
+          }, { threadRootId: thread.id });
+          emitSse(chanId, "channel_message_updated", threadRootView(project, state, thread), { threadRootId: thread.id });
+          return json(res, { ok: true, thread_id: thread.id, stopped });
+        }
+
+        if (action === "create_routine") {
+          const name = String(args.name || "").trim();
+          const prompt = String(args.prompt || "").trim();
+          if (!name || !prompt) return json(res, { error: "name and prompt are required" }, 400);
+          if (!args.cron_expression && !args.run_once_at) {
+            return json(res, { error: "cron_expression or run_once_at is required" }, 400);
+          }
+          const created = createRoutineRecord(project, state, {
+            name,
+            prompt,
+            cron_expression: args.cron_expression,
+            run_once_at: args.run_once_at,
+            timezone: args.timezone,
+            enabled: args.enabled !== false,
+          }, { postNotice: true, callerSessionId });
+          return json(res, { ok: true, routine: created, trigger: created });
+        }
+
+        if (action === "list_routines") {
+          const list = triggers
+            .filter((t) => t.hearth_channel_id === chanId)
+            .map(routineView);
+          return json(res, { ok: true, routines: list, triggers: list });
+        }
+
+        if (action === "update_routine") {
+          const rid = String(args.routine_id || args.trigger_id || "").trim();
+          const hit = triggers.find((t) => t.id === rid && t.hearth_channel_id === chanId);
+          if (!hit) return json(res, { error: "Routine not found" }, 404);
+          if (typeof args.name === "string" && args.name.trim()) hit.name = args.name.trim().slice(0, 120);
+          if (typeof args.prompt === "string") hit.prompt = args.prompt;
+          if (typeof args.enabled === "boolean") hit.enabled = args.enabled;
+          if (typeof args.timezone === "string" && args.timezone.trim()) hit.timezone = args.timezone.trim();
+          if (typeof args.cron_expression === "string" && args.cron_expression.trim()) {
+            hit.cron_expression = normalizeCronExpression(args.cron_expression, hit.timezone || localTimeZone());
+            hit.timezone = extractCronTimezone(hit.cron_expression).timezone || hit.timezone || localTimeZone();
+          }
+          hit.updated_at = nowIso();
+          saveTriggers();
+          return json(res, { ok: true, routine: routineView(hit) });
+        }
+
+        if (action === "delete_routine") {
+          const rid = String(args.routine_id || args.trigger_id || "").trim();
+          const before = triggers.length;
+          triggers = triggers.filter((t) => !(t.id === rid && t.hearth_channel_id === chanId));
+          if (triggers.length === before) return json(res, { error: "Routine not found" }, 404);
+          saveTriggers();
+          return json(res, { ok: true, deleted: true, routine_id: rid });
+        }
+
+        if (action === "switch_model") {
+          const model = String(args.model || "").trim();
+          if (!model) return json(res, { error: "model is required" }, 400);
+          const scope = ["coordinator", "threads", "both"].includes(args.scope) ? args.scope : "both";
+          const effort = typeof args.effort_level === "string" && args.effort_level.trim() ? args.effort_level.trim() : null;
+          if (scope === "coordinator" || scope === "both") {
+            state.config.channel_session_model = model;
+            if (effort) state.config.channel_session_effort_level = effort;
+            emitSse(chanId, "session_model", { session_id: state.coordinatorSessionId, thread_root_id: null, model });
+          }
+          if (scope === "threads" || scope === "both") {
+            state.config.default_model = model;
+            if (effort) state.config.default_effort_level = effort;
+          }
+          project.updated_at = nowIso();
+          persistState(project);
+          changed();
+          return json(res, { ok: true, model, scope, effort_level: effort });
+        }
+
+        if (action === "add_repo") {
+          const raw = String(args.path_or_url || "").trim();
+          if (!raw) return json(res, { error: "path_or_url is required" }, 400);
+          let targetUrl = raw;
+          let explicitDir = null;
+          const expanded = raw.startsWith("~/") ? path.join(os.homedir(), raw.slice(2)) : raw;
+          if ((path.isAbsolute(expanded) || raw.startsWith("~")) && fs.existsSync(expanded) && fs.statSync(expanded).isDirectory()) {
+            const resolved = path.resolve(expanded);
+            dynamicLocalDirs.add(resolved);
+            const { pathToRepo } = discoverLocalRepos({ force: true });
+            const repoObj = pathToRepo.get(resolved);
+            if (repoObj?.html_url) targetUrl = repoObj.html_url;
+            explicitDir = resolved;
+          }
+          if (!state.config.default_source_urls.includes(targetUrl)) {
+            state.config.default_source_urls = [...state.config.default_source_urls, targetUrl];
+          }
+          syncProjectWorkspaceFromSources(state, explicitDir ? { explicitWorkspaceDir: explicitDir } : {});
+          project.updated_at = nowIso();
+          persistState(project);
+          changed();
+          return json(res, {
+            ok: true,
+            url: targetUrl,
+            workspace_dir: state.config.workspace_dir,
+            default_source_urls: state.config.default_source_urls,
+          });
+        }
+
+        if (action === "update_project_settings") {
+          if (typeof args.name === "string" && args.name.trim()) project.name = args.name.trim().slice(0, 1024);
+          if (typeof args.description === "string") project.description = args.description.trim().slice(0, 4096);
+          if (typeof args.instructions === "string") {
+            const trimmed = args.instructions.slice(0, MAX_SYSTEM_PROMPT_BYTES);
+            state.config.system_prompt_addendum = trimmed;
+            project.prompt_template = trimmed;
+          }
+          if (typeof args.permission_mode === "string" && SAFE_PERMISSION_MODES.has(args.permission_mode)) {
+            state.config.permission_mode = args.permission_mode;
+          }
+          if (typeof args.use_worktree === "boolean") {
+            state.config.use_worktree = args.use_worktree;
+          }
+          project.updated_at = nowIso();
+          persistState(project);
+          changed();
+          return json(res, { ok: true, channel: channelView(project), config: state.config });
+        }
+
+        if (action === "publish_project_artifact") {
+          const out = createOrUpdateProjectArtifact(project, state, {
+            slug: typeof args.slug === "string" ? args.slug : "",
+            title: typeof args.title === "string" && args.title.trim() ? args.title.trim() : "Project view",
+            type: typeof args.type === "string" && args.type.trim() ? args.type.trim() : "html",
+            html: typeof args.html === "string" ? args.html : "",
+            files: Array.isArray(args.files) ? args.files : null,
+            threadRootId: callerThreadId,
+            pinAsCustomView: args.pin_as_custom_view !== false,
+          });
+          return json(res, {
+            ok: true,
+            slug: out.artifact.slug,
+            artifact_id: out.artifact.artifact_id,
+            url: out.artifact.url,
+            artifact: out.artifact,
+            view: out.view,
+          });
         }
 
         if (action === "list_threads") {
@@ -2354,7 +3595,7 @@ export function createCodeProjectsService({
           if (!text) return json(res, { error: "body is required" }, 400);
           const targetThreadId = args.thread_id ? String(args.thread_id) : callerThreadId;
           const targetThread = targetThreadId ? state.threads[targetThreadId] : null;
-          const msgId = makeId("cmsg");
+          const msgId = makeMessageId(chanId);
           const msgRow = {
             id: msgId,
             channel_id: chanId,
@@ -2401,6 +3642,8 @@ export function createCodeProjectsService({
             threadRootId: callerThreadId,
             question: args.question,
             context: args.context,
+            reason: args.reason,
+            recommended: args.recommended,
             options: args.options,
           });
           if (result.error) return json(res, { error: result.error }, 400);
@@ -2442,6 +3685,7 @@ export function createCodeProjectsService({
               emitSse(chanId, "session_requires_action", {
                 session_id: callerSessionId,
                 thread_root_id: callerThreadId,
+                in_own_chat: !callerThreadId,
                 pending_actions: pendingActionsForSession(callerSessionId),
                 at: nowIso(),
               }, { threadRootId: callerThreadId });
@@ -2465,6 +3709,7 @@ export function createCodeProjectsService({
           emitSse(chanId, "session_requires_action", {
             session_id: callerSessionId,
             thread_root_id: callerThreadId,
+            in_own_chat: !callerThreadId,
             pending_actions: pendingActionsForSession(callerSessionId),
             at: nowIso(),
           }, { threadRootId: callerThreadId });
@@ -2925,9 +4170,57 @@ export function createCodeProjectsService({
       return true;
     }
 
-    // 3. 线程导入检查：/v1/code/channels/thread_import_check
+    // 3. 线程导入检查、回报与全局记忆重置检查：/v1/code/channels/(thread_import_check|thread_import_report|memory_reset_check)
+    if (p === "/v1/code/channels/memory_reset_check") {
+      return readBody(req, () => json(res, { needs_reset: false, reset_required: false })), true;
+    }
+    if (p === "/v1/code/channels/thread_import_report" && method === "POST") {
+      return readBody(req, () => json(res, { ok: true })), true;
+    }
     if (p === "/v1/code/channels/thread_import_check") {
-      return json(res, { importable: false, supported: false, results: [] }), true;
+      if (method === "GET") {
+        return json(res, { importable: false, attaches: false, supported: true, results: [] }), true;
+      }
+      readBody(req, (raw) => {
+        const body = decodeJsonBody(req, raw);
+        const checkOne = (entry) => {
+          const resolved = resolveImportSource(entry);
+          if (!resolved) {
+            return { importable: false, attaches: false, supported: true, refusal: "not_found" };
+          }
+          const moved = findAlreadyImported(resolved.sourceKey);
+          if (moved) {
+            return {
+              importable: false,
+              attaches: false,
+              supported: true,
+              moved_to_channel_id: moved.channelId,
+              moved_to_thread_id: moved.thread.id,
+              refusal: "already_moved",
+            };
+          }
+          return {
+            importable: true,
+            attaches: true,
+            supported: true,
+            kind: resolved.kind,
+            title: resolved.title,
+            message_count: resolved.messages.length,
+          };
+        };
+        if (Array.isArray(body.sources)) {
+          const results = body.sources.map(checkOne);
+          return json(res, {
+            importable: results.some((r) => r.importable),
+            attaches: results.some((r) => r.attaches),
+            supported: true,
+            results,
+          });
+        }
+        const single = checkOne(body);
+        json(res, { ...single, results: [single] });
+      });
+      return true;
     }
 
     // 4. 定时 Routine（全局 /v1/code/triggers*）
@@ -2935,7 +4228,7 @@ export function createCodeProjectsService({
     if (triggerMatch) {
       const tid = triggerMatch[1] ? decodeURIComponent(triggerMatch[1]) : null;
       if (!tid && method === "GET") {
-        return json(res, { data: triggers.map(({ _lastMinuteKey, ...t }) => t), has_more: false }), true;
+        return json(res, { data: triggers.map(routineView), has_more: false }), true;
       }
       if (!tid && method === "POST") {
         readBody(req, (raw) => {
@@ -2943,24 +4236,9 @@ export function createCodeProjectsService({
           const chanId = channelIdForUuid(body.hearth_channel_id || body.channel_id || "");
           const project = resolveProjectByKey(projects, chanId);
           if (!project) return channelNotFound(res);
-          const created = {
-            id: makeId("trig"),
-            name: String(body.name || "Scheduled task").trim().slice(0, 120),
-            enabled: body.enabled !== false,
-            hearth_channel_id: channelIdForUuid(project.uuid),
-            created_at: nowIso(),
-            updated_at: nowIso(),
-            last_fired_at: null,
-            cron_expression: typeof body.cron_expression === "string" ? body.cron_expression : undefined,
-            run_once_at: typeof body.run_once_at === "string" ? body.run_once_at : undefined,
-            prompt: typeof body.prompt === "string"
-              ? body.prompt
-              : (body.job_config?.ccr?.events?.[0]?.data?.message?.content || ""),
-            job_config: isRecord(body.job_config) ? body.job_config : undefined,
-          };
-          triggers.push(created);
-          saveTriggers();
-          json(res, { trigger: created }, 201);
+          const st = ensureProjectState(project);
+          const view = createRoutineRecord(project, st, body, { postNotice: false });
+          json(res, { trigger: view, routine: view }, 201);
         });
         return true;
       }
@@ -2971,12 +4249,16 @@ export function createCodeProjectsService({
           if (!hit) return json(res, { error: "Trigger not found" }, 404);
           if (typeof body.enabled === "boolean") hit.enabled = body.enabled;
           if (typeof body.name === "string" && body.name.trim()) hit.name = body.name.trim().slice(0, 120);
-          if (typeof body.cron_expression === "string") hit.cron_expression = body.cron_expression;
+          if (typeof body.timezone === "string" && body.timezone.trim()) hit.timezone = body.timezone.trim();
+          if (typeof body.cron_expression === "string" && body.cron_expression.trim()) {
+            hit.cron_expression = normalizeCronExpression(body.cron_expression, hit.timezone || localTimeZone());
+            hit.timezone = extractCronTimezone(hit.cron_expression).timezone || hit.timezone || localTimeZone();
+          }
           if (typeof body.prompt === "string") hit.prompt = body.prompt;
           hit.updated_at = nowIso();
           saveTriggers();
-          const { _lastMinuteKey, ...clean } = hit;
-          json(res, { trigger: clean });
+          const view = routineView(hit);
+          json(res, { trigger: view, routine: view });
         });
         return true;
       }
@@ -3028,7 +4310,26 @@ export function createCodeProjectsService({
         if (!full.startsWith(path.resolve(dir) + path.sep)) return invalidReason(res, 400, "invalid_path");
         fs.mkdirSync(path.dirname(full), { recursive: true, mode: 0o700 });
         fs.writeFileSync(full, data, { mode: 0o600 });
-        json(res, { ok: true, path: stagedPath, size_bytes: data.length });
+        const fileUuid = crypto.randomUUID();
+        const rawUploadPath = typeof params?.path === "string" && params.path.trim()
+          ? params.path.trim()
+          : `/${stagedPath}`;
+        json(res, {
+          ok: true,
+          path: stagedPath,
+          staged_upload_path: stagedPath,
+          file_id: stagedPath,
+          filename: path.basename(filename || stagedPath),
+          size_bytes: data.length,
+          // 对齐官方 cab497cfe `WW()` 与 c764de9f0 解析器：读取 `file.file.{uuid, size}`
+          file: {
+            file: {
+              uuid: fileUuid,
+              path: rawUploadPath,
+              size: data.length,
+            },
+          },
+        });
       });
       return true;
     }
@@ -3179,6 +4480,7 @@ export function createCodeProjectsService({
                 emitSse(chanId, "session_requires_action", {
                   session_id: sid,
                   thread_root_id: threadRootId,
+                  in_own_chat: !threadRootId,
                   pending_actions: pendingActionsForSession(sid),
                   at: nowIso(),
                 }, { threadRootId });
@@ -3301,7 +4603,17 @@ export function createCodeProjectsService({
     if (!sub) {
       if (method === "GET") {
         const view = channelView(project);
-        return json(res, { ...view, channel: view }), true;
+        const includeUnreviewed = url.searchParams.get("include_unreviewed_plugin_ids") === "true";
+        const pluginExtra = includeUnreviewed
+          ? {
+              reviewed_plugin_ids: [...new Set([
+                ...(state.config.default_plugin_ids || []),
+                ...(state.config.member_plugin_ids || []),
+              ])],
+              unreviewed_plugin_ids: [],
+            }
+          : {};
+        return json(res, { ...view, ...pluginExtra, channel: { ...view, ...pluginExtra } }), true;
       }
       if (method === "PATCH" || method === "PUT") {
         readBody(req, (raw) => {
@@ -3405,6 +4717,8 @@ export function createCodeProjectsService({
             workspace_dir: state.config.workspace_dir || "",
             permission_mode: state.config.permission_mode || "auto",
             use_worktree: Boolean(state.config.use_worktree),
+            default_plugin_ids: Array.isArray(state.config.default_plugin_ids) ? state.config.default_plugin_ids : [],
+            member_plugin_ids: Array.isArray(state.config.member_plugin_ids) ? state.config.member_plugin_ids : [],
           },
           ...(threadsOffCount !== undefined ? { threads_off_model_count: threadsOffCount } : {}),
         };
@@ -3482,6 +4796,12 @@ export function createCodeProjectsService({
             state.config.permission_mode = body.permission_mode;
           }
           if (typeof body.use_worktree === "boolean") state.config.use_worktree = body.use_worktree;
+          if (Array.isArray(body.default_plugin_ids)) {
+            state.config.default_plugin_ids = [...new Set(body.default_plugin_ids.map((id) => String(id || "").trim()).filter(Boolean))];
+          }
+          if (Array.isArray(body.member_plugin_ids)) {
+            state.config.member_plugin_ids = [...new Set(body.member_plugin_ids.map((id) => String(id || "").trim()).filter(Boolean))];
+          }
 
           let offCount;
           const targetThreadModel = typeof body.reset_threads_to_model === "string"
@@ -3586,10 +4906,26 @@ export function createCodeProjectsService({
       return true;
     }
 
-    // 时间线：/timeline
+    // 时间线：/timeline（支持 ?thread_id= 精确读取子线程完整详情）
     if (sub === "/timeline" && method === "GET") {
+      const threadId = url.searchParams.get("thread_id");
       const threadsOnly = url.searchParams.has("thread_roots_only") || url.searchParams.has("bound_only");
       const includeBound = url.searchParams.has("include_bound_session_rows");
+      if (threadId) {
+        const thread = state.threads[threadId] || Object.values(state.threads).find((t) => t.sessionId === threadId);
+        if (!thread) return json(res, { data: [], items: [], has_more: false, next_cursor: null }), true;
+        const rootRow = threadRootView(project, state, thread, { includeSession: includeBound });
+        const rows = [...(thread.messages || [])]
+          .sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
+        return json(res, {
+          data: rows,
+          items: rows,
+          root: rootRow,
+          thread: rootRow,
+          has_more: false,
+          next_cursor: null,
+        }), true;
+      }
       if (threadsOnly) {
         const data = Object.values(state.threads)
           .sort((a, b) => String(b.lastActivityAt).localeCompare(String(a.lastActivityAt)))
@@ -3646,6 +4982,7 @@ export function createCodeProjectsService({
           res.write(`event: session_requires_action\ndata: ${JSON.stringify({
             session_id: sid,
             thread_root_id: tid,
+            in_own_chat: !tid,
             pending_actions: pending,
             at: nowIso(),
           })}\n\n`);
@@ -3706,8 +5043,14 @@ export function createCodeProjectsService({
           // 若用户显式回复某条线程（或带 thread_name 新建线程）
           if (replyTo && state.threads[replyTo]) {
             const thread = state.threads[replyTo];
-            const msgId = makeId("cmsg");
+            const msgId = makeMessageId(chanId);
             const createdAt = nowIso();
+            const { normalizedAttachments, promptAppendix } = materializeMessageAttachments(
+              project,
+              state,
+              attachments,
+              { messageId: msgId, threadRootId: thread.id },
+            );
             const msgRow = {
               id: msgId,
               channel_id: chanId,
@@ -3716,7 +5059,7 @@ export function createCodeProjectsService({
               created_at: createdAt,
               author_account_id: account.uuid,
               ...(clientMsgId ? { client_message_id: clientMsgId } : {}),
-              ...(attachments.length ? { attachments } : {}),
+              ...(normalizedAttachments.length ? { attachments: normalizedAttachments } : {}),
               body: text,
             };
             thread.messages.push(msgRow);
@@ -3727,7 +5070,8 @@ export function createCodeProjectsService({
             changed();
             emitSse(chanId, "channel_message", msgRow, { threadRootId: thread.id });
             emitSse(chanId, "channel_message_updated", threadRootView(project, state, thread), { threadRootId: thread.id });
-            void scheduleSessionTurn(project, state, "thread", thread, text);
+            const cliPrompt = [text, promptAppendix].filter(Boolean).join("\n\n");
+            void scheduleSessionTurn(project, state, "thread", thread, cliPrompt);
             return json(res, { message_id: msgId, message: msgRow, thread_root_id: thread.id });
           }
 
@@ -3736,12 +5080,29 @@ export function createCodeProjectsService({
             const title = (typeof body.thread_name === "string" && body.thread_name.trim())
               || summarizePreview(parentMsg?.body || text)
               || "Thread";
+            const { normalizedAttachments, promptAppendix } = materializeMessageAttachments(
+              project,
+              state,
+              attachments,
+              { messageId: null, threadRootId: null },
+            );
+            const basePrompt = parentMsg ? `Context: ${parentMsg.body}\n\nUser request: ${text}` : text;
+            const cliPrompt = [basePrompt, promptAppendix].filter(Boolean).join("\n\n");
             const thread = createWorkerThread(project, state, {
               title,
-              prompt: parentMsg ? `Context: ${parentMsg.body}\n\nUser request: ${text}` : text,
+              prompt: basePrompt,
+              promptOverride: cliPrompt,
+              attachments: normalizedAttachments,
               createdByAccount: true,
               openingBody: text,
             });
+            for (const att of normalizedAttachments) {
+              if (state.attachments[att.id]) {
+                state.attachments[att.id].thread_root_id = thread.id;
+                state.attachments[att.id].message_id = thread.messages[0]?.id || thread.id;
+              }
+            }
+            if (normalizedAttachments.length) persistState(project);
             return json(res, {
               message_id: thread.messages[0]?.id || thread.id,
               message: thread.messages[0] || threadRootView(project, state, thread),
@@ -3750,8 +5111,14 @@ export function createCodeProjectsService({
           }
 
           // 默认：发到主频道 Coordinator
-          const msgId = makeId("cmsg");
+          const msgId = makeMessageId(chanId);
           const createdAt = nowIso();
+          const { normalizedAttachments, promptAppendix } = materializeMessageAttachments(
+            project,
+            state,
+            attachments,
+            { messageId: msgId, threadRootId: null },
+          );
           const msgRow = {
             id: msgId,
             channel_id: chanId,
@@ -3760,7 +5127,7 @@ export function createCodeProjectsService({
             created_at: createdAt,
             author_account_id: account.uuid,
             ...(clientMsgId ? { client_message_id: clientMsgId } : {}),
-            ...(attachments.length ? { attachments } : {}),
+            ...(normalizedAttachments.length ? { attachments: normalizedAttachments } : {}),
             body: text,
           };
           state.messages.push(msgRow);
@@ -3768,7 +5135,8 @@ export function createCodeProjectsService({
           persistState(project);
           changed();
           emitSse(chanId, "channel_message", msgRow);
-          void scheduleSessionTurn(project, state, "coordinator", null, text);
+          const cliPrompt = [text, promptAppendix].filter(Boolean).join("\n\n");
+          void scheduleSessionTurn(project, state, "coordinator", null, cliPrompt);
           json(res, { message_id: msgId, message: msgRow, thread_root_id: msgId });
         });
         return true;
@@ -3872,6 +5240,57 @@ export function createCodeProjectsService({
       return false;
     }
 
+    // 导入已有 Chat / 本机 Claude Code 会话为项目线程：/threads:import（P2-3）
+    if (sub === "/threads:import" && method === "POST") {
+      readBody(req, (raw) => {
+        if (state.pausedAt) return invalidReason(res, 409, "channel_disabled", "Project is paused");
+        const body = decodeJsonBody(req, raw);
+        const resolved = resolveImportSource(body);
+        if (!resolved) {
+          return invalidReason(res, 404, "import_source_not_found", "Could not locate source conversation or local session");
+        }
+        const already = findAlreadyImported(resolved.sourceKey);
+        if (already) {
+          const rootRow = threadRootView(already.project, already.state, already.thread, { includeSession: true });
+          return json(res, {
+            already_imported: true,
+            channel_id: already.channelId,
+            thread_root_id: already.thread.id,
+            session_id: already.thread.sessionId,
+            message_id: already.thread.id,
+            thread: rootRow,
+          });
+        }
+        const thread = createWorkerThread(project, state, {
+          title: (typeof body.title === "string" && body.title.trim()) || resolved.title,
+          prompt: "",
+          cwd: resolved.cwd || state.config.workspace_dir || "",
+          createdByAccount: true,
+          openingBody: resolved.messages[0]?.body || resolved.title,
+          cliSessionId: resolved.cliSessionId || null,
+          initialMessages: resolved.messages,
+          autoRun: false,
+        });
+        state.importedSources[resolved.sourceKey] = {
+          channel_id: chanId,
+          thread_root_id: thread.id,
+          kind: resolved.kind,
+          imported_at: nowIso(),
+        };
+        persistState(project);
+        changed();
+        const rootRow = threadRootView(project, state, thread, { includeSession: true });
+        json(res, {
+          channel_id: chanId,
+          thread_root_id: thread.id,
+          session_id: thread.sessionId,
+          message_id: thread.id,
+          thread: rootRow,
+        }, 201);
+      });
+      return true;
+    }
+
     // 线程管理：/threads(/:tid(/session/leave)?)?
     const threadSub = /^\/threads(?:\/([^/]+)(\/session\/leave)?)?$/.exec(sub);
     if (threadSub) {
@@ -3881,7 +5300,17 @@ export function createCodeProjectsService({
         const data = Object.values(state.threads)
           .sort((a, b) => String(b.lastActivityAt).localeCompare(String(a.lastActivityAt)))
           .map((t) => threadRootView(project, state, t));
-        return json(res, { data, threads: data, items: data, has_more: false, next_cursor: null }), true;
+        // 对齐官方 cca4865c3 `getThreadDigest`：按 thread_status 聚合 sections
+        const bucketOrder = ["needs_input", "working", "failed", "idle", "resolved"];
+        const byStatus = new Map(bucketOrder.map((st) => [st, []]));
+        for (const row of data) {
+          const st = byStatus.has(row.thread_status) ? row.thread_status : "idle";
+          byStatus.get(st).push(row);
+        }
+        const sections = bucketOrder
+          .map((status) => ({ status, count: byStatus.get(status).length, data: byStatus.get(status) }))
+          .filter((sec) => sec.count > 0);
+        return json(res, { data, threads: data, items: data, sections, truncated: false, has_more: false, next_cursor: null }), true;
       }
       if (!tid) return false;
       const thread = state.threads[tid] || Object.values(state.threads).find((t) => t.sessionId === tid);
@@ -3993,9 +5422,18 @@ export function createCodeProjectsService({
         const sid = body.reply_to_message_id && state.threads[body.reply_to_message_id]
           ? state.threads[body.reply_to_message_id].sessionId
           : state.coordinatorSessionId;
+        const count = Math.min(Math.max(Number(body.count) || 1, 1), 20);
+        const uploadPaths = Array.from({ length: count }, () => `/staged/${crypto.randomUUID()}`);
         json(res, {
           filesystem_id: sid,
+          // 对齐官方 cab497cfe `yj()` 与 c5c839fa2 `aq()`：必须返回 filestore_jwt 与以 `/` 开头的 upload_path(s)
+          filestore_jwt: chanId,
           upload_token: chanId,
+          upload_path: uploadPaths[0],
+          upload_paths: uploadPaths,
+          max_bytes: MAX_PROJECT_FILE_BYTES,
+          expires_at: new Date(Date.now() + 10 * 60_000).toISOString(),
+          own_folder: "my-private-files",
           session_upload: Boolean(body.session_upload),
         });
       });
@@ -4062,30 +5500,34 @@ export function createCodeProjectsService({
     if (routineSub) {
       const rid = routineSub[1] ? decodeURIComponent(routineSub[1]) : null;
       if (!rid && method === "GET") {
-        const data = triggers.filter((t) => t.hearth_channel_id === chanId).map(({ _lastMinuteKey, ...t }) => t);
+        const data = triggers.filter((t) => t.hearth_channel_id === chanId).map(routineView);
         return json(res, { data, routines: data, has_more: false }), true;
       }
       if (!rid && method === "POST") {
         readBody(req, (raw) => {
           const body = decodeJsonBody(req, raw);
-          const created = {
-            id: makeId("trig"),
-            name: String(body.name || "Routine").trim().slice(0, 120),
-            enabled: body.enabled !== false,
-            hearth_channel_id: chanId,
-            created_at: nowIso(),
-            updated_at: nowIso(),
-            last_fired_at: null,
-            cron_expression: typeof body.cron_expression === "string" ? body.cron_expression : undefined,
-            run_once_at: typeof body.run_once_at === "string" ? body.run_once_at : undefined,
-            prompt: typeof body.prompt === "string"
-              ? body.prompt
-              : (body.job_config?.ccr?.events?.[0]?.data?.message?.content || ""),
-            job_config: isRecord(body.job_config) ? body.job_config : undefined,
-          };
-          triggers.push(created);
+          const view = createRoutineRecord(project, state, body, { postNotice: false });
+          json(res, { routine: view, trigger: view }, 201);
+        });
+        return true;
+      }
+      if (rid && (method === "PATCH" || method === "PUT")) {
+        readBody(req, (raw) => {
+          const body = decodeJsonBody(req, raw);
+          const hit = triggers.find((t) => t.id === rid && t.hearth_channel_id === chanId);
+          if (!hit) return json(res, { error: "Routine not found" }, 404);
+          if (typeof body.enabled === "boolean") hit.enabled = body.enabled;
+          if (typeof body.name === "string" && body.name.trim()) hit.name = body.name.trim().slice(0, 120);
+          if (typeof body.timezone === "string" && body.timezone.trim()) hit.timezone = body.timezone.trim();
+          if (typeof body.cron_expression === "string" && body.cron_expression.trim()) {
+            hit.cron_expression = normalizeCronExpression(body.cron_expression, hit.timezone || localTimeZone());
+            hit.timezone = extractCronTimezone(hit.cron_expression).timezone || hit.timezone || localTimeZone();
+          }
+          if (typeof body.prompt === "string") hit.prompt = body.prompt;
+          hit.updated_at = nowIso();
           saveTriggers();
-          json(res, { routine: created, trigger: created }, 201);
+          const view = routineView(hit);
+          json(res, { routine: view, trigger: view });
         });
         return true;
       }
@@ -4116,7 +5558,14 @@ export function createCodeProjectsService({
             };
           }
           if (isRecord(body.own_settings)) {
-            state.membership.own_settings = { ...(state.membership.own_settings || {}), ...body.own_settings };
+            state.membership.own_settings = deepMergeRecords(state.membership.own_settings, body.own_settings);
+          }
+          // 兼容直接传入单字段 own_settings 补丁（如 { source_urls: { values: [...] } }）
+          const directOwnKeys = ["source_urls", "section_order", "pinned_views", "collapsed_sections", "instructions"];
+          for (const k of directOwnKeys) {
+            if (Object.hasOwn(body, k)) {
+              state.membership.own_settings = deepMergeRecords(state.membership.own_settings, { [k]: body[k] });
+            }
           }
           persistState(project);
           json(res, {
@@ -4165,45 +5614,437 @@ export function createCodeProjectsService({
     }
     if (sub === "/client/presence") return json(res, { ok: true }), true;
     if (sub === "/headroom") return json(res, { allowed: true, remaining: 999 }), true;
+
+    // 20.10192.1 新增端点：private_chat/start、memory_reset_check、read-grants
+    if (sub === "/private_chat/start" && method === "POST") {
+      return readBody(req, () => json(res, { started: true, session_id: state.coordinatorSessionId })), true;
+    }
+    if (sub === "/memory_reset_check") {
+      return readBody(req, () => json(res, { needs_reset: false, reset_required: false })), true;
+    }
+    const readGrantSub = /^\/read-grants(?:\/([^/]+))?$/.exec(sub);
+    if (readGrantSub) {
+      if (method === "GET" && !readGrantSub[1]) return json(res, { data: [], grants: [] }), true;
+      if (method === "DELETE" && readGrantSub[1]) return json(res, { ok: true }), true;
+    }
+
+    // 自定义视图：/custom_views(/:viewId)?（P1-3：真实 Frame Artifact 驱动，返回 { view, custom_view }）
     const customViewSub = /^\/custom_views(?:\/([^/]+))?$/.exec(sub);
     if (customViewSub) {
       const viewId = customViewSub[1] ? decodeURIComponent(customViewSub[1]) : null;
-      if (!viewId && method === "GET") return json(res, { data: state.customViews }), true;
+      if (!viewId && method === "GET") {
+        return json(res, { data: state.customViews, views: state.customViews }), true;
+      }
       if (!viewId && method === "POST") {
         readBody(req, (raw) => {
-          const view = { id: makeId("view"), ...decodeJsonBody(req, raw), created_at: nowIso() };
-          state.customViews.push(view);
-          persistState(project);
-          json(res, { custom_view: view }, 201);
+          const body = decodeJsonBody(req, raw);
+          const idemp = typeof body.idempotency_key === "string" ? body.idempotency_key.trim() : "";
+          if (idemp) {
+            const dup = state.customViews.find((v) => v.idempotency_key === idemp);
+            if (dup) return json(res, { view: dup, custom_view: dup }, 200);
+          }
+          const suppliedArtifactId = typeof body.artifact_id === "string" && UUID_RE.test(body.artifact_id.trim())
+            ? body.artifact_id.trim().toLowerCase()
+            : "";
+          const title = typeof body.title === "string" && body.title.trim()
+            ? body.title.trim().slice(0, 200)
+            : "Custom view";
+          const listingKey = typeof body.listing_key === "string" && body.listing_key.trim()
+            ? body.listing_key.trim()
+            : "html";
+          let view;
+          if (suppliedArtifactId && body.project_artifact !== true && !body.html && !Array.isArray(body.files)) {
+            const now = nowIso();
+            view = state.customViews.find((v) => String(v.artifact_id || v.id).toLowerCase() === suppliedArtifactId);
+            if (!view) {
+              view = {
+                id: suppliedArtifactId,
+                artifact_id: suppliedArtifactId,
+                title,
+                listing_key: listingKey,
+                added_at: now,
+                created_at: now,
+                ordinary: false,
+                ...(idemp ? { idempotency_key: idemp } : {}),
+              };
+              state.customViews.push(view);
+            } else {
+              view.title = title;
+            }
+            if (!state.projectArtifacts.some((a) => String(a.id).toLowerCase() === suppliedArtifactId)) {
+              state.projectArtifacts.push({
+                id: suppliedArtifactId,
+                slug: suppliedArtifactId,
+                artifact_id: suppliedArtifactId,
+                title,
+                type: listingKey,
+                url: `https://claude.ai/code/artifact/${suppliedArtifactId}`,
+                entry_path: "index.html",
+                mime_type: "text/html; charset=utf-8",
+                created_at: now,
+                updated_at: now,
+                thread_ids: [],
+              });
+            }
+            persistState(project);
+            changed();
+          } else {
+            const created = createOrUpdateProjectArtifact(project, state, {
+              slug: suppliedArtifactId,
+              title,
+              type: listingKey === "design" || listingKey === "slides" || listingKey === "docs" ? listingKey : "html",
+              html: typeof body.html === "string" ? body.html : "",
+              files: Array.isArray(body.files) ? body.files : null,
+              pinAsCustomView: true,
+              listingKey,
+              idempotencyKey: idemp || null,
+            });
+            view = created.view;
+          }
+          json(res, { view, custom_view: view }, 201);
         });
         return true;
       }
       if (viewId && (method === "PATCH" || method === "PUT")) {
         readBody(req, (raw) => {
           const body = decodeJsonBody(req, raw);
-          const hit = state.customViews.find((v) => v.id === viewId);
+          const needle = viewId.toLowerCase();
+          const hit = state.customViews.find(
+            (v) => String(v.id || "").toLowerCase() === needle || String(v.artifact_id || "").toLowerCase() === needle,
+          );
           if (!hit) return json(res, { error: "Custom view not found" }, 404);
-          if (typeof body.title === "string" && body.title.trim()) hit.title = body.title.trim().slice(0, 200);
+          if (typeof body.title === "string" && body.title.trim()) {
+            hit.title = body.title.trim().slice(0, 200);
+            const art = state.projectArtifacts.find((a) => String(a.id).toLowerCase() === String(hit.artifact_id || hit.id).toLowerCase());
+            if (art) {
+              art.title = hit.title;
+              art.updated_at = nowIso();
+            }
+            const artSvc = typeof getArtifactService === "function" ? getArtifactService() : null;
+            try { artSvc?.artifacts?.patchMeta?.(hit.artifact_id || hit.id, { title: hit.title }); } catch {}
+          }
           persistState(project);
-          json(res, { custom_view: hit });
+          changed();
+          json(res, { view: hit, custom_view: hit });
         });
         return true;
       }
       if (viewId && method === "DELETE") {
-        state.customViews = state.customViews.filter((v) => v.id !== viewId);
+        const needle = viewId.toLowerCase();
+        state.customViews = state.customViews.filter(
+          (v) => String(v.id || "").toLowerCase() !== needle && String(v.artifact_id || "").toLowerCase() !== needle,
+        );
+        persistState(project);
+        changed();
+        return json(res, { ok: true }), true;
+      }
+    }
+
+    // P2-1：PR 面板（/pull_requests）
+    if (sub === "/pull_requests" && method === "GET") {
+      const groupFilter = (url.searchParams.get("group") || "").trim().toLowerCase();
+      const numParam = url.searchParams.get("number");
+      const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 50, 1), 200);
+      let list = discoverProjectPullRequests(project, state);
+      if (groupFilter && groupFilter !== "all") {
+        list = list.filter((pr) => pr.group === groupFilter);
+      }
+      if (numParam !== null && /^\d+$/.test(numParam)) {
+        const num = Number.parseInt(numParam, 10);
+        list = list.filter((pr) => pr.number === num);
+      }
+      const page = list.slice(0, limit);
+      return json(res, { data: page, pull_requests: page, has_more: list.length > limit, next_cursor: null }), true;
+    }
+
+    // P2-2：线程分组与排序（/home_sections*）
+    if (sub === "/home_sections:reorder" && (method === "POST" || method === "PUT")) {
+      readBody(req, (raw) => {
+        const body = decodeJsonBody(req, raw);
+        const order = Array.isArray(body.section_ids) ? body.section_ids.map(String)
+          : Array.isArray(body.order) ? body.order.map(String) : [];
+        if (order.length) {
+          const byId = new Map(state.homeSections.map((s) => [s.id, s]));
+          const reordered = [];
+          for (const id of order) {
+            if (byId.has(id)) { reordered.push(byId.get(id)); byId.delete(id); }
+          }
+          for (const rest of byId.values()) reordered.push(rest);
+          state.homeSections = reordered.map((s, idx) => ({ ...s, position: idx }));
+          persistState(project);
+        }
+        json(res, { data: state.homeSections, sections: state.homeSections });
+      });
+      return true;
+    }
+    const homeSecSub = /^\/home_sections(?:\/([^/]+))?$/.exec(sub);
+    if (homeSecSub) {
+      const secId = homeSecSub[1] ? decodeURIComponent(homeSecSub[1]) : null;
+      if (!secId && method === "GET") {
+        return json(res, { data: state.homeSections, sections: state.homeSections }), true;
+      }
+      if (!secId && method === "POST") {
+        readBody(req, (raw) => {
+          const body = decodeJsonBody(req, raw);
+          const name = String(body.name || body.title || "Section").trim().slice(0, 120) || "Section";
+          const sec = {
+            id: makeId("sec"),
+            name,
+            title: name,
+            thread_ids: Array.isArray(body.thread_ids) ? [...new Set(body.thread_ids.map(String))] : [],
+            collapsed: Boolean(body.collapsed),
+            position: typeof body.position === "number" ? body.position : state.homeSections.length,
+            created_at: nowIso(),
+          };
+          state.homeSections.push(sec);
+          persistState(project);
+          json(res, { section: sec, data: state.homeSections }, 201);
+        });
+        return true;
+      }
+      if (secId && (method === "PATCH" || method === "PUT")) {
+        readBody(req, (raw) => {
+          const body = decodeJsonBody(req, raw);
+          const hit = state.homeSections.find((s) => s.id === secId);
+          if (!hit) return json(res, { error: "Section not found" }, 404);
+          if (typeof body.name === "string" && body.name.trim()) {
+            hit.name = body.name.trim().slice(0, 120);
+            hit.title = hit.name;
+          } else if (typeof body.title === "string" && body.title.trim()) {
+            hit.name = body.title.trim().slice(0, 120);
+            hit.title = hit.name;
+          }
+          if (Array.isArray(body.thread_ids)) hit.thread_ids = [...new Set(body.thread_ids.map(String))];
+          if (typeof body.collapsed === "boolean") hit.collapsed = body.collapsed;
+          if (typeof body.position === "number") hit.position = body.position;
+          persistState(project);
+          json(res, { section: hit, data: state.homeSections });
+        });
+        return true;
+      }
+      if (secId && method === "DELETE") {
+        state.homeSections = state.homeSections.filter((s) => s.id !== secId);
+        persistState(project);
+        return json(res, { ok: true, data: state.homeSections }), true;
+      }
+    }
+
+    // P2-4：项目级插件管理（/plugins(/:pluginId)?）
+    const pluginSub = /^\/plugins(?:\/([^/]+))?$/.exec(sub);
+    if (pluginSub) {
+      const pid = pluginSub[1] ? decodeURIComponent(pluginSub[1]) : null;
+      if (!pid && method === "GET") {
+        const list = resolvePluginList(state);
+        return json(res, {
+          data: list,
+          plugins: list,
+          default_plugin_ids: state.config.default_plugin_ids || [],
+          member_plugin_ids: state.config.member_plugin_ids || [],
+        }), true;
+      }
+      if (!pid && method === "POST") {
+        readBody(req, (raw) => {
+          const body = decodeJsonBody(req, raw);
+          const defSet = new Set(state.config.default_plugin_ids || []);
+          const memSet = new Set(state.config.member_plugin_ids || []);
+          const addMany = (set, list) => {
+            for (const item of Array.isArray(list) ? list : []) {
+              const s = String(item || "").trim();
+              if (s) set.add(s);
+            }
+          };
+          const removeMany = (set, list) => {
+            for (const item of Array.isArray(list) ? list : []) set.delete(String(item || "").trim());
+          };
+          if (Array.isArray(body.default_plugin_ids)) { defSet.clear(); addMany(defSet, body.default_plugin_ids); }
+          if (Array.isArray(body.member_plugin_ids)) { memSet.clear(); addMany(memSet, body.member_plugin_ids); }
+          addMany(memSet, body.add_plugin_ids);
+          removeMany(memSet, body.remove_plugin_ids);
+          removeMany(defSet, body.remove_plugin_ids);
+          addMany(defSet, body.add_default_plugin_ids);
+          removeMany(defSet, body.remove_default_plugin_ids);
+          if (typeof body.plugin_id === "string" && body.plugin_id.trim()) {
+            if (body.op === "remove") { memSet.delete(body.plugin_id.trim()); defSet.delete(body.plugin_id.trim()); }
+            else memSet.add(body.plugin_id.trim());
+          }
+          state.config.default_plugin_ids = [...defSet];
+          state.config.member_plugin_ids = [...memSet];
+          project.updated_at = nowIso();
+          persistState(project);
+          changed();
+          const list = resolvePluginList(state);
+          json(res, {
+            ok: true,
+            data: list,
+            plugins: list,
+            default_plugin_ids: state.config.default_plugin_ids,
+            member_plugin_ids: state.config.member_plugin_ids,
+          });
+        });
+        return true;
+      }
+      if (pid && method === "DELETE") {
+        state.config.default_plugin_ids = (state.config.default_plugin_ids || []).filter((id) => id !== pid);
+        state.config.member_plugin_ids = (state.config.member_plugin_ids || []).filter((id) => id !== pid);
+        project.updated_at = nowIso();
+        persistState(project);
+        changed();
+        return json(res, {
+          ok: true,
+          default_plugin_ids: state.config.default_plugin_ids,
+          member_plugin_ids: state.config.member_plugin_ids,
+        }), true;
+      }
+    }
+
+    // P1-3：项目 Artifacts 索引（/artifacts?slug=&limit=&cursor=）
+    if (sub === "/artifacts" && method === "GET") {
+      const slugFilter = (url.searchParams.get("slug") || "").trim().toLowerCase();
+      const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 50, 1), 200);
+      const cursor = Math.max(Number(url.searchParams.get("cursor")) || 0, 0);
+      let list = [...(state.projectArtifacts || [])].sort((a, b) =>
+        String(b.updated_at || "").localeCompare(String(a.updated_at || "")),
+      );
+      if (slugFilter) {
+        list = list.filter((a) =>
+          String(a.slug || "").toLowerCase() === slugFilter ||
+          String(a.id || "").toLowerCase() === slugFilter ||
+          String(a.artifact_id || "").toLowerCase() === slugFilter,
+        );
+      }
+      const page = list.slice(cursor, cursor + limit);
+      const nextCursor = cursor + limit < list.length ? String(cursor + limit) : null;
+      return json(res, {
+        data: page,
+        artifacts: page,
+        truncated: false,
+        has_more: nextCursor !== null,
+        next_cursor: nextCursor,
+      }), true;
+    }
+
+    // P1-1：消息附件列表、下载内容与删除（/attachments(/:attId(/content)?)?）
+    const attSub = /^\/attachments(?:\/([^/]+)(\/content)?)?$/.exec(sub);
+    if (attSub) {
+      const attId = attSub[1] ? decodeURIComponent(attSub[1]) : null;
+      const isContent = Boolean(attSub[2]);
+      if (!attId && method === "GET") {
+        const threadFilter = url.searchParams.get("thread_id") || "";
+        const list = Object.values(state.attachments || {})
+          .filter((a) => !threadFilter || a.thread_root_id === threadFilter)
+          .sort((a, b) => String(b.created_at || "").localeCompare(String(a.created_at || "")))
+          .map(({ disk_name, ...rest }) => ({ ...rest, name: rest.filename, deletable: true }));
+        return json(res, { data: list, attachments: list, has_more: false, next_cursor: null }), true;
+      }
+      const findAttachment = (ref) =>
+        state.attachments?.[ref] ||
+        Object.values(state.attachments || {}).find((a) => a.file_id === ref || a.source_file_id === ref) ||
+        null;
+      if (attId && isContent && method === "GET") {
+        const att = findAttachment(attId);
+        if (!att) return invalidReason(res, 404, "attachment_not_found", "Attachment not found"), true;
+        const diskPath = path.resolve(projectAttachmentsDir(project.uuid), att.disk_name);
+        if (!diskPath.startsWith(path.resolve(projectAttachmentsDir(project.uuid)) + path.sep) || !fs.existsSync(diskPath)) {
+          return invalidReason(res, 404, "attachment_not_found", "Attachment file missing"), true;
+        }
+        const buf = fs.readFileSync(diskPath);
+        if (buf.length > MAX_PROJECT_FILE_BYTES) {
+          return json(res, { type: "unavailable", reason: "too_large", size_bytes: buf.length }), true;
+        }
+        // 对齐官方 c623ed14e `OR()`：返回 `{ type: "content", data: base64 }`（文本额外附 `content`）
+        return json(res, {
+          type: "content",
+          id: att.id,
+          file_id: att.file_id,
+          filename: att.filename,
+          mime_type: att.mime_type,
+          size_bytes: buf.length,
+          data: buf.toString("base64"),
+          ...(isTextMime(att.mime_type) ? { content: buf.toString("utf8") } : {}),
+        }), true;
+      }
+      if (attId && !isContent && method === "DELETE") {
+        const att = findAttachment(attId);
+        if (!att) return invalidReason(res, 404, "attachment_not_found"), true;
+        const diskPath = path.resolve(projectAttachmentsDir(project.uuid), att.disk_name);
+        if (diskPath.startsWith(path.resolve(projectAttachmentsDir(project.uuid)) + path.sep)) {
+          try { fs.rmSync(diskPath, { force: true }); } catch {}
+        }
+        delete state.attachments[att.id];
         persistState(project);
         return json(res, { ok: true }), true;
       }
     }
-    if (sub === "/pull_requests") return json(res, { data: [] }), true;
-    if (sub === "/home_sections") return json(res, { data: [] }), true;
-    if (sub === "/plugins") {
-      if (method === "POST") return readBody(req, () => json(res, { ok: true, data: [] })), true;
-      return json(res, { data: [] }), true;
+
+    // P1-3：附属输出媒体与元数据（/attached_outputs/:outId(/media)?，支持 ETag 与 Range 206）
+    const outSub = /^\/attached_outputs\/([^/]+)(\/media)?$/.exec(sub);
+    if (outSub && method === "GET") {
+      const outId = decodeURIComponent(outSub[1]);
+      const isMedia = Boolean(outSub[2]);
+      const needle = outId.toLowerCase();
+      const art = (state.projectArtifacts || []).find(
+        (a) => String(a.id || "").toLowerCase() === needle || String(a.slug || "").toLowerCase() === needle,
+      );
+      const att = !art ? state.attachments?.[outId] : null;
+      if (!art && !att) return invalidReason(res, 404, "output_not_found"), true;
+
+      let loaded = null;
+      if (art) {
+        loaded = readProjectArtifactBytes(project, art);
+      } else if (att) {
+        const diskPath = path.resolve(projectAttachmentsDir(project.uuid), att.disk_name);
+        if (diskPath.startsWith(path.resolve(projectAttachmentsDir(project.uuid)) + path.sep) && fs.existsSync(diskPath)) {
+          loaded = { data: fs.readFileSync(diskPath), mime: att.mime_type || "application/octet-stream" };
+        }
+      }
+      if (!loaded) return invalidReason(res, 404, "output_not_found"), true;
+
+      if (!isMedia) {
+        return json(res, {
+          id: art ? art.id : att.id,
+          output_id: art ? art.id : att.id,
+          artifact_id: art ? art.artifact_id : undefined,
+          title: art ? art.title : att.filename,
+          mime_type: loaded.mime,
+          size_bytes: loaded.data.length,
+          url: art ? art.url : undefined,
+        }), true;
+      }
+
+      const buf = loaded.data;
+      const total = buf.length;
+      const etag = `"${art ? art.id : att.id}"`;
+      const rangeHeader = typeof req.headers?.range === "string" ? req.headers.range.trim() : "";
+      if (rangeHeader) {
+        const rm = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader);
+        if (rm) {
+          const start = rm[1] ? Number.parseInt(rm[1], 10) : 0;
+          const end = rm[2] ? Math.min(Number.parseInt(rm[2], 10), total - 1) : total - 1;
+          if (start >= 0 && start <= end && start < total) {
+            const slice = buf.subarray(start, end + 1);
+            res.writeHead(206, {
+              "content-type": loaded.mime,
+              "content-length": String(slice.length),
+              "content-range": `bytes ${start}-${end}/${total}`,
+              "accept-ranges": "bytes",
+              etag,
+              "cache-control": "no-store",
+            });
+            res.end(slice);
+            return true;
+          }
+        }
+      }
+      res.writeHead(200, {
+        "content-type": loaded.mime,
+        "content-length": String(total),
+        "accept-ranges": "bytes",
+        etag,
+        "cache-control": "no-store",
+      });
+      res.end(buf);
+      return true;
     }
-    if (sub === "/artifacts") return json(res, { data: [] }), true;
-    if (sub === "/attachments" || sub.startsWith("/attachments/")) return json(res, { data: [] }), true;
-    if (sub.startsWith("/attached_outputs/")) return invalidReason(res, 404, "output_not_found"), true;
     if (sub === "/private_notices") return json(res, { data: [] }), true;
     if (sub === "/status_page/refresh") return json(res, { ok: true }), true;
     if (sub === "/owner-device-disabled" && method === "POST") {
