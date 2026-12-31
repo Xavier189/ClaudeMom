@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { SECRET_MASK, canRepairDictation, claudeState, compareVersions, configInputText, configValues, emptyProfile, extensionRuntimeNote, formatBytes, formatWindow, hostOf, localizedText, modelLabel, needsDictationDownload, normalizeModels, parseConfigInput, profileProblem, reconcileStorageSelection, restartMessage, selectableStorageItems, setupSteps, templateLabel, type ClaudeStatus, type ExtensionConfigField, type ExtensionInfo, type StorageItem } from "./model.ts";
+import { SECRET_MASK, applyFetchedModels, canRepairDictation, claudeState, compareVersions, configInputText, configValues, emptyProfile, extensionRuntimeNote, formatBytes, formatWindow, hostOf, localizedText, modelLabel, needsDictationDownload, normalizeModels, parseConfigInput, profileProblem, reconcileStorageSelection, restartMessage, sanitizeSmallModel, selectableStorageItems, setupSteps, templateLabel, type ClaudeStatus, type ExtensionConfigField, type ExtensionInfo, type StorageItem } from "./model.ts";
 
 const status = (patch: Partial<ClaudeStatus> = {}): ClaudeStatus => ({
   supported: true, sourceApp: "", version: "1.0", claudeRunning: false, running: false, connected: false,
@@ -23,6 +23,46 @@ test("上游表单：要有效的 Base URL 和默认模型，不能写到 /v1/me
 
 test("模型列表去重，默认模型排第一", () => {
   assert.deepEqual(normalizeModels(["b", " a ", "b", ""], "a"), ["a", "b"]);
+});
+
+test("拉取模型时自动清理已失效的默认模型和快速模型，防止幽灵模型残留", () => {
+  const current = {
+    ...emptyProfile(),
+    model: "old/default-model",
+    smallModel: "old/small-model",
+    models: ["old/default-model", "old/small-model"],
+    contextWindow: 200_000,
+    modelNames: { "old/small-model": "Old Small" },
+  };
+  const fetched = [
+    { id: "new/a", displayName: "Model A", contextWindow: 1_000_000 },
+    { id: "new/b", displayName: "Model B", contextWindow: 200_000 },
+  ];
+  const updated = applyFetchedModels(current, fetched);
+  assert.equal(updated.model, "new/a");
+  assert.equal(updated.smallModel, "");
+  assert.deepEqual(updated.models, ["new/a", "new/b"]);
+  assert.equal(updated.contextWindow, 1_000_000);
+  assert.equal(updated.modelNames["new/a"], "Model A");
+
+  // 仍在最新列表里的默认模型和快速模型应保持原选择
+  const kept = applyFetchedModels({ ...updated, model: "new/b", smallModel: "new/a" }, fetched);
+  assert.equal(kept.model, "new/b");
+  assert.equal(kept.smallModel, "new/a");
+  assert.deepEqual(kept.models, ["new/b", "new/a"]);
+
+  // 上游返回空列表时不破坏已有手填模型，同时清理不在池内的快速模型
+  const emptyResult = applyFetchedModels(
+    { ...emptyProfile(), model: "manual/a", smallModel: "stale/b", models: ["manual/a"] },
+    [],
+  );
+  assert.equal(emptyResult.model, "manual/a");
+  assert.equal(emptyResult.smallModel, "");
+  assert.deepEqual(emptyResult.models, ["manual/a"]);
+
+  assert.equal(sanitizeSmallModel("new/a", ["new/b", "new/a"], "new/b"), "new/a");
+  assert.equal(sanitizeSmallModel("stale/x", ["new/b", "new/a"], "new/b"), "");
+  assert.equal(sanitizeSmallModel("  ", ["new/a"], "new/a"), "");
 });
 
 test("模型展示名对带前缀的裸名称自动补齐来源，避免同名供应商混淆", () => {

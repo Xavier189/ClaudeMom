@@ -358,6 +358,43 @@ export function normalizeModels(models: string[], primary = ""): string[] {
   return out;
 }
 
+/** 校验快速模型：仅保留仍在可选池内的值，避免切换密钥/下线模型后残留不可用项。 */
+export function sanitizeSmallModel(smallModel: string, models: string[], primary = ""): string {
+  const trimmed = smallModel.trim();
+  if (!trimmed) return "";
+  return normalizeModels(models, primary).includes(trimmed) ? trimmed : "";
+}
+
+/** 应用刚从上游拉取到的模型列表：同步替换模型池并清理已不在新列表里的默认/快速模型。 */
+export function applyFetchedModels(current: UpstreamProfile, fetched: UpstreamModel[]): UpstreamProfile {
+  const ids = normalizeModels(fetched.map((item) => item.id));
+  const names = Object.fromEntries(
+    fetched
+      .filter((item) => item.id.trim() && item.displayName)
+      .map((item) => [item.id.trim(), item.displayName as string]),
+  );
+  if (!ids.length) {
+    return {
+      ...current,
+      models: normalizeModels(current.models, current.model),
+      smallModel: sanitizeSmallModel(current.smallModel, current.models, current.model),
+      modelNames: { ...current.modelNames, ...names },
+    };
+  }
+  const currentModel = current.model.trim();
+  const model = currentModel && ids.includes(currentModel) ? currentModel : ids[0];
+  const smallModel = sanitizeSmallModel(current.smallModel, ids, model);
+  const window = fetched.find((item) => item.id.trim() === model)?.contextWindow ?? current.contextWindow;
+  return {
+    ...current,
+    models: normalizeModels(ids, model),
+    model,
+    smallModel,
+    contextWindow: window ?? null,
+    modelNames: { ...current.modelNames, ...names },
+  };
+}
+
 export type Tone = "ok" | "warn" | "off" | "busy";
 
 /** 顶部状态条：一句话 + 色调。 */
