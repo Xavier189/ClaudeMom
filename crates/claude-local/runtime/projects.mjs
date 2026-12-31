@@ -16,6 +16,7 @@ import { resolveProjectByKey } from "./code-projects.mjs";
 const MAX_UPLOAD_BYTES = 31457280;
 const MAX_DOC_CHARS = 8 * 1024 * 1024;
 const MAX_UNZIPPED_BYTES = 64 * 1024 * 1024;
+const MAX_KNOWLEDGE_BYTES = 128 * 1024 * 1024;
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const isUuid = (value) => typeof value === "string" && uuidPattern.test(value);
 const isRecord = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
@@ -1018,6 +1019,11 @@ export function createProjectApi({ projects, blobs, account, changed, conversati
     return doc;
   }
 
+  function knowledgeBytes(project) {
+    return project.docs.reduce((sum, doc) => sum + doc.content_length, 0) +
+      project.files.reduce((sum, file) => sum + file.size, 0);
+  }
+
   function removeKnowledge(project, ids) {
     const gone = new Set(ids);
     for (const doc of project.docs) if (gone.has(doc.uuid)) blobs.remove(doc.uuid);
@@ -1339,6 +1345,9 @@ export function createProjectApi({ projects, blobs, account, changed, conversati
           if (typeof body.content !== "string" || body.content.length > MAX_DOC_CHARS) {
             return json(res, { type: "error", error: { type: "invalid_request_error", message: "Document content is required" } }, 400);
           }
+          if (project.docs.length >= 5000 || knowledgeBytes(project) + body.content.length > MAX_KNOWLEDGE_BYTES) {
+            return json(res, { type: "error", error: { type: "invalid_request_error", message: "Project knowledge limit reached" } }, 413);
+          }
           const doc = addDoc(project, body.file_name, body.content);
           changed();
           json(res, docRecord(doc, { content: true }), 201);
@@ -1373,6 +1382,10 @@ export function createProjectApi({ projects, blobs, account, changed, conversati
           const body = decodeJsonBody(req, raw);
           if (typeof body.file_name === "string" && body.file_name.trim()) doc.file_name = body.file_name.trim().slice(0, 1024);
           if (typeof body.content === "string" && body.content.length <= MAX_DOC_CHARS) {
+            const nextSize = knowledgeBytes(project) - doc.content_length + body.content.length;
+            if (nextSize > MAX_KNOWLEDGE_BYTES) {
+              return json(res, { type: "error", error: { type: "invalid_request_error", message: "Project knowledge limit reached" } }, 413);
+            }
             blobs.put(doc.uuid, Buffer.from(body.content, "utf8"));
             doc.content_length = body.content.length;
           }
@@ -1408,6 +1421,9 @@ export function createProjectApi({ projects, blobs, account, changed, conversati
           return json(res, {
             type: "error", error: { type: "invalid_request_error", message: "Only images and PDF files can be uploaded", details: { error_code: "invalid_file_type" } },
           }, 400);
+        }
+        if (project.files.length >= 5000 || knowledgeBytes(project) + upload.data.length > MAX_KNOWLEDGE_BYTES) {
+          return json(res, { type: "error", error: { type: "invalid_request_error", message: "Project knowledge limit reached" } }, 413);
         }
         const file = {
           file_uuid: crypto.randomUUID(),

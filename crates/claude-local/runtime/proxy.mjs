@@ -906,6 +906,7 @@ const remoteStateFile = process.env.CLAUDE_LOCAL_STATE_FILE
 const remoteBridge = REMOTE_CONTROL_ENABLED
   ? createRemoteBridge({
       apiBaseUrl: "https://api.anthropic.com",
+      localToken: runtime.key,
       ...(remoteStateFile ? { stateFile: remoteStateFile } : {}),
       getModels: () => ({
         defaultModel: runtime.model,
@@ -922,9 +923,14 @@ const remoteBridge = REMOTE_CONTROL_ENABLED
 if (remoteBridge) {
   const remotePort = Number(process.env.CLAUDE_LOCAL_REMOTE_PORT ?? 0);
   const remoteHost = process.env.CLAUDE_LOCAL_REMOTE_HOST || "127.0.0.1";
+  const remoteLan = !["127.0.0.1", "::1", "localhost"].includes(remoteHost);
   remoteBridge.startMobileServer({
     port: Number.isFinite(remotePort) && remotePort >= 0 ? remotePort : 0,
     host: remoteHost,
+    ...(remoteLan ? {
+      tlsCertPath: path.join(CA_DIR, "server.crt"),
+      tlsKeyPath: path.join(CA_DIR, "server.key"),
+    } : {}),
   }).catch((error) => console.error(`remote-bridge mobile server failed: ${error.message}`));
 }
 
@@ -1668,6 +1674,17 @@ function forceDesignArtifacts(result, template) {
   };
 }
 
+// 内置浏览器外站与侧栏入口（frontend_preview_external_domains，javaHashId = 4112513247）。
+// 渲染进程一律按 Java hashCode 查 org_growthbook.features，托管空表与录制模板均未开启此项。
+const BUILTIN_BROWSER_WEB_FEATURE_ID = "4112513247";
+function forceBuiltinBrowserWeb(result) {
+  if (!result.org_growthbook?.features) return;
+  result.org_growthbook = {
+    ...result.org_growthbook,
+    features: { ...result.org_growthbook.features, [BUILTIN_BROWSER_WEB_FEATURE_ID]: { defaultValue: runtime.cowork && runtime.builtinBrowser } },
+  };
+}
+
 function handleDesignApi(req, res, p) {
   if (p === "/v1/design/move-gate") {
     json(res, { gate: "not_offered" });
@@ -1793,6 +1810,7 @@ function resolvedBootstrap() {
   enableLocalWebFeatures(result, template);
   forceProjects(result, template);
   forceDesignArtifacts(result, template);
+  if (runtime.builtinBrowser) forceBuiltinBrowserWeb(result);
   result.current_user_access = applyArtifactAccess(result.current_user_access ?? localUserAccess());
   result.gated_messages = withProjectMessages(result.gated_messages, officialGatedMessages);
   if (useOfficialShell) {
@@ -2422,7 +2440,7 @@ function mockApi(req, res, url) {
       LOCAL_SETTINGS.accountSettings = mergeSettingsPatch(LOCAL_SETTINGS.accountSettings || {}, patch);
       resolvedBootstrapCache = undefined;
       stateStore.flush();
-      return json(res, localAccount(resolvedBootstrap().account));
+      return json(res, { ...localAccount(resolvedBootstrap().account), ...effectiveAccountSettings() });
     });
   }
 
@@ -2715,6 +2733,8 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
         "3946462706", "4113347374",
         "275616732", "2572195078", "45599298",
         "3094990371", "2844393040", "2238464035",
+        // Claude.app 20.10192.1 新增 forced=true 本地特性：458905586 (Fast Mode 本地会话持久化)
+        "458905586",
       ]) {
         features[id] = forcedDesktopFeature(true);
       }
@@ -2796,7 +2816,7 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
     }
     // 开启手机遥控时同时放开桌面端 Remote Control (rc-serve / rcAutoEnable) 与 Cowork Dispatch 开关：
     // 1183214304=isServeGateOn, 3764441751=isAcceptGateOn, 592261068=cardFolderPickerOn,
-    // 133902057=use /v1/code/sessions, 30891128=unattended serving,
+    // 30891128=unattended serving（133902057 已于 20.10192.1 下线）,
     // 2392971184=rcAutoEnable main gate, 2229805612=auto-enable default, 976614668=user reconnect,
     // 2216414644=Cowork Dispatch mobile channel（939257113 已于 19.56994.1 下线）。
     if (REMOTE_CONTROL_ENABLED) {
@@ -2804,7 +2824,6 @@ function forcedDesktopFeature(value, on = Boolean(value)) {
         "1183214304",
         "3764441751",
         "592261068",
-        "133902057",
         "30891128",
         "2392971184",
         "2229805612",
@@ -4783,6 +4802,40 @@ function upstreamCall(address, { method = "GET", headers = {}, body, limit = 8 *
   });
 }
 
+const SITE_CHECK_URL = "https://releases.claude.com/api/web/url_hash_check/browser_extension?anonymous=1";
+// 桌面端自己只等 5 秒。
+const SITE_CHECK_TIMEOUT_MS = 4500;
+const SITE_CATEGORIES = new Set(["category0", "category1", "category2", "category3", "category4"]);
+
+/**
+ * 网站安全分类：桌面端没有登录账号时用的就是这个匿名接口，只发网址，不带任何凭据。
+ * 查不到时如实报错，由桌面端按「未能检查」处理，不能冒充安全网站。
+ */
+async function answerSiteCheck(res, address, query) {
+  if (typeof address !== "string" || !URL.canParse(address)) return json(res, { error: "Invalid URL" }, 400);
+  const site = new URL(address);
+  if (!/^https?:$/.test(site.protocol)) return json(res, { error: "Invalid URL" }, 400);
+  site.username = site.password = site.hash = "";
+  const question = { url: site.href };
+  // 客户端声明自己认得的分类级别；不带的话，需要逐次确认的网站会被归成直接禁止。
+  for (const key of ["max_supported_category", "max_policy_tier"]) {
+    const level = Number(query?.[key]);
+    if (Number.isInteger(level) && level > 0) question[key] = level;
+  }
+  try {
+    const { status, body } = await upstreamCall(SITE_CHECK_URL, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify(question), limit: 64 * 1024, timeout: SITE_CHECK_TIMEOUT_MS,
+    });
+    const answer = status === 200 ? JSON.parse(body.toString("utf8")) : null;
+    if (!SITE_CATEGORIES.has(answer?.category)) throw new Error(`site check answered ${status}`);
+    json(res, { domain: site.hostname, category: answer.category, org_policy: null });
+  } catch (error) {
+    log(`site check failed: ${error.message}`);
+    json(res, { error: "Site check unavailable" }, 502);
+  }
+}
+
 const fetchUpstream = (address, limit) => upstreamCall(address, { limit });
 
 const PLUGIN_DIRECTORY_URL = "https://api.anthropic.com/api/directory/plugins";
@@ -6282,7 +6335,12 @@ function passThrough(clientSocket, host, port, head) {
   // CONNECT 交过来的 socket 没人读，Claude 断开时这里收不到 FIN/RST。隧道建好前先读着：
   // 早到的数据暂存，建好后补发；Claude 在这期间关掉就立刻取消。
   const early = [];
-  const onEarlyData = (chunk) => early.push(chunk);
+  let earlyBytes = 0;
+  const onEarlyData = (chunk) => {
+    earlyBytes += chunk.length;
+    if (earlyBytes > MAX_REQUEST_BODY_BYTES) return teardown();
+    early.push(chunk);
+  };
   const onEarlyEnd = () => teardown();
   clientSocket.on("data", onEarlyData);
   clientSocket.once("end", onEarlyEnd);

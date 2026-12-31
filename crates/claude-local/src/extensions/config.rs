@@ -308,25 +308,55 @@ pub fn merge_config_values(
     stored: Option<&Map<String, Value>>,
     values: &Map<String, Value>,
 ) -> Map<String, Value> {
+    fn merge_field_value(field: &ExtensionConfigField, stored: Option<&Value>, value: &Value) -> Value {
+        if field.secret && value.as_str() == Some(SECRET_MASK) {
+            return stored.cloned().unwrap_or_else(|| value.clone());
+        }
+        match (field.kind.as_str(), value) {
+            ("object", Value::Object(values)) => {
+                let stored_map = stored.and_then(Value::as_object);
+                let mut merged = stored_map.cloned().unwrap_or_default();
+                merged.retain(|name, _| field.properties.iter().any(|child| &child.key == name));
+                for child in &field.properties {
+                    if let Some(value) = values.get(&child.key) {
+                        let previous = stored_map.and_then(|map| map.get(&child.key));
+                        merged.insert(child.key.clone(), merge_field_value(child, previous, value));
+                    }
+                }
+                for (name, value) in values {
+                    if !field.properties.iter().any(|child| child.key == *name) {
+                        merged.insert(name.clone(), value.clone());
+                    }
+                }
+                Value::Object(merged)
+            }
+            ("array", Value::Array(values)) => {
+                let stored_items = stored.and_then(Value::as_array);
+                let Some(item) = field.items.as_deref() else {
+                    return value.clone();
+                };
+                Value::Array(
+                    values
+                        .iter()
+                        .enumerate()
+                        .map(|(index, value)| merge_field_value(item, stored_items.and_then(|items| items.get(index)), value))
+                        .collect(),
+                )
+            }
+            _ => value.clone(),
+        }
+    }
+
     let mut merged = stored.cloned().unwrap_or_default();
     merged.retain(|name, _| schema.iter().any(|field| &field.key == name));
     for (name, value) in values {
-        let Some(field) = schema.iter().find(|field| &field.key == name) else {
+        if let Some(field) = schema.iter().find(|field| &field.key == name) {
+            let previous = merged.get(name);
+            merged.insert(name.clone(), merge_field_value(field, previous, value));
+        } else {
+            // 保留调用方传入的未知键，让 validate_config_values 明确拒绝它。
             merged.insert(name.clone(), value.clone());
-            continue;
-        };
-        if field.secret && value.as_str() == Some(SECRET_MASK) {
-            continue;
         }
-        if field.kind == "object"
-            && let Value::Object(incoming_obj) = value
-        {
-            let stored_obj = merged.get(name).and_then(Value::as_object);
-            let nested = merge_config_values(&field.properties, stored_obj, incoming_obj);
-            merged.insert(name.clone(), Value::Object(nested));
-            continue;
-        }
-        merged.insert(name.clone(), value.clone());
     }
     merged
 }
@@ -395,5 +425,36 @@ mod tests {
         );
         assert!(validate_config_values(&schema, json!({ "nope": 1 }).as_object().unwrap()).is_err());
         assert!(validate_config_values(&schema, json!({ "minutes": 0 }).as_object().unwrap()).is_err());
+    }
+
+    #[test]
+    fn saving_nested_masked_secrets_keeps_the_stored_values() {
+        let schema = parse_extension_config_schema(Some(&json!({
+            "nested": {
+                "type": "object",
+                "properties": {
+                    "host": { "type": "string" },
+                    "key": { "type": "string", "secret": true },
+                }
+            },
+            "keys": {
+                "type": "array",
+                "items": { "type": "string", "secret": true },
+            },
+        })))
+        .unwrap();
+        let stored = json!({
+            "nested": { "host": "old.example", "key": "nested-secret" },
+            "keys": ["first-secret", "second-secret"],
+        });
+        let values = json!({
+            "nested": { "host": "new.example", "key": SECRET_MASK },
+            "keys": [SECRET_MASK, "new-second-secret"],
+        });
+        let merged = merge_config_values(&schema, stored.as_object(), values.as_object().unwrap());
+        assert_eq!(Value::Object(merged), json!({
+            "nested": { "host": "new.example", "key": "nested-secret" },
+            "keys": ["first-secret", "new-second-secret"],
+        }));
     }
 }

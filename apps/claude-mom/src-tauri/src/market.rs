@@ -67,6 +67,15 @@ impl MarketEntry {
             && self.commit.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
     }
 
+    fn matches_trusted_source(&self, trusted: &Self) -> bool {
+        self.id == trusted.id
+            && self.source == trusted.source
+            && self.version == trusted.version
+            && self.repo == trusted.repo
+            && self.path == trusted.path
+            && self.commit == trusted.commit
+    }
+
     /// 仓库里一个文件的下载地址：先 GitHub，再 jsDelivr。
     fn file_urls(&self, file: &str) -> [String; 2] {
         let relative = if self.path.is_empty() { file.to_string() } else { format!("{}/{file}", self.path) };
@@ -153,6 +162,12 @@ async fn download(entry: &MarketEntry, to: &Path) -> Result<()> {
 
 /// 下载并安装（同 id 的直接换成这一版）。下载到临时文件夹，装完删掉。
 pub async fn install(entry: &MarketEntry) -> Result<Imported> {
+    let trusted = fetch()
+        .await
+        .context("安装前无法读取可信扩展市场")?
+        .into_iter()
+        .find(|candidate| entry.matches_trusted_source(candidate));
+    ensure!(trusted.is_some(), "扩展市场条目已过期或来源不受信任，请刷新市场后重试");
     let staging = std::env::temp_dir().join(format!("claude-mom-ext-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&staging)?;
     let result = async {

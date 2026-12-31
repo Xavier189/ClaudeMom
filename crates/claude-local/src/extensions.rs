@@ -553,10 +553,17 @@ fn import_in(root: &Path, source: &Path) -> Result<Imported> {
             Ok(Package::Codexpp(old)) => Some(old.version),
             Err(_) => None,
         };
+        let previous = user.join(format!(".previous-{}-{}", manifest.id, uuid::Uuid::new_v4()));
         if fs::symlink_metadata(&target).is_ok() {
-            fs::remove_dir_all(&target).context("替换旧版本失败")?;
+            fs::rename(&target, &previous).context("暂存旧扩展失败")?;
         }
-        fs::rename(&package, &target).context("安装扩展失败")?;
+        if let Err(error) = fs::rename(&package, &target) {
+            if previous.exists() {
+                let _ = fs::rename(&previous, &target);
+            }
+            return Err(error).context("安装扩展失败");
+        }
+        let _ = fs::remove_dir_all(&previous);
         Ok(Imported { manifest, replaced, format, backend: backend.is_some() })
     })();
     let _ = fs::remove_dir_all(&staging);

@@ -17,6 +17,7 @@ function httpReq(port, pathname, { method = "GET", body, headers = {} } = {}) {
       method,
       headers: {
         ...(raw ? { "content-type": "application/json", "content-length": raw.length } : {}),
+        authorization: "Bearer bridge-test-token",
         ...headers,
       },
     }, (res) => {
@@ -43,7 +44,7 @@ function openSse(port, pathname, headers = {}) {
   let buf = "";
   let req;
   const ready = new Promise((resolve, reject) => {
-    req = http.request({ hostname: "127.0.0.1", port, path: pathname, method: "GET", headers }, (res) => {
+    req = http.request({ hostname: "127.0.0.1", port, path: pathname, method: "GET", headers: { authorization: "Bearer bridge-test-token", ...headers } }, (res) => {
       resolve(res.statusCode);
       res.on("data", (chunk) => {
         buf += chunk.toString("utf8").replace(/\r\n?/g, "\n");
@@ -92,8 +93,18 @@ function openSse(port, pathname, headers = {}) {
   };
 }
 
+test("LAN remote control refuses a plaintext mobile server", async () => {
+  const bridge = createRemoteBridge({ localToken: "bridge-test-token" });
+  await assert.rejects(
+    bridge.startMobileServer({ port: 0, host: "0.0.0.0" }),
+    /requires HTTPS certificate and key/,
+  );
+  await bridge.close();
+});
+
 test("Desktop bridge + CCR v2 + Mobile Web/PWA full bidirectional flow with permission approval", async () => {
   const bridge = createRemoteBridge({
+    localToken: "bridge-test-token",
     apiBaseUrl: "https://api.anthropic.com",
     pollTimeoutMs: 250,
     keepaliveMs: 60_000,
@@ -145,10 +156,20 @@ test("Desktop bridge + CCR v2 + Mobile Web/PWA full bidirectional flow with perm
     assert.match(envId, /^env_[0-9a-f]+$/);
     assert.ok(reg.json.environment_secret);
 
+    const unauthorizedPoll = await httpReq(bridgePort, `/v1/environments/${envId}/work/poll`, {
+      headers: { authorization: "" },
+    });
+    assert.equal(unauthorizedPoll.status, 401);
+
     // 没有任务时 work/poll 超时回 200 + null（Desktop J5 强校验 status===200，CLI 同样识别 !data）
     const emptyPoll = await httpReq(bridgePort, `/v1/environments/${envId}/work/poll`);
     assert.equal(emptyPoll.status, 200);
     assert.equal(emptyPoll.json, null);
+
+    const unauthorizedWatch = await httpReq(bridgePort, "/v1/code/sessions/watch", {
+      headers: { authorization: "" },
+    });
+    assert.equal(unauthorizedWatch.status, 401);
 
     // Desktop 拉取 resume_token、环境列表与 /v1/code/sessions/watch SSE
     const tokenRes = await httpReq(bridgePort, "/v1/code/sessions?limit=1&include_trigger_sessions=true");
@@ -313,6 +334,7 @@ test("POST /v1/code/sessions returns cse_ id, model/mode/title controls, persist
     { id: "model-beta", name: "Beta Fast" },
   ];
   const makeInstance = () => createRemoteBridge({
+    localToken: "bridge-test-token",
     apiBaseUrl: "https://api.anthropic.com",
     pollTimeoutMs: 120,
     keepaliveMs: 5000,
@@ -503,7 +525,7 @@ test("rewriteSystemModelHint and concurrent multi-session cliSessionId auto-bind
   );
 
   // 2. 两个远程会话并发运行、切换不同模型时，首条请求自动绑定各自的 cliSessionId，后续互不串模型
-  const bridge = createRemoteBridge({ pollTimeoutMs: 120, keepaliveMs: 5000 });
+  const bridge = createRemoteBridge({ localToken: "bridge-test-token", pollTimeoutMs: 120, keepaliveMs: 5000 });
   const sA = bridge.createSession({ title: "Session A", model: "model-alpha" });
   const sB = bridge.createSession({ title: "Session B", model: "model-beta" });
   bridge.sendSetModel(sA, "model-alpha");
@@ -534,7 +556,7 @@ test("rewriteSystemModelHint and concurrent multi-session cliSessionId auto-bind
 });
 
 test("mobile HTTP rejects malformed cookies cleanly, blocks offline target environments, and serves favicon", async () => {
-  const bridge = createRemoteBridge({ pollTimeoutMs: 120, keepaliveMs: 5000 });
+  const bridge = createRemoteBridge({ localToken: "bridge-test-token", pollTimeoutMs: 120, keepaliveMs: 5000 });
   const { port: mobilePort } = await bridge.startMobileServer({ port: 0, host: "127.0.0.1" });
   const bridgeServer = http.createServer((req, res) => {
     const url = new URL(req.url, "http://127.0.0.1");
@@ -583,7 +605,7 @@ test("mobile HTTP rejects malformed cookies cleanly, blocks offline target envir
 });
 
 test("desktop_rc_refusal resets running status to idle, appends deduplicated error note, and mobile header constrains overflow", async () => {
-  const bridge = createRemoteBridge({ pollTimeoutMs: 120, keepaliveMs: 5000 });
+  const bridge = createRemoteBridge({ localToken: "bridge-test-token", pollTimeoutMs: 120, keepaliveMs: 5000 });
   const { port: mobilePort } = await bridge.startMobileServer({ port: 0, host: "127.0.0.1" });
   const bridgeServer = http.createServer((req, res) => {
     const url = new URL(req.url, "http://127.0.0.1");
@@ -646,5 +668,34 @@ test("desktop_rc_refusal resets running status to idle, appends deduplicated err
   } finally {
     await bridge.close();
     await new Promise((r) => bridgeServer.close(r));
+  }
+});
+
+test("Remote Bridge enforces max_sessions for new sessions", async () => {
+  const bridge = createRemoteBridge({ localToken: "bridge-test-token", pollTimeoutMs: 80, keepaliveMs: 5000 });
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1");
+    if (!bridge.handleBridgeApi(req, res, url, "https://api.anthropic.com")) res.writeHead(404).end();
+  });
+  const port = await new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve(server.address().port)));
+  try {
+    const reg = await httpReq(port, "/v1/environments/bridge", {
+      method: "POST",
+      body: { directory: "/tmp/limited", max_sessions: 1 },
+    });
+    const envId = reg.json.environment_id;
+    const first = await httpReq(port, "/v1/code/sessions", {
+      method: "POST",
+      body: { environment_id: envId, title: "first" },
+    });
+    assert.equal(first.status, 200);
+    const second = await httpReq(port, "/v1/code/sessions", {
+      method: "POST",
+      body: { environment_id: envId, title: "second" },
+    });
+    assert.equal(second.status, 429);
+  } finally {
+    await bridge.close();
+    await new Promise((resolve) => server.close(resolve));
   }
 });
