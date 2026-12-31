@@ -485,6 +485,7 @@ function findTopLevelJsonStringFieldSpan(text, fieldName) {
   return null;
 }
 
+
 // 只认 `头名: key=value; key=value;` 独占一行的计费归因格式，以头名开头的普通说明文字不算。
 const BILLING_LINE_RE =
   /^x-anthropic-billing-(?:header|hdr):[ \t]*\w+=[^;\r\n]*(?:;[ \t]*\w+=[^;\r\n]*)*;?[ \t]*(?:[\r\n]+|$)/i;

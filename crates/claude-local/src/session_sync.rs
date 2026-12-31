@@ -336,11 +336,13 @@ fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
 fn transcript_ids(meta: &Value) -> Vec<String> {
     let mut ids = Vec::new();
     if let Some(id) = meta.get("cliSessionId").and_then(Value::as_str) {
-        ids.push(id.to_string());
+        if safe_transcript_id(id) {
+            ids.push(id.to_string());
+        }
     }
     if let Some(list) = meta.get("priorCliSessionIds").and_then(Value::as_array) {
         for id in list.iter().filter_map(Value::as_str) {
-            if !ids.iter().any(|known| known == id) {
+            if safe_transcript_id(id) && !ids.iter().any(|known| known == id) {
                 ids.push(id.to_string());
             }
         }
@@ -348,11 +350,24 @@ fn transcript_ids(meta: &Value) -> Vec<String> {
     ids
 }
 
+fn safe_transcript_id(id: &str) -> bool {
+    !id.is_empty()
+        && id != "."
+        && id != ".."
+        && !id.contains('/')
+        && !id.contains('\\')
+        && !id.contains('\0')
+}
+
 fn find_transcript(configs: &[PathBuf], escaped: &str, id: &str) -> Option<PathBuf> {
+    if !safe_transcript_id(id) {
+        return None;
+    }
     configs
         .iter()
         .map(|config| config.join("projects").join(escaped).join(format!("{id}.jsonl")))
-        .find(|path| path.is_file())
+        .filter(|path| path.is_file())
+        .max_by_key(|path| fs::metadata(path).and_then(|meta| meta.modified()).ok())
 }
 
 /// 把某条会话的 transcript 从源侧候选目录补到目标侧第一个 config 目录。

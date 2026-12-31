@@ -161,6 +161,23 @@ test("artifact CRUD, path traversal blocking in publishVersion, and /api/frame/*
   assert.equal(missing.status, 404);
 });
 
+test("publishVersion enforces version and request-body limits before committing state", async () => {
+  const root = makeTempDir();
+  const svc = createArtifactService({ artifactRoot: path.join(root, "artifacts") });
+  const { id } = svc.artifacts.createArtifact("docs", "Quota test");
+
+  for (let i = 0; i < 255; i += 1) svc.artifacts.publishVersion(id, []);
+  assert.throws(() => svc.artifacts.publishVersion(id, []), /version limit/);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(root, "artifacts", id, "artifact.json"), "utf8")).versions.length, 256);
+
+  const { res, done } = mockRes();
+  const request = mockReq("POST", "/api/frame/telemetry", { body: Buffer.alloc(32 * 1024 * 1024 + 1) });
+  assert.equal(svc.handleFrameApi("POST", new URL("https://claude.ai/api/frame/telemetry"), request, res), true);
+  const result = await done;
+  assert.equal(result.status, 413);
+  assert.match(result.text, /request body too large/);
+});
+
 test("createFrameAssets loads runtime, manifest fallback, type app, and shell directly from app.asar", async () => {
   const root = makeTempDir();
   const resourcesDir = path.join(root, "resources");
@@ -1152,4 +1169,132 @@ test("Artifacts #3941: viewer routing (vanity, trailing slash, typed routes, Bas
   ]);
   assert.equal(rawZip.includes(Buffer.from("evil.txt")), false);
   assert.equal(rawZip.includes(Buffer.from("project/readme.md")), true);
+});
+
+test("Artifacts viewer path matching, fallback shell, unpacked frameAssets, and ZIP/file/HTML download (#3941)", async () => {
+  const root = makeTempDir("artifacts-3941-");
+  const unpackedResources = path.join(root, "resources");
+  const frameDir = path.join(unpackedResources, "frame");
+  fs.mkdirSync(path.join(frameDir, "types", "design"), { recursive: true });
+  fs.mkdirSync(path.join(frameDir, "shell"), { recursive: true });
+  fs.mkdirSync(path.join(frameDir, "runtime", "_runtime"), { recursive: true });
+  fs.writeFileSync(path.join(frameDir, "types", "design.artifact.json"), JSON.stringify({ key: "design", contract: "0.2.47", capabilities: { downloads: {} } }));
+  fs.writeFileSync(path.join(frameDir, "types", "design", "index.html"), "<!doctype html><div>unpacked-design</div>");
+  fs.writeFileSync(path.join(frameDir, "shell", "frame-shell.html"), '<!doctype html><html><body><div id="frame-slot"></div></body></html>');
+  fs.writeFileSync(path.join(frameDir, "runtime", "_runtime", "manifest.abcdef0123456789.json"), JSON.stringify({ runtime: "ok" }));
+
+  // 解包目录 resources/frame/（无 app.asar）也能被 createFrameAssets 读取
+  const unpackedFrameAssets = createFrameAssets(unpackedResources);
+  assert.ok(unpackedFrameAssets);
+  assert.equal(unpackedFrameAssets.readTypeFile("design", "index.html").body.toString("utf8"), "<!doctype html><div>unpacked-design</div>");
+  assert.equal(unpackedFrameAssets.readRuntimeManifest().name, "manifest.abcdef0123456789.json");
+
+  const svc = createArtifactService({
+    artifactRoot: path.join(root, "store"),
+    frameAssets: unpackedFrameAssets,
+    origin: "https://claude.ai",
+  });
+  const { id } = svc.artifacts.createArtifact("design", "中文设计稿");
+  svc.artifacts.publishVersion(id, [
+    { path: "project/canvas.json", content: JSON.stringify({ title: "中文设计稿", order: ["Artboard-1.dc.html"] }) },
+    { path: "project/Artboard-1.dc.html", content: "<!doctype html><section>Hello Design</section>" },
+  ]);
+
+  // 路径提取支持标准、末尾斜杠、vanity 前缀与类型路由
+  assert.equal(extractViewerArtifactId(`/code/artifact/${id}`), id);
+  assert.equal(extractViewerArtifactId(`/code/artifact/${id}/`), id);
+  assert.equal(extractViewerArtifactId(`/code/artifact/my-hero-${id}`), id);
+  assert.equal(extractViewerArtifactId(`/artifact/${frameShortId(id)}`), frameShortId(id));
+  assert.equal(svc.isViewerPath(`/code/artifact/${id}`), true);
+  assert.equal(svc.isViewerPath(`/code/artifact/my-hero-${id}/`), true);
+  assert.equal(svc.isViewerPath(`/slides/${id}`), true);
+  assert.equal(svc.isViewerPath("/docs/getting-started"), false);
+
+  // frameDocument 默认带 downloads 能力与 download_url
+  const doc = svc.artifacts.frameDocument(id);
+  assert.ok(doc.capabilities?.downloads);
+  assert.equal(doc.download_url, `https://claude.ai/__claude_local/artifacts/${id}/download`);
+
+  // 无 ?product=viewer 且非 iframe 的顶层请求 /code/artifact/<uuid> 也能直接返回查看器外壳
+  {
+    const { res, done } = mockRes();
+    const handled = svc.serveViewerShell(
+      mockReq("GET", `/code/artifact/my-hero-${id}/?surface=code`, { headers: { "sec-fetch-dest": "document" } }),
+      res,
+      new URL(`https://claude.ai/code/artifact/my-hero-${id}/?surface=code`),
+    );
+    assert.equal(handled, true);
+    const out = await done;
+    assert.equal(out.status, 200);
+    assert.match(out.text, new RegExp(`data-frame-uuid="${id}"`));
+    assert.match(out.text, new RegExp(`data-frame-uchost="${id}\\.claudeusercontent\\.com"`));
+  }
+
+  // ZIP 下载、单文件下载、HTML 下载与路径穿越拦截
+  const localDownload = async (query = "") => {
+    const { res, done } = mockRes();
+    const handled = svc.handleLocalApi(
+      "GET",
+      new URL(`https://claude.ai/__claude_local/artifacts/${id}/download${query}`),
+      mockReq("GET", `/__claude_local/artifacts/${id}/download${query}`),
+      res,
+    );
+    assert.equal(handled, true);
+    return done;
+  };
+
+  const zipRes = await localDownload();
+  assert.equal(zipRes.status, 200);
+  assert.equal(zipRes.headers["content-type"], "application/zip");
+  assert.equal(zipRes.headers["x-content-type-options"], "nosniff");
+  assert.match(zipRes.headers["content-disposition"], /^attachment; filename="/);
+  assert.match(zipRes.headers["content-disposition"], /filename\*=UTF-8''/);
+  assert.equal(zipRes.body.readUInt32LE(0), 0x04034b50, "ZIP local file header");
+  assert.ok(zipRes.body.includes(Buffer.from("project/canvas.json")));
+  assert.ok(zipRes.body.includes(Buffer.from("Hello Design")));
+
+  const singleFile = await localDownload("?path=project/Artboard-1.dc.html");
+  assert.equal(singleFile.status, 200);
+  assert.match(singleFile.headers["content-disposition"], /Artboard-1\.dc\.html/);
+  assert.match(singleFile.text, /Hello Design/);
+
+  const htmlExport = await localDownload("?format=html");
+  assert.equal(htmlExport.status, 200);
+  assert.match(htmlExport.headers["content-disposition"], /\.html/);
+  assert.match(htmlExport.text, /Hello Design/);
+
+  const traversal = await localDownload("?path=../desktop.json");
+  assert.equal(traversal.status, 400);
+
+  // /api/frame/<id>/download 同样提供本地下载
+  {
+    const { res, done } = mockRes();
+    const handled = svc.handleFrameApi(
+      "GET",
+      new URL(`https://claude.ai/api/frame/${id}/download`),
+      mockReq("GET", `/api/frame/${id}/download`),
+      res,
+    );
+    assert.equal(handled, true);
+    const out = await done;
+    assert.equal(out.status, 200);
+    assert.equal(out.headers["content-type"], "application/zip");
+  }
+
+  // 本机缺少 frame-shell.html 时回退到自包含本地预览与下载页（而非 503 纯文本）
+  const bareSvc = createArtifactService({ artifactRoot: path.join(root, "store"), origin: "https://claude.ai" });
+  {
+    const { res, done } = mockRes();
+    bareSvc.serveViewerShell(
+      mockReq("GET", `/code/artifact/${id}`),
+      res,
+      new URL(`https://claude.ai/code/artifact/${id}`),
+    );
+    const out = await done;
+    assert.equal(out.status, 200);
+    assert.match(out.text, /下载全部文件/);
+    assert.match(out.text, new RegExp(`/__claude_local/artifacts/${id}/download`));
+  }
+
+  unpackedFrameAssets.close();
 });

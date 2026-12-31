@@ -83,9 +83,13 @@ pub struct WindowsProcessInfo {
 /// 本进程所在的 Windows 会话。
 #[cfg(windows)]
 pub fn current_session_id() -> Option<u32> {
+    session_for(std::process::id())
+}
+
+pub(crate) fn session_for(pid: u32) -> Option<u32> {
     let mut session = 0u32;
     // SAFETY: 输出参数指向栈上的 u32；ProcessIdToSessionId 见文件下方的 kernel32 声明。
-    unsafe { ProcessIdToSessionId(std::process::id(), &mut session) }
+    unsafe { ProcessIdToSessionId(pid, &mut session) }
         .as_bool()
         .then_some(session)
 }
@@ -454,7 +458,7 @@ fn read_process_memory_bytes(
 
 
 #[cfg(windows)]
-fn query_process_image_path(process_id: u32) -> Option<PathBuf> {
+pub(crate) fn query_process_image_path(process_id: u32) -> Option<PathBuf> {
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process_id).ok()? };
     if handle.is_invalid() {
         return None;
@@ -480,6 +484,19 @@ fn process_image_path_from_handle(handle: HANDLE) -> Option<PathBuf> {
     Some(PathBuf::from(OsString::from_wide(&buffer[..len as usize])))
 }
 
+
+#[cfg(windows)]
+pub(crate) fn has_visible_main_window(process_id: u32) -> bool {
+    let Some(hwnd) = visible_window_for_process(process_id) else { return false };
+    // 自动接管不把辅助窗口、无标题的隐藏宿主等当作就绪的主窗口。
+    let mut class = [0u16; 64];
+    let n = unsafe { GetClassNameW(hwnd, &mut class) }.max(0) as usize;
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+    let titled = unsafe { GetWindowTextLengthW(hwnd) } > 0;
+    let name = String::from_utf16_lossy(&class[..n]);
+    name.starts_with("Chrome_WidgetWin_")
+        && process_window_score(titled, style, &name) >= ProcessWindowScore::Titled
+}
 
 #[cfg(windows)]
 fn visible_window_for_process(process_id: u32) -> Option<HWND> {

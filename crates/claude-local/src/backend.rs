@@ -17,6 +17,8 @@ use sha2::{Digest, Sha256};
 
 use crate::host::{Upstream, host};
 use crate::settings::ClaudeLocalSettings;
+#[cfg(windows)]
+mod windows_takeover;
 
 const HEALTH_PATH: &str = "/__codex_claude_local/health";
 const REMOTE_INFO_PATH: &str = "/__codex_claude_local/remote";
@@ -986,11 +988,15 @@ fn apply_real_profile(sets: &[ProfileSet], root: &Path, mode: &str) -> Result<()
             state["applied"].as_bool() == Some(true),
             "Claude 本地模式切换状态文件不一致，请检查 {SWITCH_STATE_FILE}"
         );
-        // 旧版状态文件没有 mode 字段，都是完整功能模式（1p）。
-        if state["mode"].as_str().unwrap_or("1p") == mode {
-            return Ok(());
+        if state["complete"].as_bool() == Some(false) {
+            restore_real_profile(sets, root).context("恢复未完成的 Claude profile 切换")?;
+        } else {
+            // 旧版状态文件没有 mode 字段，都是完整功能模式（1p）。
+            if state["mode"].as_str().unwrap_or("1p") == mode {
+                return Ok(());
+            }
+            restore_real_profile(sets, root)?;
         }
-        restore_real_profile(sets, root)?;
     }
     private_dir(root)?;
     let mut original = serde_json::Map::new();
@@ -1001,22 +1007,15 @@ fn apply_real_profile(sets: &[ProfileSet], root: &Path, mode: &str) -> Result<()
         }
         match fs::read(&config_path) {
             Ok(bytes) => {
-                let mut config: Value = serde_json::from_slice(&bytes)
+                let config: Value = serde_json::from_slice(&bytes)
                     .with_context(|| format!("{} 不是有效 JSON", config_path.display()))?;
                 let obj = config
-                    .as_object_mut()
+                    .as_object()
                     .context("Claude 配置必须是 JSON 对象")?;
                 original.insert(
                     key,
                     obj.get("deploymentMode").cloned().unwrap_or(Value::Null),
                 );
-                if obj.get("deploymentMode").and_then(Value::as_str) != Some(mode) {
-                    obj.insert("deploymentMode".into(), json!(mode));
-                    crate::fsutil::atomic_write(
-                        &config_path,
-                        &serde_json::to_vec_pretty(&config)?,
-                    )?;
-                }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 original.insert(key, Value::Null);
@@ -1039,22 +1038,63 @@ fn apply_real_profile(sets: &[ProfileSet], root: &Path, mode: &str) -> Result<()
             libraries.push((library, backup));
         }
     }
-    let mut moved = Vec::new();
-    for (library, backup) in libraries {
-        fs::rename(&library, &backup)
-            .with_context(|| format!("无法挪开 {}", library.display()))?;
-        moved.push(json!({
-            "target": library.to_string_lossy(),
-            "backup": backup.to_string_lossy(),
-        }));
-    }
-    let state = json!({
+    let moved: Vec<Value> = libraries
+        .iter()
+        .map(|(library, backup)| {
+            json!({
+                "target": library.to_string_lossy(),
+                "backup": backup.to_string_lossy(),
+            })
+        })
+        .collect();
+    let prepared_state = json!({
         "applied": true,
+        "complete": false,
         "mode": mode,
         "deploymentMode": Value::Object(original),
         "configLibraryBackups": Value::Array(moved),
     });
-    crate::fsutil::atomic_write(&state_path, &serde_json::to_vec_pretty(&state)?)?;
+    // 先写恢复日志，再进行任何配置或目录变更。进程崩溃时下次启动可以继续回滚。
+    crate::fsutil::atomic_write(&state_path, &serde_json::to_vec_pretty(&prepared_state)?)?;
+
+    let apply_result = (|| -> Result<()> {
+        for config_path in desktop_config_paths(sets) {
+            let bytes = match fs::read(&config_path) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let mut config: Value = serde_json::from_slice(&bytes)
+                .with_context(|| format!("{} 不是有效 JSON", config_path.display()))?;
+            let obj = config
+                .as_object_mut()
+                .context("Claude 配置必须是 JSON 对象")?;
+            if obj.get("deploymentMode").and_then(Value::as_str) != Some(mode) {
+                obj.insert("deploymentMode".into(), json!(mode));
+                crate::fsutil::atomic_write(
+                    &config_path,
+                    &serde_json::to_vec_pretty(&config)?,
+                )?;
+            }
+        }
+        for (library, backup) in &libraries {
+            fs::rename(library, backup)
+                .with_context(|| format!("无法挪开 {}", library.display()))?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = apply_result {
+        let rollback = restore_real_profile(sets, root);
+        return match rollback {
+            Ok(()) => Err(error.context("Claude profile 切换失败，已回滚")),
+            Err(rollback_error) => Err(anyhow::anyhow!(
+                "Claude profile 切换失败，回滚也失败：{error:#}; {rollback_error:#}"
+            )),
+        };
+    }
+    let mut complete_state = prepared_state;
+    complete_state["complete"] = json!(true);
+    crate::fsutil::atomic_write(&state_path, &serde_json::to_vec_pretty(&complete_state)?)?;
     Ok(())
 }
 
@@ -1298,9 +1338,30 @@ fn node_env_key() -> NodeEnvKey {
     )
 }
 
+/// 由探测输出决定最终的 Node 路径：Windows 上 nvm-windows / scoop 等 PATH 里的 `node.exe`
+/// 是转发器，会再起一个真实 node 子进程导致 `child.id()` 与 `ready.json` 的 `pid` 不一致。
+/// 探测输出的 `process.execPath` 是合法 UTF-8、绝对路径且文件存在时改用它，否则退回原候选。
+#[cfg(any(windows, test))]
+fn resolve_probed_node(candidate: PathBuf, stdout: &[u8]) -> PathBuf {
+    let Ok(text) = std::str::from_utf8(stdout) else {
+        return candidate;
+    };
+    let trimmed = text.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() {
+        return candidate;
+    }
+    let resolved = PathBuf::from(trimmed);
+    if resolved.is_absolute() && resolved.is_file() {
+        resolved
+    } else {
+        candidate
+    }
+}
+
 /// 第一个能跑本地服务的 Node（要有全局 `fetch` 和 `WebSocket`，即 Node 22+）。
 /// 逐个检查：系统里装的 Node 太旧时，退回下一个候选，而不是直接报「找不到 Node」。
 /// 探测结果按进程级环境变量 + 路径 + mtime 缓存，避免每次启动/恢复都冷起一次 node 子进程。
+/// Windows 上把转发器解析为 `process.execPath`，macOS / Linux 保持原候选不变。
 fn node_runtime() -> Option<PathBuf> {
     let env_key = node_env_key();
     {
@@ -1314,15 +1375,23 @@ fn node_runtime() -> Option<PathBuf> {
             return Some(cached_path.clone());
         }
     }
-    let found = crate::node::node_candidates().into_iter().find(|node| {
-        probe(
-            hidden_command(node).args([
+    let found = crate::node::node_candidates().into_iter().find_map(|node| {
+        let (success, stdout) = probe(
+            hidden_command(&node).args([
                 "-e",
-                "process.exit(typeof fetch==='function'&&typeof WebSocket==='function'?0:1)",
+                "if(typeof fetch==='function'&&typeof WebSocket==='function'){process.stdout.write(process.execPath)}else{process.exitCode=1}",
             ]),
             PROBE_TIMEOUT,
         )
-        .is_ok_and(|(success, _)| success)
+        .ok()?;
+        if !success {
+            return None;
+        }
+        #[cfg(windows)]
+        let node = resolve_probed_node(node, &stdout);
+        #[cfg(not(windows))]
+        let _ = stdout;
+        Some(node)
     });
     if let Some(ref path) = found {
         let mtime = fs::metadata(path).ok().and_then(|m| m.modified().ok());
@@ -4711,6 +4780,11 @@ pub fn try_takeover_unmanaged_desktop(ignored_pids: &[u32]) -> Result<TakeoverOu
         return Ok(TakeoverOutcome::Idle);
     }
 
+    #[cfg(windows)]
+    let candidate = match windows_takeover::candidate(&pids) {
+        Ok(identity) => identity,
+        Err(error) => return Ok(TakeoverOutcome::NotReady { pids, reason: format!("{error:#}") }),
+    };
     let root = root_dir();
     let source = source_app();
     if !source_supported(&source) {
@@ -4753,7 +4827,18 @@ pub fn try_takeover_unmanaged_desktop(ignored_pids: &[u32]) -> Result<TakeoverOu
         });
     }
 
-    // 所有前置条件均就绪，先优雅关闭未接管的官方实例，再经本地服务重开。
+    // Windows 的 WM_CLOSE 可以只隐藏窗口。先核对目标，再请求退出。
+    #[cfg(windows)]
+    {
+        if let Err(error) = windows_takeover::request_exit(&pids, candidate, &source) {
+            return Ok(TakeoverOutcome::NotReady { pids, reason: format!("{error:#}") });
+        }
+        let now = host().load_config()?;
+        if !now.enabled || !now.auto_takeover || config_hash(&now) != config_hash(&config) {
+            bail!("接管过程中设置发生变化，取消本次重启");
+        }
+    }
+    #[cfg(not(windows))]
     if !gracefully_close_desktop_pids(&pids, Duration::from_secs(4))? {
         bail!("原版 Claude 未在 4 秒内退出，跳过本次自动接管");
     }
@@ -7518,5 +7603,70 @@ RGvMS5OzZFvnFlekIHE6c+6QK9QtWD7P+PkIpRa1D01cb9SwsRHqGfs7o2UbaZxs\n\
         // pre-symlink-* 历史备份被收敛在最近 5 个以内
         let remaining = fs::read_dir(code_dir.join("backups")).unwrap().count();
         assert!(remaining <= 5, "expected at most 5 backup dirs, got {remaining}");
+    }
+
+    #[test]
+    fn resolve_probed_node_uses_real_exec_path_and_falls_back_on_invalid_output() {
+        let temp = tempfile::tempdir().unwrap();
+        let candidate = temp.path().join("shim-node");
+        let real_node = temp.path().join("real-node");
+        fs::write(&real_node, b"node").unwrap();
+
+        // 正常替换（无换行、LF、CRLF）。
+        let real_str = real_node.to_str().unwrap();
+        assert_eq!(
+            resolve_probed_node(candidate.clone(), real_str.as_bytes()),
+            real_node
+        );
+        assert_eq!(
+            resolve_probed_node(candidate.clone(), format!("{real_str}\n").as_bytes()),
+            real_node
+        );
+        assert_eq!(
+            resolve_probed_node(candidate.clone(), format!("{real_str}\r\n").as_bytes()),
+            real_node
+        );
+
+        // 含空格和中文的路径按 UTF-8 正常解析并替换。
+        let unicode_dir = temp.path().join("Program Files").join("测试 目录");
+        fs::create_dir_all(&unicode_dir).unwrap();
+        let unicode_node = unicode_dir.join("node.exe");
+        fs::write(&unicode_node, b"node").unwrap();
+        assert_eq!(
+            resolve_probed_node(
+                candidate.clone(),
+                format!("{}\r\n", unicode_node.to_str().unwrap()).as_bytes(),
+            ),
+            unicode_node
+        );
+
+        // 空输出或仅有换行：退回原候选。
+        assert_eq!(resolve_probed_node(candidate.clone(), b""), candidate);
+        assert_eq!(resolve_probed_node(candidate.clone(), b"\r\n"), candidate);
+
+        // 相对路径（即使相对当前目录真实存在）：退回原候选。
+        assert_eq!(
+            resolve_probed_node(candidate.clone(), b"bin/node.exe\n"),
+            candidate
+        );
+        assert_eq!(
+            resolve_probed_node(candidate.clone(), b"Cargo.toml\n"),
+            candidate
+        );
+
+        // 绝对路径但文件不存在、指向目录、或非 UTF-8：退回原候选。
+        let missing = temp.path().join("missing-node");
+        assert_eq!(
+            resolve_probed_node(candidate.clone(), missing.to_str().unwrap().as_bytes()),
+            candidate
+        );
+        assert_eq!(
+            resolve_probed_node(candidate.clone(), unicode_dir.to_str().unwrap().as_bytes()),
+            candidate
+        );
+        assert_eq!(
+            resolve_probed_node(candidate.clone(), &[0xff, 0xfe]),
+            candidate
+        );
     }
 }

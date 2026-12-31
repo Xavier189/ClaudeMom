@@ -14,6 +14,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import https from "node:https";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -30,6 +31,12 @@ const DEFAULT_POLL_TIMEOUT_MS = 6_000;
 const DEFAULT_KEEPALIVE_MS = 15_000;
 const SESSION_ID_RE = /^(?:session_|cse_)[A-Za-z0-9]{1,64}$/;
 const SAFE_ID_RE = /^[A-Za-z0-9_-]{1,256}$/;
+const MAX_WORK_QUEUE = 256;
+const MAX_WAITERS_PER_ENVIRONMENT = 128;
+const MAX_REMOTE_STREAMS = 32;
+const MAX_SESSION_EVENTS = 2_000;
+const MAX_SESSION_TIMELINE = 2_000;
+const MAX_SESSION_EVENT_BYTES = 16 * 1024 * 1024;
 
 function nowIso() {
   return new Date().toISOString();
@@ -361,6 +368,7 @@ function mobilePwaHtml() {
 export function createRemoteBridge({
   apiBaseUrl = "https://api.anthropic.com",
   accessToken = crypto.randomBytes(32).toString("hex"),
+  localToken = "",
   pollTimeoutMs = DEFAULT_POLL_TIMEOUT_MS,
   keepaliveMs = DEFAULT_KEEPALIVE_MS,
   stateFile = null,
@@ -465,6 +473,9 @@ export function createRemoteBridge({
           workerStreams: new Set(),
           mobileStreams: new Set(),
           dispatchedWorkIds: new Set(),
+          workSecrets: new Set(),
+          sessionIngressTokens: new Set(),
+          workerTokens: new Set(),
         };
         sessions.set(sid, loaded);
         if (loaded.cliSessionId) bindCliSession(loaded, loaded.cliSessionId);
@@ -506,6 +517,45 @@ export function createRemoteBridge({
     const cookieToken = cookies.get("claude_remote_token");
     if (cookieToken && timingSafeEquals(cookieToken, accessToken)) return true;
     return false;
+  }
+
+  function requestTokens(req) {
+    const tokens = [];
+    const auth = typeof req.headers.authorization === "string" ? req.headers.authorization : "";
+    if (auth.startsWith("Bearer ")) tokens.push(auth.slice(7).trim());
+    if (typeof req.headers["x-api-key"] === "string") tokens.push(req.headers["x-api-key"].trim());
+    for (const name of ["x-environment-secret", "x-work-secret", "x-session-ingress-token"]) {
+      if (typeof req.headers[name] === "string") tokens.push(req.headers[name].trim());
+    }
+    return tokens.filter(Boolean);
+  }
+
+  function hasAnyToken(req, candidates) {
+    return requestTokens(req).some((supplied) => candidates.some((expected) => timingSafeEquals(supplied, expected)));
+  }
+
+  function localTokenAuthorized(req) {
+    return Boolean(localToken) && hasAnyToken(req, [localToken]);
+  }
+
+  function environmentAuthorized(req, env) {
+    if (!env) return false;
+    return localTokenAuthorized(req) || hasAnyToken(req, [env.secret, ...env.workSecrets]);
+  }
+
+  function sessionAuthorized(req, session) {
+    if (!session) return localTokenAuthorized(req);
+    const env = session.environmentId ? environments.get(session.environmentId) : null;
+    return localTokenAuthorized(req) ||
+      (env && environmentAuthorized(req, env)) ||
+      hasAnyToken(req, [...session.workSecrets, ...session.sessionIngressTokens, ...session.workerTokens]);
+  }
+
+  function denyUnauthorized(res) {
+    sendJson(res, { error: { type: "authentication_error", message: "Remote bridge credential required" } }, 401, {
+      "www-authenticate": "Bearer",
+    });
+    return true;
   }
 
   function envView(env) {
@@ -559,6 +609,7 @@ export function createRemoteBridge({
   }
 
   function sessionDetail(s) {
+    trimSessionBuffers(s);
     return {
       ...sessionSummary(s),
       timeline: s.timeline,
@@ -573,10 +624,30 @@ export function createRemoteBridge({
     if (eventName) frame += `event: ${eventName}\n`;
     frame += `data: ${typeof data === "string" ? data : JSON.stringify(data)}\n\n`;
     try {
-      res.write(frame);
-      return true;
+      return res.write(frame);
     } catch {
       return false;
+    }
+  }
+
+  function trimSessionBuffers(session) {
+    const trim = (items, limit) => {
+      while (items.length > limit) items.shift();
+    };
+    trim(session.clientEvents, MAX_SESSION_EVENTS);
+    trim(session.workerEvents, MAX_SESSION_EVENTS);
+    trim(session.timeline, MAX_SESSION_TIMELINE);
+    const totalBytes = () => session.clientEvents.reduce((sum, item) => sum + JSON.stringify(item).length, 0) +
+      session.workerEvents.reduce((sum, item) => sum + JSON.stringify(item).length, 0) +
+      session.timeline.reduce((sum, item) => sum + JSON.stringify(item).length, 0);
+    while (totalBytes() > MAX_SESSION_EVENT_BYTES && (session.workerEvents.length || session.clientEvents.length || session.timeline.length)) {
+      if (session.workerEvents.length) session.workerEvents.shift();
+      else if (session.clientEvents.length) session.clientEvents.shift();
+      else session.timeline.shift();
+    }
+    while (session.pendingPermissions.size > 256) {
+      const oldest = session.pendingPermissions.keys().next().value;
+      session.pendingPermissions.delete(oldest);
     }
   }
 
@@ -671,6 +742,7 @@ export function createRemoteBridge({
       lastSeenAt: now,
       workQueue: [],
       waiters: new Set(),
+      workSecrets: new Set(),
     };
     environments.set(envId, env);
     log(`remote-bridge env registered id=${envId} dir=${env.directory || "(none)"}`);
@@ -694,6 +766,12 @@ export function createRemoteBridge({
       if (env.directory === dir) return env;
     }
     return null;
+  }
+
+  function sessionLimitReached(env) {
+    if (!env || !Number.isFinite(env.maxSessions)) return false;
+    const active = [...sessions.values()].filter((session) => session.environmentId === env.id && session.status !== "archived").length;
+    return active >= Math.max(0, Math.floor(env.maxSessions));
   }
 
   function createSession({ id, title = "Remote session", environmentId = null, directory = "", model = "", permissionMode = "default", tags = [] } = {}) {
@@ -732,6 +810,9 @@ export function createRemoteBridge({
       workerStreams: new Set(),
       mobileStreams: new Set(),
       dispatchedWorkIds: new Set(),
+      workSecrets: new Set(),
+      sessionIngressTokens: new Set(),
+      workerTokens: new Set(),
     };
     sessions.set(sessionId, session);
     notifyWatchers("added", session);
@@ -772,6 +853,7 @@ export function createRemoteBridge({
   function enqueueWork(envId, session, overrideBaseUrl = apiBaseUrl) {
     const env = environments.get(envId);
     if (!env) return null;
+    if (env.waiters.size === 0 && env.workQueue.length >= MAX_WORK_QUEUE) return null;
     const workId = `work_${randomHex(10)}`;
     const token = mintLocalJwt(session.id);
     const work = {
@@ -784,6 +866,9 @@ export function createRemoteBridge({
       }),
       createdAt: nowIso(),
     };
+    env.workSecrets.add(work.secret);
+    session.workSecrets.add(work.secret);
+    session.sessionIngressTokens.add(token);
     session.dispatchedWorkIds.add(workId);
     while (session.dispatchedWorkIds.size > MAX_DISPATCHED_WORK_IDS) {
       const oldest = session.dispatchedWorkIds.values().next().value;
@@ -812,9 +897,7 @@ export function createRemoteBridge({
       created_at: nowIso(),
     };
     session.clientEvents.push(envelope);
-    if (session.clientEvents.length > MAX_CLIENT_EVENTS) {
-      session.clientEvents.splice(0, session.clientEvents.length - MAX_CLIENT_EVENTS);
-    }
+    trimSessionBuffers(session);
     session.updatedAt = envelope.created_at;
     for (const res of [...session.workerStreams]) {
       if (!writeSse(res, "client_event", envelope, seq)) {
@@ -1033,6 +1116,7 @@ export function createRemoteBridge({
       }
       trimTimeline(session);
     }
+    trimSessionBuffers(session);
     session.updatedAt = nowIso();
     if (hasNonDelta) notifyMobile(session);
     else scheduleMobileNotify(session);
@@ -1059,6 +1143,7 @@ export function createRemoteBridge({
     const envDelete = p.match(/^\/v1\/environments\/bridge\/([A-Za-z0-9_-]{1,256})$/);
     if (envDelete && method === "DELETE") {
       const env = environments.get(envDelete[1]);
+      if (env && !environmentAuthorized(req, env)) return denyUnauthorized(res);
       if (env) {
         env.online = false;
         for (const waiter of env.waiters) waiter(null);
@@ -1073,6 +1158,7 @@ export function createRemoteBridge({
     if (envOffline && method === "POST") {
       withBody(req, res, () => {
         const env = environments.get(envOffline[1]);
+        if (env && !environmentAuthorized(req, env)) return denyUnauthorized(res);
         if (env) {
           env.online = false;
           for (const waiter of env.waiters) waiter(null);
@@ -1090,10 +1176,15 @@ export function createRemoteBridge({
         sendJson(res, { error: { type: "not_found_error", message: "environment not found" } }, 404);
         return true;
       }
+      if (!environmentAuthorized(req, env)) return denyUnauthorized(res);
       env.online = true;
       env.lastSeenAt = nowIso();
       if (env.workQueue.length > 0) {
         sendJson(res, env.workQueue.shift());
+        return true;
+      }
+      if (env.waiters.size >= MAX_WAITERS_PER_ENVIRONMENT) {
+        sendJson(res, { error: { type: "rate_limit_error", message: "too many environment pollers" } }, 429);
         return true;
       }
       let settled = false;
@@ -1127,6 +1218,7 @@ export function createRemoteBridge({
     if (envWorkAction && method === "POST") {
       withBody(req, res, () => {
         const env = environments.get(envWorkAction[1]);
+        if (env && !environmentAuthorized(req, env)) return denyUnauthorized(res);
         if (env) env.lastSeenAt = nowIso();
         sendJson(res, { ok: true });
       });
@@ -1138,6 +1230,7 @@ export function createRemoteBridge({
       withBody(req, res, (raw) => {
         const body = parseJson(raw);
         const env = environments.get(envReconnect[1]);
+        if (env && !environmentAuthorized(req, env)) return denyUnauthorized(res);
         if (env && typeof body.session_id === "string") {
           const s = createSession({ id: body.session_id, environmentId: env.id });
           enqueueWork(env.id, s, effectiveApiBase);
@@ -1149,6 +1242,7 @@ export function createRemoteBridge({
 
     // 1.5 Desktop 环境列表与清理：GET /v1/environment_providers/private/organizations/:org/environments
     if (method === "GET" && /^\/v1\/environment_providers\/private\/organizations\/[^/]+\/environments$/.test(p)) {
+      if (!localTokenAuthorized(req)) return denyUnauthorized(res);
       const list = [...environments.values()].map((env) => ({
         environment_id: env.id,
         id: env.id,
@@ -1166,6 +1260,8 @@ export function createRemoteBridge({
     // 2. 会话监听（SSE）、列表（含 resume_token）与创建：/v1/code/sessions*
     const wantsSse = typeof req.headers.accept === "string" && req.headers.accept.includes("text/event-stream");
     if (method === "GET" && (p === "/v1/code/sessions/watch" || (p === "/v1/code/sessions" && wantsSse))) {
+      if (!localTokenAuthorized(req)) return denyUnauthorized(res);
+      if (watchStreams.size >= MAX_REMOTE_STREAMS) return sendJson(res, { error: "too many watch streams" }, 429), true;
       res.writeHead(200, {
         "content-type": "text/event-stream",
         "cache-control": "no-store",
@@ -1187,6 +1283,7 @@ export function createRemoteBridge({
     }
 
     if (method === "GET" && (p === "/v1/code/sessions" || p === "/v1/sessions") && !url.searchParams.get("chat_project_id")) {
+      if (!localTokenAuthorized(req)) return denyUnauthorized(res);
       const limit = Math.min(Math.max(Number(url.searchParams.get("limit")) || 50, 1), 200);
       const list = [...sessions.values()]
         .sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)))
@@ -1209,6 +1306,12 @@ export function createRemoteBridge({
         const isCodeSessions = p === "/v1/code/sessions";
         const cwd = body.config?.cwd || body.session_context?.cwd || body.cwd || "";
         const model = body.config?.model || body.model || "";
+        const requestedEnv = typeof body.environment_id === "string" ? environments.get(body.environment_id) : null;
+        if (!localTokenAuthorized(req) && !environmentAuthorized(req, requestedEnv)) return denyUnauthorized(res);
+        const targetEnv = requestedEnv || matchEnvByDirectory(typeof cwd === "string" ? cwd : "");
+        if (sessionLimitReached(targetEnv)) {
+          return sendJson(res, { error: { type: "rate_limit_error", message: "environment session limit reached" } }, 429);
+        }
         const s = createSession({
           title: body.title || "Remote session",
           environmentId: body.environment_id || null,
@@ -1232,6 +1335,7 @@ export function createRemoteBridge({
     const rawSessionId = sessMatch[1];
     const sessionId = canonicalSessionId(rawSessionId);
     const sub = sessMatch[2] || "";
+    if (!sessionAuthorized(req, findSession(sessionId))) return denyUnauthorized(res);
 
     // GET 会话详情（兼容 session_* 与 cse_* 两种前缀；不存在返回 404）
     if (method === "GET" && sub === "") {
@@ -1294,8 +1398,10 @@ export function createRemoteBridge({
         }
         s.workerEpoch += 1;
         s.updatedAt = nowIso();
+        const workerJwt = mintLocalJwt(rawSessionId, 3600);
+        s.workerTokens.add(workerJwt);
         sendJson(res, {
-          worker_jwt: mintLocalJwt(rawSessionId, 3600),
+          worker_jwt: workerJwt,
           expires_in: 3600,
           api_base_url: effectiveApiBase,
           worker_epoch: s.workerEpoch,
@@ -1390,6 +1496,7 @@ export function createRemoteBridge({
     // CCR v2 worker SSE 流：向 Desktop / CLI 推送手机指令与权限决定
     if (method === "GET" && (sub === "worker/events/stream" || sub === "events/stream")) {
       const s = sessions.get(sessionId) || createSession({ id: sessionId });
+      if (s.workerStreams.size >= MAX_REMOTE_STREAMS) return sendJson(res, { error: "too many worker streams" }, 429), true;
       const fromSeq = Math.max(
         Number.parseInt(url.searchParams.get("from_sequence_num") || "", 10) || 0,
         Number.parseInt(String(req.headers["last-event-id"] || ""), 10) || 0,
@@ -1495,8 +1602,9 @@ export function createRemoteBridge({
         if (!consumePairCode(body.code || body.token)) {
           return sendJson(res, { error: "invalid_or_expired_code" }, 403);
         }
+        const secureCookie = mobileSecure ? "; Secure" : "";
         sendJson(res, { ok: true }, 200, {
-          "set-cookie": `claude_remote_token=${encodeURIComponent(accessToken)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000`,
+          "set-cookie": `claude_remote_token=${encodeURIComponent(accessToken)}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000${secureCookie}`,
         });
       });
       return;
@@ -1539,6 +1647,10 @@ export function createRemoteBridge({
         }
         if (!envId) {
           return sendJson(res, { error: "no_online_environment" }, 409);
+        }
+        const targetEnv = environments.get(envId);
+        if (sessionLimitReached(targetEnv)) {
+          return sendJson(res, { error: "environment_session_limit" }, 429);
         }
         const model = typeof body.model === "string" ? body.model.trim() : "";
         const permissionMode = ["default", "acceptEdits", "plan"].includes(body.permissionMode)
@@ -1585,6 +1697,7 @@ export function createRemoteBridge({
     if (stream && method === "GET") {
       const s = findSession(stream[1]);
       if (!s) return sendJson(res, { error: "not_found" }, 404);
+      if (s.mobileStreams.size >= MAX_REMOTE_STREAMS) return sendJson(res, { error: "too many mobile streams" }, 429);
       res.writeHead(200, {
         "content-type": "text/event-stream; charset=utf-8",
         "cache-control": "no-store",
@@ -1694,17 +1807,31 @@ export function createRemoteBridge({
   let mobileServer = null;
   let mobilePort = null;
   let mobileHost = "127.0.0.1";
+  let mobileSecure = false;
 
-  function startMobileServer({ port = 0, host = "127.0.0.1" } = {}) {
+  function startMobileServer({ port = 0, host = "127.0.0.1", tlsCertPath = "", tlsKeyPath = "" } = {}) {
     if (mobileServer) return Promise.resolve({ host: mobileHost, port: mobilePort });
+    const lanHost = host !== "127.0.0.1" && host !== "::1" && host !== "localhost";
+    if (lanHost && (!tlsCertPath || !tlsKeyPath)) {
+      return Promise.reject(new Error("LAN remote control requires HTTPS certificate and key"));
+    }
     mobileHost = host;
-    mobileServer = http.createServer(handleMobileHttp);
+    mobileSecure = Boolean(tlsCertPath && tlsKeyPath);
+    try {
+      mobileServer = mobileSecure
+        ? https.createServer({ cert: fs.readFileSync(tlsCertPath), key: fs.readFileSync(tlsKeyPath) }, handleMobileHttp)
+        : http.createServer(handleMobileHttp);
+    } catch (error) {
+      mobileSecure = false;
+      return Promise.reject(new Error(`remote control TLS setup failed: ${error.message}`));
+    }
     return new Promise((resolve, reject) => {
       mobileServer.once("error", reject);
       mobileServer.listen(port, host, () => {
         mobilePort = mobileServer.address().port;
-        log(`remote-bridge mobile server listening on http://${host}:${mobilePort}`);
-        resolve({ host: mobileHost, port: mobilePort });
+        const scheme = mobileSecure ? "https" : "http";
+        log(`remote-bridge mobile server listening on ${scheme}://${host}:${mobilePort}`);
+        resolve({ host: mobileHost, port: mobilePort, secure: mobileSecure });
       });
     });
   }
@@ -1716,7 +1843,8 @@ export function createRemoteBridge({
     return {
       host: mobileHost,
       port: mobilePort,
-      url: `http://${connectHost}:${mobilePort}/#pair=${code}`,
+      secure: mobileSecure,
+      url: `${mobileSecure ? "https" : "http"}://${connectHost}:${mobilePort}/#pair=${code}`,
       pairCode: code,
       environments: [...environments.values()].map(envView),
       sessions: [...sessions.values()].map(sessionSummary),
@@ -1743,6 +1871,7 @@ export function createRemoteBridge({
       const srv = mobileServer;
       mobileServer = null;
       mobilePort = null;
+      mobileSecure = false;
       return new Promise((resolve) => srv.close(() => resolve()));
     }
     return Promise.resolve();
