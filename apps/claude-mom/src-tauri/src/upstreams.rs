@@ -76,8 +76,11 @@ impl UpstreamProfile {
                 models.push(candidate.to_string());
             }
         }
+        // 已有可选模型池时，不在池内的旧 small_model 属于失效残留（例如换密钥/拉取新列表后），
+        // 直接回退到默认模型，避免代理把无权限模型插进选择器第 2 位或误路由 Haiku 小任务。
         let small_model = Some(self.small_model.trim())
             .filter(|value| !value.is_empty())
+            .filter(|value| self.models.is_empty() || models.iter().any(|known| known == value))
             .map(str::to_string)
             .unwrap_or_else(|| model.clone());
         let window = self.context_window.filter(|window| *window > 0);
@@ -89,8 +92,11 @@ impl UpstreamProfile {
             .filter(|url| is_loopback_host(url.host_str()))
             .map(|_| load_magpie_provider_labels(&default_magpie_dir()))
             .unwrap_or_default();
+        let extra_small = (!small_model.is_empty() && !models.iter().any(|known| known == &small_model))
+            .then_some(&small_model);
         let model_names = models
             .iter()
+            .chain(extra_small)
             .map(|id| {
                 let raw = self
                     .model_names
@@ -1393,5 +1399,40 @@ mod tests {
         for status in [200, 401, 403, 500] {
             assert!(!may_try_next(status), "{status}");
         }
+    }
+
+    #[test]
+    fn to_upstream_drops_stale_small_model_outside_configured_pool() {
+        let stale = UpstreamProfile {
+            name: "Magpie".into(),
+            base_url: "https://gateway.example".into(),
+            api_key: "fixture-key".into(),
+            model: "joycode/kimi".into(),
+            small_model: "joycode/revoked-sol".into(),
+            models: vec!["joycode/kimi".into(), "group/fable".into()],
+            ..UpstreamProfile::default()
+        };
+        let upstream = stale.to_upstream();
+        assert_eq!(upstream.small_model, "joycode/kimi");
+        assert!(!upstream.models.iter().any(|id| id == "joycode/revoked-sol"));
+        assert!(!upstream.model_names.contains_key("joycode/revoked-sol"));
+
+        // 仍在池内的 small_model 正常保留
+        let valid = UpstreamProfile {
+            small_model: "group/fable".into(),
+            ..stale.clone()
+        };
+        assert_eq!(valid.to_upstream().small_model, "group/fable");
+
+        // 未声明 models 列表的手填配置仍允许单独指定 small_model，并补齐显示名
+        let manual = UpstreamProfile {
+            models: vec![],
+            model_names: BTreeMap::from([("joycode/fast".into(), "Fast Model".into())]),
+            small_model: "joycode/fast".into(),
+            ..stale
+        };
+        let manual_up = manual.to_upstream();
+        assert_eq!(manual_up.small_model, "joycode/fast");
+        assert_eq!(manual_up.model_names["joycode/fast"]["name"], "Fast Model · joycode");
     }
 }

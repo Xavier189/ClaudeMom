@@ -41,6 +41,7 @@ import {
   IMPORT_SOURCES,
   SOURCE_LABELS,
   WINDOW_PRESETS,
+  applyFetchedModels,
   canRepairDictation,
   claudeState,
   compareVersions,
@@ -59,6 +60,7 @@ import {
   profileProblem,
   reconcileStorageSelection,
   restartMessage,
+  sanitizeSmallModel,
   selectableStorageItems,
   setupSteps,
   templateLabel,
@@ -365,7 +367,8 @@ export function ClaudeMomApp() {
     if (!draft) return;
     const problem = profileProblem(draft);
     if (problem) return say(problem, "error");
-    const profile = { ...draft, models: normalizeModels(draft.models, draft.model) };
+    const models = normalizeModels(draft.models, draft.model);
+    const profile = { ...draft, models, smallModel: sanitizeSmallModel(draft.smallModel, models, draft.model) };
     const result = await bookCall("save", "claude_mom_save_profile", { profile, activate }, draft.id || undefined);
     if (result && isOk(result) && !draft.id) {
       const created = [...(result.profiles ?? [])].reverse().find((item) => item.baseUrl === profile.baseUrl.trim().replace(/\/+$/, ""));
@@ -385,14 +388,7 @@ export function ClaudeMomApp() {
         apiFormat: draft.apiFormat,
       });
       if (!isOk(result)) return say(result.message, "error");
-      const ids = result.models.map((model) => model.id);
-      setDraft((current) => {
-        if (!current) return current;
-        const model = current.model || ids[0] || "";
-        const window = result.models.find((item) => item.id === model)?.contextWindow ?? current.contextWindow;
-        const names = Object.fromEntries(result.models.filter((item) => item.displayName).map((item) => [item.id, item.displayName as string]));
-        return { ...current, models: normalizeModels(ids, model), model, contextWindow: window ?? null, modelNames: { ...current.modelNames, ...names } };
-      });
+      setDraft((current) => (current ? applyFetchedModels(current, result.models) : current));
       say(result.message);
     });
 
@@ -871,6 +867,9 @@ function UpstreamEditor({ draft, active, dirty, busy, onChange, onSave, onActiva
           <Field hint="标题生成等小任务用，留空同默认模型" label="快速模型">
             <select onChange={(event) => set({ smallModel: event.currentTarget.value })} value={draft.smallModel}>
               <option value="">同默认模型</option>
+              {draft.smallModel && !options.includes(draft.smallModel) ? (
+                <option value={draft.smallModel}>{modelLabel(draft, draft.smallModel)}（不在可选列表，将回退默认模型）</option>
+              ) : null}
               {options.map((model) => <option key={model} value={model}>{modelLabel(draft, model)}</option>)}
             </select>
           </Field>
