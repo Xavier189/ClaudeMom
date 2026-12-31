@@ -773,6 +773,10 @@ const codeProjects = createCodeProjectsService({
   changed: () => stateStore.flush(),
   runtime,
   getListeningPort: () => listeningPort,
+  getArtifactService: () => artifactService,
+  readSessionUpload: (id) => projectApi.readSessionUpload(id),
+  installedPlugins: INSTALLED_PLUGINS,
+  conversations: CONV_STATE,
   stateDir: STATE_FILE ? path.dirname(STATE_FILE) : CACHE_DIR,
   codeConfigDir: process.env.CLAUDE_LOCAL_CODE_DIR || "",
   json,
@@ -1602,6 +1606,11 @@ const CODE_PROJECT_DISABLED_FLAGS = [
   "amber_tributary_ptarmigan",
   "ccr_hearth_read_only",
 ];
+const CODE_PROJECT_ENABLED_FEATURE_IDS = [
+  "3687426129", // 项目自定义视图入口开关（c0e1f069f Lg）
+  "144812876",  // 项目自定义视图备用门控（c0e1f069f Lg）
+  "2744943552", // 项目自定义视图侧栏面板与新建视图开关（c0e1f069f uV）
+];
 const CODE_PROJECT_DISABLED_FEATURE_IDS = [
   "4038433745",
 ];
@@ -1617,6 +1626,7 @@ function forceProjects(result, template) {
     [PROJECTS_FEATURE_ID]: { defaultValue: true },
   };
   for (const name of CODE_PROJECT_FLAGS) features[javaHashId(name)] = { defaultValue: true };
+  for (const id of CODE_PROJECT_ENABLED_FEATURE_IDS) features[id] = { defaultValue: true };
   for (const name of CODE_PROJECT_DISABLED_FLAGS) features[javaHashId(name)] = { defaultValue: false };
   for (const id of CODE_PROJECT_DISABLED_FEATURE_IDS) features[id] = { defaultValue: false };
   result.org_growthbook = { ...result.org_growthbook, features };

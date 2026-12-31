@@ -4041,7 +4041,7 @@ test("Code Projects (/v1/code/channels) share projects.mjs storage, filter sessi
   });
   assert.equal(invalid.status, 400);
 
-  // 通过 /v1/code/channels 创建项目，返回规范 chan_<32hex> ID，同时在 /api/organizations/:org/projects/:id 可见
+  // 通过 /v1/code/channels 创建项目，返回规范 chan_01<22位Base58> ID，同时在 /api/organizations/:org/projects/:id 可见
   const created = await request(service, "/v1/code/channels", {
     host: "claude.ai",
     body: { name: "Code Space", topic: "Workspace notes", icon: "Folder", color: "blue" },
@@ -4049,7 +4049,7 @@ test("Code Projects (/v1/code/channels) share projects.mjs storage, filter sessi
   assert.equal(created.status, 201);
   const channelId = created.json.channel.id;
   const projectUuid = created.json.channel.uuid;
-  assert.match(channelId, /^chan_[0-9a-f]{32}$/);
+  assert.match(channelId, /^chan_01[1-9A-HJ-NP-Za-km-z]{22}$/);
   assert.match(projectUuid, /^[0-9a-f-]{36}$/);
   assert.equal(created.json.channel.name, "Code Space");
   assert.equal(created.json.channel.icon, "Folder");

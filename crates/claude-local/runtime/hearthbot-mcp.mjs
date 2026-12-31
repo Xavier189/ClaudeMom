@@ -92,6 +92,106 @@ const COORDINATOR_TOOLS = [
       required: ["thread_id", "resolved"],
     },
   },
+  {
+    name: "stop_thread",
+    description: "Interrupt and stop a currently running worker thread in this project.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        thread_id: { type: "string", description: "Thread root ID (cmsg_...) or session ID (cse_...)." },
+      },
+      required: ["thread_id"],
+    },
+  },
+  {
+    name: "create_routine",
+    description: "Create a scheduled routine (cron or one-time run) for this project. Bare 5-field cron expressions automatically use the local machine timezone.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "Short descriptive routine name (e.g. 'Daily test sweep')." },
+        prompt: { type: "string", description: "Prompt to execute each time the routine fires." },
+        cron_expression: { type: "string", description: "5-field cron expression (e.g. '0 10 * * 1-5') or 'CRON_TZ=Asia/Shanghai 0 10 * * 1-5'." },
+        run_once_at: { type: "string", description: "Optional ISO-8601 timestamp for a one-time scheduled run instead of cron_expression." },
+        timezone: { type: "string", description: "Optional IANA timezone (defaults to local machine timezone)." },
+        enabled: { type: "boolean", description: "Whether the routine starts enabled (default true)." },
+      },
+      required: ["name", "prompt"],
+    },
+  },
+  {
+    name: "list_routines",
+    description: "List scheduled routines configured for this project along with their schedule, timezone, and next run time.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+    },
+  },
+  {
+    name: "update_routine",
+    description: "Update or toggle an existing scheduled routine in this project.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        routine_id: { type: "string", description: "Routine ID (trig_...) returned by create_routine / list_routines." },
+        name: { type: "string", description: "Updated name." },
+        prompt: { type: "string", description: "Updated prompt." },
+        cron_expression: { type: "string", description: "Updated 5-field cron expression." },
+        timezone: { type: "string", description: "Optional IANA timezone." },
+        enabled: { type: "boolean", description: "Enable or pause the routine." },
+      },
+      required: ["routine_id"],
+    },
+  },
+  {
+    name: "delete_routine",
+    description: "Delete a scheduled routine from this project.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        routine_id: { type: "string", description: "Routine ID (trig_...) to delete." },
+      },
+      required: ["routine_id"],
+    },
+  },
+  {
+    name: "switch_model",
+    description: "Switch the default model or reasoning effort level for this project's coordinator or worker threads.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        model: { type: "string", description: "Model ID to use (e.g. 'claude-opus-4-6', 'claude-sonnet-4-6')." },
+        effort_level: { type: "string", enum: ["low", "medium", "high", "max"], description: "Optional reasoning effort level." },
+        scope: { type: "string", enum: ["both", "coordinator", "threads"], description: "Which sessions to update (default 'both')." },
+      },
+      required: ["model"],
+    },
+  },
+  {
+    name: "add_repo",
+    description: "Link a local Git repository or local folder path (or repository URL) as a project workspace source.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        path_or_url: { type: "string", description: "Local absolute/~/ directory path or Git repository URL/slug." },
+      },
+      required: ["path_or_url"],
+    },
+  },
+  {
+    name: "update_project_settings",
+    description: "Update this project's name, description, project instructions, permission mode, or worktree preference.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "Updated project name." },
+        description: { type: "string", description: "Updated project description/topic." },
+        instructions: { type: "string", description: "Updated project system prompt instructions." },
+        permission_mode: { type: "string", enum: ["auto", "acceptEdits", "manual", "bypassPermissions", "dontAsk", "plan"], description: "Tool permission approval mode." },
+        use_worktree: { type: "boolean", description: "Whether new threads default to isolated git worktrees." },
+      },
+    },
+  },
 ];
 
 const SHARED_TOOLS = [
@@ -131,27 +231,59 @@ const SHARED_TOOLS = [
     },
   },
   {
-    name: "ask_decision",
-    description: "Present an interactive decision card in the project UI so the user can pick between concrete options with one click.",
+    name: "publish_project_artifact",
+    description: "Create or update an interactive HTML/web artifact associated with this project and optionally pin it as a Custom View in the project sidebar.",
     inputSchema: {
       type: "object",
       properties: {
-        question: { type: "string", description: "Clear decision question." },
-        context: { type: "string", description: "Optional brief context explaining trade-offs." },
-        options: {
+        slug: { type: "string", description: "Existing project artifact slug/ID to update. Omit to create a new project artifact." },
+        title: { type: "string", description: "Display title for the artifact / custom view (e.g. 'Project status')." },
+        type: { type: "string", description: "Artifact type (e.g. 'html', 'design', 'doc', 'slides', 'sheet'; default 'html')." },
+        html: { type: "string", description: "Self-contained HTML content for index.html (shorthand for single-file artifacts)." },
+        files: {
           type: "array",
-          minItems: 2,
-          maxItems: 6,
+          description: "Optional multi-file payload [{ path, content, content_type }].",
           items: {
             type: "object",
             properties: {
-              label: { type: "string" },
-              description: { type: "string" },
+              path: { type: "string" },
+              content: { type: "string" },
+              content_type: { type: "string" },
+            },
+            required: ["path", "content"],
+          },
+        },
+        pin_as_custom_view: { type: "boolean", description: "If true, pin this artifact as a Custom View tab in the project (default true)." },
+      },
+      required: ["title"],
+    },
+  },
+  {
+    name: "ask_decision",
+    description: "Present an interactive decision card in the project UI so the user can pick between 2 to 4 concrete options with one click. Every option MUST have a short label (<=40 chars) and a non-empty consequence describing its trade-off/impact.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        question: { type: "string", description: "Clear decision question (1..1200 chars)." },
+        context: { type: "string", description: "Optional brief context explaining the background." },
+        reason: { type: "string", description: "Optional short reason for the recommended option." },
+        recommended: { type: "integer", minimum: 0, maximum: 3, description: "Optional 0-based index of the recommended option." },
+        options: {
+          type: "array",
+          minItems: 2,
+          maxItems: 4,
+          items: {
+            type: "object",
+            properties: {
+              label: { type: "string", description: "Short button label (1..40 chars)." },
+              consequence: { type: "string", description: "Concrete impact/trade-off of choosing this option (1..800 chars, required by UI)." },
+              notes: { type: "array", items: { type: "string" }, description: "Optional bullet notes for this option." },
+              description: { type: "string", description: "Legacy alias for consequence." },
               pros: { type: "array", items: { type: "string" } },
               cons: { type: "array", items: { type: "string" } },
               recommended: { type: "boolean" },
             },
-            required: ["label"],
+            required: ["label", "consequence"],
           },
         },
       },

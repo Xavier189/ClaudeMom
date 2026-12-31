@@ -312,6 +312,11 @@ const PROJECT_MESSAGES = {
     "secret:cqbyla": "自定义视图",
     "secret:194ar8g": "已保存视图",
     "secret:13l5kaf": "新建视图",
+    "secret:1qfygcy": "移入项目",
+    "secret:10lzdv7": "移入项目",
+    "secret:14euohk": "复制到项目",
+    "secret:h49p5d": "复制到项目",
+    "secret:uqcagv": "正在移入项目…",
     "secret:16mfrro": "自定义视图",
     "secret:e3u2i": "讨论串",
     "secret:p4xbi6": "提及",
@@ -568,6 +573,11 @@ const PROJECT_MESSAGES = {
     "secret:cqbyla": "Custom view",
     "secret:194ar8g": "Saved view",
     "secret:13l5kaf": "New view",
+    "secret:1qfygcy": "Move to project",
+    "secret:10lzdv7": "Move to project",
+    "secret:14euohk": "Copy to project",
+    "secret:h49p5d": "Copy to project",
+    "secret:uqcagv": "Moving to project…",
     "secret:16mfrro": "For you",
     "secret:e3u2i": "Threads",
     "secret:p4xbi6": "Mentions",
@@ -1807,6 +1817,22 @@ export function createProjectApi({ projects, blobs, account, changed, conversati
     return blocksFromCollected(collectAttachments(fileRefs, inlineAttachments, convUuid), convUuid, budget);
   }
 
+  /** 供本地 Code Projects 读取通过 `/api/:org/upload?store_as_is=true` 暂存的输入框附件字节。 */
+  function readSessionUpload(fileUuid) {
+    if (typeof fileUuid !== "string" || !fileUuid.trim()) return null;
+    const file = findStoredFile(fileUuid.trim());
+    if (!file) return null;
+    const data = blobs.get(file.file_uuid);
+    if (!data && typeof file.extracted_content !== "string") return null;
+    return {
+      fileUuid: file.file_uuid,
+      filename: file.file_name || "attachment",
+      mimeType: file.mime || "application/octet-stream",
+      data: data || Buffer.from(file.extracted_content, "utf8"),
+      text: typeof file.extracted_content === "string" ? file.extracted_content : null,
+    };
+  }
+
   return {
     handle,
     handleChannels,
@@ -1815,6 +1841,7 @@ export function createProjectApi({ projects, blobs, account, changed, conversati
     rememberMessageAttachments,
     blocksForMessage,
     describeMessageAttachments,
+    readSessionUpload,
     createAttachmentBudget: () => ({ bytes: 0, limit: MAX_REQUEST_ATTACHMENT_BYTES }),
     forgetConversation,
     has: (uuid) => Boolean(resolveProjectByKey(projects, uuid)),

@@ -8,8 +8,12 @@ import { setTimeout as delay } from "node:timers/promises";
 import { after, before, test } from "node:test";
 import {
   channelIdForUuid,
+  computeNextRunAt,
   createCodeProjectsService,
   cronMatchesDate,
+  encodeBase58Uuid,
+  makeMessageId,
+  normalizeCronExpression,
   resolveProjectByKey,
   uuidFromChannelId,
 } from "./code-projects.mjs";
@@ -166,6 +170,50 @@ emit({ type: "system", subtype: "init", session_id: sessionId });
     return;
   }
 
+  if (prompt.includes("[SCENARIO:ROUTINES_AND_ARTIFACTS]")) {
+    const results = await callHearthbot([
+      {
+        name: "create_routine",
+        arguments: {
+          name: "Morning triage",
+          cron_expression: "0 10 * * 1-5",
+          prompt: "Check open issues",
+        },
+      },
+      { name: "list_routines", arguments: {} },
+      {
+        name: "publish_project_artifact",
+        arguments: {
+          title: "Live Status Board",
+          html: "<!doctype html><html><body><h1>Live Status Board</h1></body></html>",
+          pin_as_custom_view: true,
+        },
+      },
+      {
+        name: "switch_model",
+        arguments: { model: "claude-opus-4-6", effort_level: "high", scope: "both" },
+      },
+      {
+        name: "update_project_settings",
+        arguments: { description: "Updated via MCP", use_worktree: true },
+      },
+    ]);
+    const routineId = results[0].data.routine.id;
+    await callHearthbot([
+      { name: "update_routine", arguments: { routine_id: routineId, enabled: false } },
+    ]);
+    const reply = JSON.stringify({
+      routineId,
+      routineCount: results[1].data.routines.length,
+      artifactId: results[2].data.artifact_id,
+      model: results[3].data.model,
+      desc: results[4].data.channel.description,
+    });
+    emit({ type: "assistant", message: { content: [{ type: "text", text: reply }] } });
+    emit({ type: "result", session_id: sessionId, result: reply, is_error: false });
+    return;
+  }
+
   if (prompt.includes("[SCENARIO:PERMISSION]")) {
     const [readRes, bashRes1, bashRes2] = await callHearthbot([
       { name: "approve_tool", arguments: { tool_name: "Read", input: { file_path: "README.md" } } },
@@ -314,6 +362,10 @@ async function waitForCondition(fn, timeoutMs = 10000, label = "condition") {
 let tmpDir;
 let cliLogFile;
 let projects;
+let conversations;
+let installedPlugins;
+let sessionUploads;
+let mockPullRequests;
 let deletedProjects;
 let service;
 let server;
@@ -324,6 +376,13 @@ before(async () => {
   cliLogFile = path.join(tmpDir, "cli-invocations.jsonl");
   const mockCli = writeMockClaudeCli(tmpDir, cliLogFile);
   projects = new Map();
+  conversations = new Map();
+  installedPlugins = new Map([
+    ["plugin_alpha", { id: "plugin_alpha", name: "Alpha Helper", description: "Helps with alpha", version: "1.2.0" }],
+    ["plugin_beta", { id: "plugin_beta", name: "Beta Linter", description: "Checks lint", version: "0.9.0" }],
+  ]);
+  sessionUploads = new Map();
+  mockPullRequests = [];
   deletedProjects = [];
 
   const fakeClaudeJson = path.join(tmpDir, "fake-claude.json");
@@ -363,6 +422,10 @@ before(async () => {
     changed: () => {},
     runtime: { key: "test-local-key", model: "claude-sonnet-4-6" },
     getListeningPort: () => port,
+    readSessionUpload: (id) => sessionUploads.get(id) || null,
+    installedPlugins,
+    conversations,
+    pullRequestsProvider: () => mockPullRequests,
     stateDir: tmpDir,
     codeConfigDir: path.join(tmpDir, "isolated-code-dir"),
     claudeJsonPath: fakeClaudeJson,
@@ -393,14 +456,30 @@ after(async () => {
 test("ID conversion and Cron matcher utilities work deterministically", () => {
   const uuid = "a1b2c3d4-e5f6-4789-abcd-0123456789ef";
   const chan = channelIdForUuid(uuid);
-  assert.equal(chan, "chan_a1b2c3d4e5f64789abcd0123456789ef");
+  assert.match(chan, /^chan_01[1-9A-HJ-NP-Za-km-z]{22}$/);
+  assert.equal(chan.split("_").at(-1).length, 24);
   assert.equal(uuidFromChannelId(chan), uuid);
+  // Legacy chan_<32hex> inputs remain transparently decodable & canonicalized
+  assert.equal(uuidFromChannelId("chan_a1b2c3d4e5f64789abcd0123456789ef"), uuid);
+  assert.equal(channelIdForUuid("chan_a1b2c3d4e5f64789abcd0123456789ef"), chan);
 
-  const sample = new Date(2026, 4, 15, 9, 30); // 2026-05-15 09:30 (Fri=5)
-  assert.equal(cronMatchesDate("30 9 * * *", sample), true);
-  assert.equal(cronMatchesDate("CRON_TZ=UTC */15 9-11 15 5 1,5", sample), true);
-  assert.equal(cronMatchesDate("0 9 * * *", sample), false);
-  assert.equal(cronMatchesDate("invalid cron", sample), false);
+  const msgId = makeMessageId(chan);
+  assert.ok(msgId.startsWith(`cmsg_${chan.slice(5)}_`));
+  assert.ok(msgId.slice(4).startsWith(chan.slice(4)));
+
+  const localSample = new Date(2026, 4, 15, 9, 30); // Local 2026-05-15 09:30 (Fri=5)
+  const utcSample = new Date(Date.UTC(2026, 4, 15, 9, 30)); // UTC 2026-05-15 09:30 (Asia/Shanghai = 17:30)
+  assert.equal(cronMatchesDate("30 9 * * *", localSample), true);
+  assert.equal(cronMatchesDate("CRON_TZ=UTC */15 9-11 15 5 1,5", utcSample), true);
+  assert.equal(cronMatchesDate("CRON_TZ=Asia/Shanghai 30 17 15 5 5", utcSample), true);
+  assert.equal(cronMatchesDate("CRON_TZ=Asia/Shanghai 30 9 15 5 5", utcSample), false);
+  assert.equal(cronMatchesDate("0 9 * * *", localSample), false);
+  assert.equal(cronMatchesDate("invalid cron", localSample), false);
+
+  assert.equal(normalizeCronExpression("0 10 * * 1-5", "Asia/Shanghai"), "CRON_TZ=Asia/Shanghai 0 10 * * 1-5");
+  assert.equal(normalizeCronExpression("CRON_TZ=UTC 0 10 * * 1-5", "Asia/Shanghai"), "CRON_TZ=UTC 0 10 * * 1-5");
+  const nextRun = computeNextRunAt({ enabled: true, cron_expression: "CRON_TZ=UTC 30 9 * * *" }, new Date("2026-05-15T09:00:00.000Z"));
+  assert.equal(nextRun, "2026-05-15T09:30:00.000Z");
 });
 
 test("Channel CRUD, idempotency, pause/resume, config, defaults, and DELETE cascade", async () => {
@@ -417,7 +496,7 @@ test("Channel CRUD, idempotency, pause/resume, config, defaults, and DELETE casc
   assert.equal(c1.status, 201);
   const chanId = c1.json.channel.id;
   const uuid = c1.json.channel.uuid;
-  assert.match(chanId, /^chan_[0-9a-f]{32}$/);
+  assert.match(chanId, /^chan_01[1-9A-HJ-NP-Za-km-z]{22}$/);
   assert.ok(c1.json.channel.overview_session_id.startsWith("cse_"));
 
   const c2 = await reqJson(port, "/v1/code/channels", {
@@ -1131,4 +1210,419 @@ test("Settings audit: owner permissions, official /memories paths, local git rep
   const notifSum = await reqJson(port, "/v1/code/notifications/summary");
   assert.equal(notifSum.status, 200);
   assert.equal(notifSum.json.unread_count, 0);
+});
+
+test("Full parity P0+P1: channel-scoped cmsg IDs + legacy migration, official ask_decision schema, attachments injection, routines MCP + TZ, artifacts/custom views + Range 206, and permission parity", async () => {
+  // 1. Legacy state migration: pre-seed disk state with old non-scoped cmsg_* IDs
+  const legacyUuid = "22222222-3333-4444-8555-666666666666";
+  const legacyChanId = channelIdForUuid(legacyUuid);
+  const legacyDir = path.join(tmpDir, "code-projects", legacyUuid);
+  fs.mkdirSync(legacyDir, { recursive: true });
+  fs.writeFileSync(path.join(legacyDir, "state.json"), JSON.stringify({
+    uuid: legacyUuid,
+    coordinatorSessionId: "cse_legacycoord0001",
+    welcomeId: "cmsg_legacywelcome0001",
+    messages: [{ id: "cmsg_legacymsg0001", channel_id: legacyChanId, thread_root_id: "cmsg_legacymsg0001", in_timeline: true, created_at: "2026-05-01T00:00:00.000Z", body: "Legacy hello" }],
+    threads: {
+      cmsg_legacythread0001: {
+        id: "cmsg_legacythread0001",
+        sessionId: "cse_legacythread0001",
+        title: "Legacy Thread",
+        openingBody: "Old thread",
+        createdAt: "2026-05-01T00:00:00.000Z",
+        lastActivityAt: "2026-05-01T00:00:00.000Z",
+        messages: [{ id: "cmsg_legacyreply0001", channel_id: legacyChanId, thread_root_id: "cmsg_legacythread0001", in_timeline: false, created_at: "2026-05-01T00:00:01.000Z", body: "Legacy reply" }],
+      },
+    },
+    decisions: {},
+  }));
+  projects.set(legacyUuid, {
+    uuid: legacyUuid,
+    name: "Legacy Migrated",
+    description: "",
+    prompt_template: "",
+    is_private: true,
+    is_starred: false,
+    created_at: "2026-05-01T00:00:00.000Z",
+    updated_at: "2026-05-01T00:00:00.000Z",
+    archived_at: null,
+    settings: {},
+    docs: [],
+    files: [],
+  });
+
+  const migratedThreads = await reqJson(port, `/v1/code/channels/${legacyChanId}/threads`);
+  assert.equal(migratedThreads.status, 200);
+  assert.equal(migratedThreads.json.data.length, 1);
+  const migratedTid = migratedThreads.json.data[0].id;
+  assert.ok(migratedTid.slice(4).startsWith(legacyChanId.slice(4)), `expected channel-scoped thread id, got ${migratedTid}`);
+  assert.ok(Array.isArray(migratedThreads.json.sections));
+
+  // ?thread_id= on /timeline returns the thread root & replies
+  const threadTimeline = await reqJson(port, `/v1/code/channels/${legacyChanId}/timeline?thread_id=${encodeURIComponent(migratedTid)}`);
+  assert.equal(threadTimeline.status, 200);
+  assert.equal(threadTimeline.json.root.id, migratedTid);
+  assert.equal(threadTimeline.json.data.length, 1);
+  assert.ok(threadTimeline.json.data[0].id.slice(4).startsWith(legacyChanId.slice(4)));
+
+  // 2. Fresh project for P0-2, P1-1, P1-2, P1-3, P1-4
+  const created = await reqJson(port, "/v1/code/channels", {
+    method: "POST",
+    body: { name: "Full Parity Project" },
+  });
+  assert.equal(created.status, 201);
+  const chanId = created.json.channel.id;
+
+  // P0-2: Official ask_decision schema (consequence required, label <=40, max 4 options, top-level integer recommended, open: true->false)
+  const decIpc = await reqJson(port, "/__claude_local/hearthbot/ask_decision", {
+    method: "POST",
+    headers: { authorization: `Bearer ${service.ipcToken}` },
+    body: {
+      channel_id: chanId,
+      session_id: created.json.channel.overview_session_id,
+      arguments: {
+        question: "Pick storage engine",
+        context: "Need fast local persistence",
+        reason: "SQLite has zero setup",
+        options: [
+          { label: "SQLite WAL mode with very very very very long label beyond 40 chars", description: "Fast local SQL", recommended: true },
+          { label: "JSON files", pros: ["Simple"], cons: ["No indexes"] },
+          { label: "Option 3", consequence: "Third choice" },
+          { label: "Option 4", consequence: "Fourth choice" },
+          { label: "Option 5 overflow", consequence: "Should be dropped" },
+        ],
+      },
+    },
+  });
+  assert.equal(decIpc.status, 200);
+  const decId = decIpc.json.decision_id;
+  assert.ok(decId.slice(4).startsWith(chanId.slice(4)));
+  const tlDec = await reqJson(port, `/v1/code/channels/${chanId}/timeline`);
+  const decRow = tlDec.json.data.find((m) => m.id === decId);
+  const decPayload = JSON.parse(decRow.body).decision;
+  assert.equal(decPayload.options.length, 4);
+  assert.ok(decPayload.options[0].label.length <= 40);
+  assert.equal(decPayload.options[0].consequence, "Fast local SQL");
+  assert.ok(decPayload.options[1].consequence.length > 0);
+  assert.equal(decPayload.recommended, 0);
+  assert.equal(decPayload.reason, "SQLite has zero setup");
+  assert.equal(decRow.card_state.open, true);
+
+  // P1-1: Composer attachment upload -> POST /messages -> CLI sees content & --add-dir -> GET /attachments/:id/content -> DELETE
+  const boundary = "----ParityAttBoundary";
+  const attBody = Buffer.from(
+    `--${boundary}\r\n` +
+    `Content-Disposition: form-data; name="params"\r\n\r\n` +
+    `${JSON.stringify({ path: "notes-upload.txt" })}\r\n` +
+    `--${boundary}\r\n` +
+    `Content-Disposition: form-data; name="file"; filename="notes-upload.txt"\r\n` +
+    `Content-Type: text/plain\r\n\r\n` +
+    `SECRET_ATTACHMENT_SENTINEL=999\r\n` +
+    `--${boundary}--\r\n`,
+    "utf8",
+  );
+  const staged = await reqJson(port, "/v1/filestore/fs/createFile", {
+    method: "POST",
+    body: attBody,
+    headers: {
+      authorization: `Bearer ${chanId}`,
+      "content-type": `multipart/form-data; boundary=${boundary}`,
+    },
+  });
+  assert.equal(staged.status, 200);
+  assert.equal(staged.json.staged_upload_path, "notes-upload.txt");
+  assert.equal(staged.json.file_id, "notes-upload.txt");
+
+  const cliLinesBefore = fs.existsSync(cliLogFile) ? fs.readFileSync(cliLogFile, "utf8").trim().split("\n").filter(Boolean).length : 0;
+  const msgWithAtt = await reqJson(port, `/v1/code/channels/${chanId}/messages`, {
+    method: "POST",
+    body: {
+      body: "Inspect the attached note",
+      attachments: [{ staged_upload_path: staged.json.staged_upload_path, filename: "notes-upload.txt", mime_type: "text/plain" }],
+    },
+  });
+  assert.equal(msgWithAtt.status, 200);
+  assert.ok(msgWithAtt.json.message_id.slice(4).startsWith(chanId.slice(4)));
+  const attId = msgWithAtt.json.message.attachments[0].id;
+  assert.ok(attId.startsWith("att_"));
+
+  await waitForCondition(() => {
+    if (!fs.existsSync(cliLogFile)) return false;
+    const lines = fs.readFileSync(cliLogFile, "utf8").trim().split("\n").filter(Boolean);
+    return lines.length > cliLinesBefore;
+  }, 10000, "attachment CLI turn");
+  const attCliLog = JSON.parse(fs.readFileSync(cliLogFile, "utf8").trim().split("\n").filter(Boolean).at(-1));
+  assert.ok(attCliLog.prompt.includes("SECRET_ATTACHMENT_SENTINEL=999"));
+  assert.ok(attCliLog.prompt.includes("<attached-files>"));
+  assert.ok(attCliLog.addDirs.some((d) => d.includes("attachments")));
+
+  const attList = await reqJson(port, `/v1/code/channels/${chanId}/attachments`);
+  assert.equal(attList.status, 200);
+  assert.equal(attList.json.data.length, 1);
+  const attContent = await reqJson(port, `/v1/code/channels/${chanId}/attachments/${attId}/content?direct_download=true`);
+  assert.equal(attContent.status, 200);
+  assert.equal(attContent.json.type, "content");
+  assert.ok(Buffer.from(attContent.json.data, "base64").toString("utf8").includes("SECRET_ATTACHMENT_SENTINEL=999"));
+
+  // P1-2 + P1-3 + P2-5 via real hearthbot-mcp.mjs: routines MCP, publish_project_artifact, switch_model, update_project_settings
+  const mcpTurn = await reqJson(port, `/v1/code/channels/${chanId}/messages`, {
+    method: "POST",
+    body: { body: "[SCENARIO:ROUTINES_AND_ARTIFACTS]" },
+  });
+  assert.equal(mcpTurn.status, 200);
+  const mcpReply = await waitForCondition(async () => {
+    const tl = await reqJson(port, `/v1/code/channels/${chanId}/timeline`);
+    const hit = tl.json.data.find((m) => !m.server_notice && typeof m.body === "string" && m.body.includes("artifactId"));
+    return hit ? JSON.parse(hit.body) : null;
+  }, 15000, "routines and artifacts MCP turn");
+
+  assert.equal(mcpReply.routineCount, 1);
+  assert.match(mcpReply.artifactId, /^[0-9a-f-]{36}$/i);
+  assert.equal(mcpReply.model, "claude-opus-4-6");
+  assert.equal(mcpReply.desc, "Updated via MCP");
+
+  // Verify routine timezone normalization & next_run_at
+  const routines = await reqJson(port, `/v1/code/channels/${chanId}/routines`);
+  assert.equal(routines.status, 200);
+  assert.equal(routines.json.data.length, 1);
+  assert.match(routines.json.data[0].cron_expression, /^CRON_TZ=\S+ 0 10 \* \* 1-5$/);
+  assert.equal(routines.json.data[0].enabled, false);
+  // Re-enable via PATCH and verify next_run_at is populated
+  const reEnabled = await reqJson(port, `/v1/code/channels/${chanId}/routines/${mcpReply.routineId}`, {
+    method: "PATCH",
+    body: { enabled: true },
+  });
+  assert.equal(reEnabled.status, 200);
+  assert.ok(typeof reEnabled.json.routine.next_run_at === "string" && reEnabled.json.routine.next_run_at.endsWith("Z"));
+
+  // Verify project artifacts, channel.custom_views, idempotent POST /custom_views, and /attached_outputs/:id/media Range 206
+  const arts = await reqJson(port, `/v1/code/channels/${chanId}/artifacts?slug=${mcpReply.artifactId}`);
+  assert.equal(arts.status, 200);
+  assert.equal(arts.json.data.length, 1);
+  assert.equal(arts.json.truncated, false);
+
+  const chanCheck = await reqJson(port, `/v1/code/channels/${chanId}`);
+  assert.ok(chanCheck.json.custom_views.some((v) => v.artifact_id === mcpReply.artifactId));
+
+  const mediaRange = await reqJson(port, `/v1/code/channels/${chanId}/attached_outputs/${mcpReply.artifactId}/media`, {
+    headers: { range: "bytes=0-14" },
+  });
+  assert.equal(mediaRange.status, 206);
+  assert.equal(mediaRange.text, "<!doctype html>");
+  assert.ok(mediaRange.headers.etag);
+  assert.ok(mediaRange.headers["content-range"].startsWith("bytes 0-14/"));
+
+  const cvIdemp1 = await reqJson(port, `/v1/code/channels/${chanId}/custom_views`, {
+    method: "POST",
+    body: { title: "Idempotent View", idempotency_key: "cv-key-1", project_artifact: true },
+  });
+  assert.equal(cvIdemp1.status, 201);
+  assert.match(cvIdemp1.json.view.artifact_id, /^[0-9a-f-]{36}$/i);
+  const cvIdemp2 = await reqJson(port, `/v1/code/channels/${chanId}/custom_views`, {
+    method: "POST",
+    body: { title: "Idempotent View", idempotency_key: "cv-key-1", project_artifact: true },
+  });
+  assert.equal(cvIdemp2.status, 200);
+  assert.equal(cvIdemp2.json.view.artifact_id, cvIdemp1.json.view.artifact_id);
+
+  // Clean up attachment
+  const attDel = await reqJson(port, `/v1/code/channels/${chanId}/attachments/${attId}`, { method: "DELETE" });
+  assert.equal(attDel.status, 200);
+
+  // Also test official `/api/:org/upload?store_as_is=true` -> `file_01<22-base58>` resolution & content download
+  const sessUploadUuid = "77777777-8888-4999-8aaa-bbbbbbbbbbbb";
+  const file01Id = `file_01${encodeBase58Uuid(sessUploadUuid)}`;
+  sessionUploads.set(sessUploadUuid, {
+    fileUuid: sessUploadUuid,
+    filename: "session-note.md",
+    mimeType: "text/markdown; charset=utf-8",
+    data: Buffer.from("SESSION_UPLOAD_B58_SENTINEL=777\n", "utf8"),
+  });
+  const cliLinesBeforeB58 = fs.existsSync(cliLogFile) ? fs.readFileSync(cliLogFile, "utf8").trim().split("\n").filter(Boolean).length : 0;
+  const msgB58 = await reqJson(port, `/v1/code/channels/${chanId}/messages`, {
+    method: "POST",
+    body: {
+      body: "Read session upload",
+      attachments: [{ file_id: file01Id, filename: "session-note.md", mime_type: "text/markdown" }],
+    },
+  });
+  assert.equal(msgB58.status, 200);
+  assert.equal(msgB58.json.message.attachments[0].file_id, file01Id);
+  await waitForCondition(() => {
+    const lines = fs.readFileSync(cliLogFile, "utf8").trim().split("\n").filter(Boolean);
+    return lines.length > cliLinesBeforeB58;
+  }, 10000, "b58 session upload CLI turn");
+  const b58CliLog = JSON.parse(fs.readFileSync(cliLogFile, "utf8").trim().split("\n").filter(Boolean).at(-1));
+  assert.ok(b58CliLog.prompt.includes("SESSION_UPLOAD_B58_SENTINEL=777"));
+  const b58Content = await reqJson(port, `/v1/code/channels/${chanId}/attachments/${file01Id}/content`);
+  assert.equal(b58Content.status, 200);
+  assert.ok(b58Content.json.content.includes("SESSION_UPLOAD_B58_SENTINEL=777"));
+});
+
+test("Full parity P2: PR panel, home_sections + deep-merged own_settings, Chat & CLI thread import, project plugins, stop_thread/add_repo MCP, and 20.10192.1 endpoints", async () => {
+  const created = await reqJson(port, "/v1/code/channels", {
+    method: "POST",
+    body: { name: "P2 Feature Project" },
+  });
+  assert.equal(created.status, 201);
+  const chanId = created.json.channel.id;
+
+  // 1. P2-1 PR panel with group/number filter + branch linking
+  mockPullRequests = [
+    { repo: "demo-org/demo-alpha", number: 42, title: "Fix auth", state: "OPEN", url: "https://github.com/demo-org/demo-alpha/pull/42", headRefName: "feat/auth", updatedAt: "2026-05-15T10:00:00Z" },
+    { repo: "demo-org/demo-alpha", number: 41, title: "Old PR", state: "MERGED", url: "https://github.com/demo-org/demo-alpha/pull/41", headRefName: "feat/old", updatedAt: "2026-05-14T10:00:00Z" },
+  ];
+  const prsOpen = await reqJson(port, `/v1/code/channels/${chanId}/pull_requests?group=open`);
+  assert.equal(prsOpen.status, 200);
+  assert.equal(prsOpen.json.data.length, 1);
+  assert.equal(prsOpen.json.data[0].number, 42);
+  assert.equal(prsOpen.json.data[0].live, true);
+  const prByNum = await reqJson(port, `/v1/code/channels/${chanId}/pull_requests?number=41`);
+  assert.equal(prByNum.json.data.length, 1);
+  assert.equal(prByNum.json.data[0].group, "merged");
+
+  // 2. P2-2 home_sections CRUD + reorder + deep-merged own_settings
+  const sec1 = await reqJson(port, `/v1/code/channels/${chanId}/home_sections`, {
+    method: "POST",
+    body: { name: "Backend", thread_ids: [] },
+  });
+  const sec2 = await reqJson(port, `/v1/code/channels/${chanId}/home_sections`, {
+    method: "POST",
+    body: { name: "Frontend", thread_ids: [] },
+  });
+  assert.equal(sec1.status, 201);
+  assert.equal(sec2.status, 201);
+  const reordered = await reqJson(port, `/v1/code/channels/${chanId}/home_sections:reorder`, {
+    method: "POST",
+    body: { section_ids: [sec2.json.section.id, sec1.json.section.id] },
+  });
+  assert.equal(reordered.status, 200);
+  assert.equal(reordered.json.data[0].id, sec2.json.section.id);
+
+  await reqJson(port, `/v1/code/channels/${chanId}/membership`, {
+    method: "PATCH",
+    body: { own_settings: { section_order: ["s2", "s1"], nested: { a: 1 } } },
+  });
+  const m2 = await reqJson(port, `/v1/code/channels/${chanId}/membership`, {
+    method: "PATCH",
+    body: { own_settings: { nested: { b: 2 } } },
+  });
+  assert.deepEqual(m2.json.own_settings.section_order, ["s2", "s1"]);
+  assert.deepEqual(m2.json.own_settings.nested, { a: 1, b: 2 });
+
+  // 3. P2-3 Thread import for BOTH Chat conversation & local Claude Code CLI JSONL session
+  const chatUuid = "99999999-8888-4777-8666-555555555555";
+  conversations.set(chatUuid, {
+    uuid: chatUuid,
+    name: "Architecture Brainstorm",
+    created_at: "2026-05-10T00:00:00.000Z",
+    updated_at: "2026-05-10T00:05:00.000Z",
+    turns: [{ prompt: "How should we design queues?", text: "Use bounded FIFO per session.", created_at: "2026-05-10T00:00:00.000Z" }],
+  });
+  const checkChat = await reqJson(port, "/v1/code/channels/thread_import_check", {
+    method: "POST",
+    body: { source: { kind: "chat", conversation_uuid: chatUuid } },
+  });
+  assert.equal(checkChat.status, 200);
+  assert.equal(checkChat.json.importable, true);
+  assert.equal(checkChat.json.attaches, true);
+
+  const impChat = await reqJson(port, `/v1/code/channels/${chanId}/threads:import`, {
+    method: "POST",
+    body: { source: { kind: "chat", conversation_uuid: chatUuid } },
+  });
+  assert.equal(impChat.status, 201);
+  assert.ok(impChat.json.thread_root_id.slice(4).startsWith(chanId.slice(4)));
+  assert.equal(impChat.json.thread.reply_count, 2);
+
+  // Re-checking already imported chat reports moved_to_channel_id & refusal="already_moved"
+  const checkMoved = await reqJson(port, "/v1/code/channels/thread_import_check", {
+    method: "POST",
+    body: { source: { kind: "chat", conversation_uuid: chatUuid } },
+  });
+  assert.equal(checkMoved.json.importable, false);
+  assert.equal(checkMoved.json.refusal, "already_moved");
+  assert.equal(checkMoved.json.moved_to_channel_id, chanId);
+  assert.equal(checkMoved.json.moved_to_thread_id, impChat.json.thread_root_id);
+
+  // Import local Claude Code CLI JSONL transcript
+  const cliProjDir = path.join(tmpDir, "isolated-code-dir", "projects", "-tmp-demo");
+  fs.mkdirSync(cliProjDir, { recursive: true });
+  const cliSessId = "cli_local_import_01";
+  fs.writeFileSync(
+    path.join(cliProjDir, `${cliSessId}.jsonl`),
+    [
+      JSON.stringify({ type: "user", cwd: path.join(tmpDir, "notes", "plain-notes"), timestamp: "2026-05-11T01:00:00Z", message: { content: "Debug memory leak" } }),
+      JSON.stringify({ type: "assistant", timestamp: "2026-05-11T01:01:00Z", message: { content: [{ type: "text", text: "Found retained listener." }] } }),
+    ].join("\n"),
+  );
+  const impCli = await reqJson(port, `/v1/code/channels/${chanId}/threads:import`, {
+    method: "POST",
+    body: { source: { kind: "local_session", session_id: cliSessId } },
+  });
+  assert.equal(impCli.status, 201);
+  assert.equal(impCli.json.thread.display_name, "Debug memory leak");
+  assert.equal(impCli.json.thread.reply_count, 2);
+  const impReport = await reqJson(port, "/v1/code/channels/thread_import_report", { method: "POST", body: { ok: true } });
+  assert.equal(impReport.status, 200);
+
+  // 4. P2-4 Project-level plugins CRUD + metadata join + include_unreviewed_plugin_ids
+  const plugAdd = await reqJson(port, `/v1/code/channels/${chanId}/plugins`, {
+    method: "POST",
+    body: { add_plugin_ids: ["plugin_alpha"], add_default_plugin_ids: ["plugin_beta"] },
+  });
+  assert.equal(plugAdd.status, 200);
+  assert.deepEqual(plugAdd.json.member_plugin_ids, ["plugin_alpha"]);
+  assert.deepEqual(plugAdd.json.default_plugin_ids, ["plugin_beta"]);
+  assert.equal(plugAdd.json.data.find((p) => p.id === "plugin_alpha").name, "Alpha Helper");
+
+  const cfgPlug = await reqJson(port, `/v1/code/channels/${chanId}/config`);
+  assert.deepEqual(cfgPlug.json.config.member_plugin_ids, ["plugin_alpha"]);
+  assert.deepEqual(cfgPlug.json.config.default_plugin_ids, ["plugin_beta"]);
+
+  const unrev = await reqJson(port, `/v1/code/channels/${chanId}?include_unreviewed_plugin_ids=true`);
+  assert.deepEqual(unrev.json.unreviewed_plugin_ids, []);
+  assert.ok(unrev.json.reviewed_plugin_ids.includes("plugin_alpha"));
+
+  const plugDel = await reqJson(port, `/v1/code/channels/${chanId}/plugins/plugin_alpha`, { method: "DELETE" });
+  assert.equal(plugDel.status, 200);
+  assert.deepEqual(plugDel.json.member_plugin_ids, []);
+
+  // 5. P2-5 add_repo & stop_thread MCP IPC + 20.10192.1 endpoints
+  const addRepoRes = await reqJson(port, "/__claude_local/hearthbot/add_repo", {
+    method: "POST",
+    headers: { authorization: `Bearer ${service.ipcToken}` },
+    body: {
+      channel_id: chanId,
+      session_id: created.json.channel.overview_session_id,
+      arguments: { path_or_url: path.join(tmpDir, "notes", "plain-notes") },
+    },
+  });
+  assert.equal(addRepoRes.status, 200);
+  assert.equal(addRepoRes.json.workspace_dir, path.join(tmpDir, "notes", "plain-notes"));
+
+  const stopRes = await reqJson(port, "/__claude_local/hearthbot/stop_thread", {
+    method: "POST",
+    headers: { authorization: `Bearer ${service.ipcToken}` },
+    body: {
+      channel_id: chanId,
+      session_id: created.json.channel.overview_session_id,
+      arguments: { thread_id: impChat.json.thread_root_id },
+    },
+  });
+  assert.equal(stopRes.status, 200);
+  assert.equal(stopRes.json.ok, true);
+
+  const privChat = await reqJson(port, `/v1/code/channels/${chanId}/private_chat/start`, { method: "POST", body: {} });
+  assert.equal(privChat.status, 200);
+  assert.equal(privChat.json.started, true);
+  const memResetGlobal = await reqJson(port, "/v1/code/channels/memory_reset_check", { method: "POST", body: {} });
+  assert.equal(memResetGlobal.status, 200);
+  assert.equal(memResetGlobal.json.needs_reset, false);
+  const memResetChan = await reqJson(port, `/v1/code/channels/${chanId}/memory_reset_check`, { method: "POST", body: {} });
+  assert.equal(memResetChan.status, 200);
+  assert.equal(memResetChan.json.needs_reset, false);
+  const readGrants = await reqJson(port, `/v1/code/channels/${chanId}/read-grants`);
+  assert.equal(readGrants.status, 200);
+  assert.deepEqual(readGrants.json.data, []);
 });
